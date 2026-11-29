@@ -84,11 +84,17 @@ class CliMcpAndE2ETests(unittest.TestCase):
             tools = {tool["name"]: tool for tool in responses[2]["result"]["tools"]}
             self.assertTrue(tools["remote_doctor"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools["remote_doctor"]["annotations"]["idempotentHint"])
+            self.assertTrue(tools["remote_host_probe"]["annotations"]["readOnlyHint"])
+            self.assertFalse(tools["remote_host_upsert"]["annotations"]["readOnlyHint"])
+            self.assertIn("default", tools["remote_bind"]["inputSchema"]["properties"])
+            self.assertIn("add_paths", tools["remote_bind"]["inputSchema"]["properties"])
+            self.assertIn("host", tools["remote_unbind"]["inputSchema"]["properties"])
             self.assertNotIn("check_imports", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertNotIn("check_cuda", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertIn("oneOf", tools["remote_exec"]["inputSchema"])
 
             self.assertFalse(responses[3]["result"]["isError"])
+            self.assertTrue(responses[3]["result"]["structuredContent"]["configured"])
             self.assertEqual(responses[3]["result"]["structuredContent"]["default_host"], "b")
             # Mutual exclusion error for passing both argv and shell (even when argv is empty).
             self.assertTrue(responses[4]["result"]["isError"])
@@ -232,6 +238,20 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 "REMOTE_RUN_SSH_CONTROL": "0",
             }
             cli = [str(ROOT / "bin" / "remote-run")]
+
+            # 0. Cold-start read-only host probe + host upsert over CLI before any sync.
+            pr_host = json.loads(subprocess.run(
+                [*cli, "host", "probe", "sim-host", "--root", str(remote_root), "--path", str(fake_bin)],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(pr_host["root_state"], "pending")
+            self.assertFalse(remote_root.exists())
+            self.assertIn("os", pr_host["system"])
+            up_host = json.loads(subprocess.run(
+                [*cli, "host", "upsert", "local-sim", "--note", "Local simulated host"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(up_host["note"], "Local simulated host")
 
             # 1. Read-only doctor BEFORE any sync: must NOT create remote_root.
             doc = json.loads(subprocess.run(

@@ -1,0 +1,71 @@
+# Agent-Led Onboarding Playbook (`remote-run` v2)
+
+Use this playbook when adding a **new compute host**, onboarding a **new project**, or adding a **second isolated host** to an existing project.
+
+**Division of Responsibility**
+- **Human owns SSH & secrets**: `~/.ssh/config`, keys/`ssh-agent` (plus Codex `SSH_AUTH_SOCK`), raw tokens/passwords, and final Git commits of `.remote-run.toml`. Never edit `~/.ssh/config` or pass raw secrets/tokens into `remote_host_upsert` / `remote_bind` (MCP args are logged in transcripts).
+- **Agent owns read-only discovery, proposal, apply (after approval), and verification**.
+- **Hard Approval Gate (Cross-Harness)**: Do NOT rely on client tool-permission popups (harness behavior varies across Claude Code, Codex, and Antigravity). Always present a compact **Approval Card** and **STOP for explicit user sign-off** ("OK / 可以") before mutating `hosts.toml`, `bindings/*.toml`, `.remote-run.toml`, or installing large remote environments.
+
+---
+
+## Journey A: Onboarding a New Host
+
+1. **Detect state**: Call `remote_hosts`. If `configured: false` or the target host is missing, ask the user only for the SSH alias/target (from their `~/.ssh/config`, e.g. `desktop2` or `user@host`).
+2. **Read-only probe**: Call `remote_host_probe(target=<ssh-target>)` (optionally with `port` / candidate `root`).
+   - Check `missing_tools` (`bash`, `tmux`, `rsync` are required).
+   - Inspect `system` (`os`, `is_wsl2`, `cpu_count`, `ram_gib`), `filesystems` (prefer a large non-DrvFs disk like `/data` over a small `/`, avoid WSL2 `/mnt/*` for workspaces), `gpus` (model + VRAM), and `wsl_nvidia_smi_hint` (if set on WSL2, include `/usr/lib/wsl/lib` in host `path`).
+3. **Present Host Approval Card and STOP**:
+   ```text
+   Host Probe: <target> (<os>, WSL2=<yes/no>, <cpu> CPU, <ram> GiB RAM, <gpus or CPU-only>)
+   Tools: bash/tmux/rsync ready | Disks: / (<free> GiB), /data (<free> GiB)
+
+   Proposed hosts.toml entry (reply OK or tweak):
+   - alias: <name>  (default_host: keep <current> / set as default)
+   - ssh: <target>  (port: <port or default>)
+   - root: <chosen root path>
+   - gpus: <indices or CPU-only>
+   - path: <[...] if needed, e.g. ~/.local/bin or /usr/lib/wsl/lib>
+   - env: <non-secret machine caches if any, e.g. HF_HOME=/data/hf_cache>
+   - note: "<concise hardware/role summary, e.g. 24GB RTX 4090 native Linux, /data NVMe>"
+   ```
+4. **Apply & Verify (only after sign-off)**:
+   - Call `remote_host_upsert(...)` with the approved settings (preserves existing entries and merges safely).
+   - Call `remote_doctor(host=<name>)` to confirm `status: "ready"` (or explain any missing paths/GPU issues).
+
+---
+
+## Journey B: Onboarding a New Project (or Adding a Second Isolated Host)
+
+1. **Read-only discovery**:
+   - Inspect local repo: `git status`, `.gitignore`, build/dependency manifests (`pyproject.toml`, `Cargo.toml`, `package.json`, `CMakeLists.txt`, etc.), existing `.remote-run.toml`, and large untracked/ignored data directories.
+   - Call `remote_hosts` and `remote_config(repo=<abs_path>)` (note `bound_hosts` if already bound to another host).
+   - If the target host already exists and you need to check remote prebuilt venvs or data directories, run **one** combined read-only ad-hoc `remote_exec(host=<H>, no_sync=true, no_gpu=true, shell=...)` (omit `repo`).
+   - Run `remote_sync(repo=<abs_path>, host=<H>, dry_run=true)` if helpful to preview tracked/untracked upload size against the `256 MiB` untracked budget.
+2. **Separate Layer 2 vs Layer 3 cleanly**:
+   - **Layer 2 (`<repo>/.remote-run.toml`, optional, committable, machine-agnostic)**: `project`, workspace-relative `path` (e.g. `.venv/bin`, `build/bin`), `[workspace].shared` (cross-worktree dirs), `[sync].preserve` (remote-owned build/output/venv trees), `[sync].exclude` / `max_untracked_mib`, `[pull].max_file_mib` / `exclude`. Omit `.remote-run.toml` if defaults suffice.
+   - **Layer 3 (Private XDG binding, per-host slot)**: `scope="repo"` (inherited by all Git worktrees) or `scope="checkout"` (single worktree + optional `workspace` pin), `host`, `gpus` (or CPU default), host-specific `path` (e.g. `/data/envs/proj/bin`), non-secret `env` (e.g. `DATA_ROOT`, `HF_HOME`), and a concise `note` summarizing the prebuilt env and key non-secret data paths (since `remote_config` redacts all `env` values).
+   - Adding a second host to the same repo keeps existing host slots intact and keeps the current `default_host` unless `default: true` is approved.
+3. **Present Project Approval Card and STOP**:
+   ```text
+   Project Onboarding: <repo> -> host <H> (keeps existing bound hosts: <list or none>)
+   Local repo: <language/manifest>, <sync preview>, gitignored data dirs: <list>
+
+   1) .remote-run.toml (optional, committable — create/skip):
+      - project = "<id>"
+      - [sync] preserve = [...], exclude = [...]
+      - [workspace] shared = [...]
+      - [pull] max_file_mib = <N>
+
+   2) Private XDG binding (scope=repo, host=<H>, default_host: keep <old> / switch to <H>):
+      - gpus: <[0]> or CPU default
+      - path: <[remote venv/toolchain bin]>
+      - env (non-secret): <KEY=VALUE list>
+      - note: "<prebuilt env + key data/cache paths + role, e.g. heavy 24GB runs>"
+
+   3) Optional one-time remote bootstrap (if no venv exists yet): <exact command or none>
+   ```
+4. **Apply & Verify (only after sign-off)**:
+   - Write `.remote-run.toml` if approved (never auto-commit to Git).
+   - Call `remote_bind(...)` (inspect `remote_config` first when updating an existing slot; use `add_paths`/`remove_paths` instead of overwriting `paths` accidentally).
+   - Run approved one-time bootstrap if needed, then verify with `remote_config(repo=..., host=<H>)` and `remote_doctor(repo=..., host=<H>, check_cmds=[...])`.

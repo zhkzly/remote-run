@@ -26,7 +26,7 @@ REQUEST = threading.local()
 TOOLS = [
     {
         "name": "remote_hosts",
-        "description": "List configured remote Linux hosts, roots, base PATH/env keys, and optional GPU devices.",
+        "description": "List configured remote Linux hosts, roots, notes, base PATH/env keys, and optional GPU devices. Returns configured=false if hosts.toml does not exist yet.",
         "inputSchema": {
             "type": "object",
             "properties": {"config": {"type": "string", "description": "Optional path to hosts.toml"}},
@@ -35,22 +35,72 @@ TOOLS = [
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
+        "name": "remote_host_probe",
+        "description": "Strictly read-only probe of an SSH target (OS/WSL2, CPU/RAM, mounted disks & free GiB, GPUs, bash/tmux/rsync) before adding or updating hosts.toml.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "SSH alias from ~/.ssh/config or user@host"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional SSH port"},
+                "root": {"type": "string", "description": "Candidate remote state root to inspect (default ~/.local/share/remote-run-v2)"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra remote PATH entries for probing"},
+                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "remote_host_upsert",
+        "description": "Atomically create or merge-update a host entry in hosts.toml (ssh, port, root, gpus, path, env, note, default) without clobbering unrelated fields. Always get user approval first.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Host alias in hosts.toml"},
+                "ssh": {"type": "string", "description": "SSH alias from ~/.ssh/config or user@host (required when creating a new host)"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional SSH port"},
+                "clear_port": {"type": "boolean", "description": "Remove explicit port override"},
+                "root": {"type": "string", "description": "Remote state root (e.g. /data/user/remote-run-v2)"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Declared NVIDIA GPU indices"},
+                "clear_gpus": {"type": "boolean", "description": "Remove [gpu] declaration (CPU-only host)"},
+                "locks_dir": {"type": "string", "description": "Optional custom GPU locks directory"},
+                "clear_locks_dir": {"type": "boolean", "description": "Reset GPU locks directory to <root>/locks"},
+                "note": {"type": "string", "description": "Short machine profile note (e.g. GPU VRAM, OS/WSL2, disk)"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace host-wide PATH entries (mutually exclusive with add_paths/remove_paths)"},
+                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append host-wide PATH entries"},
+                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove host-wide PATH entries"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret host-wide literal env vars (never pass raw tokens/passwords)"},
+                "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Host-wide env keys to remove"},
+                "default": {"type": "boolean", "description": "Set as default_host in hosts.toml"},
+                "replace": {"type": "boolean", "description": "Replace existing host entry instead of merging"},
+                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
         "name": "remote_bind",
-        "description": "Bind a local repository (all worktrees) or checkout (single worktree) to a remote host, GPU subset, note, PATH entries, or env vars in XDG bindings.",
+        "description": "Bind a local repository (all worktrees) or checkout (single worktree) to one or more isolated remote hosts (per-host slots: GPU subset, note, PATH entries, env vars) in XDG bindings. Always get user approval first.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "repo": {"type": "string", "description": "Absolute path to the local project directory"},
                 "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "'repo' (inherited by all worktrees) or 'checkout' (this checkout only)"},
-                "host": {"type": "string", "description": "Host alias from hosts.toml"},
+                "host": {"type": "string", "description": "Host alias from hosts.toml (each host keeps its own isolated slot)"},
                 "workspace": {"type": "string", "description": "Workspace ID pin (checkout scope only)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Default GPU indices for this binding (use clear_gpus=true to reset to CPU)"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Default GPU indices for this host slot (use clear_gpus=true to reset to CPU)"},
                 "clear_gpus": {"type": "boolean", "description": "Clear bound GPUs back to CPU default"},
-                "note": {"type": "string", "description": "Short note describing remote preinstalled tools"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Remote PATH entries for this project on the bound host"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Literal env vars for this project on the bound host"},
-                "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Env keys to remove from binding"},
-                "replace": {"type": "boolean", "description": "Replace existing binding instead of merging"},
+                "note": {"type": "string", "description": "Short note describing remote preinstalled tools/data paths on this host"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH entries for this host slot (mutually exclusive with add_paths/remove_paths)"},
+                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH entries to this host slot"},
+                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH entries from this host slot"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret literal env vars for this project on the bound host"},
+                "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Env keys to remove from this host slot"},
+                "default": {"type": "boolean", "description": "Set this host as default_host for this binding scope (adding a second host preserves existing default unless true)"},
+                "replace": {"type": "boolean", "description": "Replace only the target host slot instead of merging"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
             },
             "required": ["repo"],
@@ -60,12 +110,13 @@ TOOLS = [
     },
     {
         "name": "remote_unbind",
-        "description": "Remove a private repo- or checkout-scoped XDG binding.",
+        "description": "Remove a private repo- or checkout-scoped XDG binding, or only a single host slot when 'host' is provided.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "repo": {"type": "string", "description": "Absolute path to the local project directory"},
                 "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Binding scope to remove"},
+                "host": {"type": "string", "description": "Optional host alias to remove only that host slot while keeping other bound hosts"},
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -436,6 +487,35 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
     timeout = 180.0
     if name == "remote_hosts":
         return "hosts", {"config": str_arg(args, "config")}, 30.0
+    if name == "remote_host_probe":
+        return "host_probe", {
+            "target": str_arg(args, "target", required=True),
+            "port": int_arg(args, "port", minimum=1),
+            "root": str_arg(args, "root") or "",
+            "paths": str_list_arg(args, "paths") or [],
+            "config": str_arg(args, "config"),
+        }, 60.0
+    if name == "remote_host_upsert":
+        return "host_upsert", {
+            "name": str_arg(args, "name", required=True),
+            "ssh": str_arg(args, "ssh") or "",
+            "port": int_arg(args, "port", minimum=1),
+            "clear_port": bool_arg(args, "clear_port"),
+            "root": str_arg(args, "root") or "",
+            "gpus": int_list_arg(args, "gpus", non_empty=True),
+            "clear_gpus": bool_arg(args, "clear_gpus"),
+            "locks_dir": str_arg(args, "locks_dir") or "",
+            "clear_locks_dir": bool_arg(args, "clear_locks_dir"),
+            "note": str_arg(args, "note"),
+            "paths": str_list_arg(args, "paths"),
+            "add_paths": str_list_arg(args, "add_paths") or [],
+            "remove_paths": str_list_arg(args, "remove_paths") or [],
+            "env_vars": env_map_arg(args, "env_vars"),
+            "unset_env": str_list_arg(args, "unset_env") or [],
+            "default": bool_arg(args, "default"),
+            "replace": bool_arg(args, "replace"),
+            "config": str_arg(args, "config"),
+        }, 30.0
     if name == "remote_bind":
         return "bind", {
             "repo": str_arg(args, "repo", required=True),
@@ -446,8 +526,11 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "clear_gpus": bool_arg(args, "clear_gpus"),
             "note": str_arg(args, "note"),
             "paths": str_list_arg(args, "paths"),
+            "add_paths": str_list_arg(args, "add_paths") or [],
+            "remove_paths": str_list_arg(args, "remove_paths") or [],
             "env_vars": env_map_arg(args, "env_vars"),
             "unset_env": str_list_arg(args, "unset_env") or [],
+            "default": bool_arg(args, "default"),
             "replace": bool_arg(args, "replace"),
             "config": str_arg(args, "config"),
         }, 30.0
@@ -455,6 +538,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
         return "unbind", {
             "repo": str_arg(args, "repo", required=True),
             "scope": str_arg(args, "scope") or "checkout",
+            "host": str_arg(args, "host") or "",
         }, 30.0
     if name == "remote_config":
         return "config", {

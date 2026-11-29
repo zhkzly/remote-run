@@ -82,28 +82,59 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("hosts", parents=[common], help="List configured remote hosts")
 
+    host_p = sub.add_parser("host", parents=[common], help="Probe an SSH target or incrementally upsert a host in hosts.toml")
+    host_sub = host_p.add_subparsers(dest="host_action", required=True)
+    hp_p = host_sub.add_parser("probe", parents=[common], help="Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, tools)")
+    hp_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
+    hp_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
+    hp_p.add_argument("--root", default="", help=f"Candidate remote state root to inspect (default: {DEFAULT_REMOTE_ROOT})")
+    hp_p.add_argument("--path", action="append", default=[], help="Extra remote PATH entries for probing (repeatable)")
+
+    hu_p = host_sub.add_parser("upsert", parents=[common], help="Create or merge-update a host entry in hosts.toml")
+    hu_p.add_argument("name", help="Host alias in hosts.toml")
+    hu_p.add_argument("--ssh", default="", help="SSH alias from ~/.ssh/config or user@host (required when creating)")
+    hu_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
+    hu_p.add_argument("--clear-port", action="store_true", help="Remove explicit port override")
+    hu_p.add_argument("--root", default="", help=f"Remote state root (default on create: {DEFAULT_REMOTE_ROOT})")
+    hu_p.add_argument("--gpus", default="", help="Declared NVIDIA GPU indices, e.g. '0' or '0,1'")
+    hu_p.add_argument("--clear-gpus", action="store_true", help="Clear [gpu] section (CPU-only host)")
+    hu_p.add_argument("--locks-dir", default="", help="Custom GPU locks directory")
+    hu_p.add_argument("--clear-locks-dir", action="store_true", help="Reset GPU locks directory to <root>/locks")
+    hu_p.add_argument("--note", default=None, help="Short machine profile note (e.g. GPU VRAM, OS/WSL2, disk)")
+    hu_p.add_argument("--path", action="append", default=None, help="Replace host-wide PATH entries (repeatable)")
+    hu_p.add_argument("--add-path", action="append", default=[], help="Append a host-wide PATH entry (repeatable)")
+    hu_p.add_argument("--remove-path", action="append", default=[], help="Remove a host-wide PATH entry (repeatable)")
+    hu_p.add_argument("--env", action="append", default=[], help="KEY=VALUE host-wide env var (repeatable)")
+    hu_p.add_argument("--unset-env", action="append", default=[], help="Remove a host-wide env key (repeatable)")
+    hu_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
+    hu_p.add_argument("--replace", action="store_true", help="Replace existing host entry instead of merging")
+
     init_p = sub.add_parser("init", parents=[common], help="Probe an SSH target and add it to hosts.toml")
     init_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
     init_p.add_argument("--name", default="", help="Host alias in hosts.toml (default: derived from target)")
     init_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
     init_p.add_argument("--root", default="", help=f"Remote state root (default: {DEFAULT_REMOTE_ROOT})")
+    init_p.add_argument("--note", default="", help="Short machine profile note")
     init_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing host entry")
 
-    bind_p = sub.add_parser("bind", parents=[common], help="Bind a local repo or checkout to a remote host/env")
+    bind_p = sub.add_parser("bind", parents=[common], help="Bind a local repo or checkout to one or more remote hosts")
     bind_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     bind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout",
                         help="Binding scope: 'repo' (shared by all worktrees) or 'checkout' (this worktree only)")
     bind_p.add_argument("--workspace", default="", help="Pin workspace ID (checkout scope only)")
-    bind_p.add_argument("--gpus", default="", help="Default GPU indices for this binding, e.g. '0' or '0,1'")
+    bind_p.add_argument("--gpus", default="", help="Default GPU indices for this host slot, e.g. '0' or '0,1'")
     bind_p.add_argument("--clear-gpus", action="store_true", help="Clear bound default GPUs (back to CPU default)")
-    bind_p.add_argument("--note", default=None, help="Short human/AI note about preinstalled remote tools")
-    bind_p.add_argument("--path", action="append", default=None, help="Remote PATH entry for this project/host (repeatable)")
-    bind_p.add_argument("--env", action="append", default=[], help="KEY=VALUE env var for this project/host (repeatable)")
-    bind_p.add_argument("--unset-env", action="append", default=[], help="Remove an env key from binding (repeatable)")
-    bind_p.add_argument("--replace", action="store_true", help="Replace existing binding instead of merging")
+    bind_p.add_argument("--note", default=None, help="Short human/AI note about preinstalled remote tools on this host")
+    bind_p.add_argument("--path", action="append", default=None, help="Replace PATH entries for this host slot (repeatable)")
+    bind_p.add_argument("--add-path", action="append", default=[], help="Append PATH entry to this host slot (repeatable)")
+    bind_p.add_argument("--remove-path", action="append", default=[], help="Remove PATH entry from this host slot (repeatable)")
+    bind_p.add_argument("--env", action="append", default=[], help="KEY=VALUE env var for this host slot (repeatable)")
+    bind_p.add_argument("--unset-env", action="append", default=[], help="Remove an env key from this host slot (repeatable)")
+    bind_p.add_argument("--default", action="store_true", help="Set --host as default_host for this binding scope")
+    bind_p.add_argument("--replace", action="store_true", help="Replace existing target host slot instead of merging")
 
-    unbind_p = sub.add_parser("unbind", parents=[common], help="Remove a private repo or checkout binding")
+    unbind_p = sub.add_parser("unbind", parents=[common], help="Remove a private repo/checkout binding (or a single --host slot)")
     unbind_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     unbind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout")
 
@@ -216,21 +247,39 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
 
     if act == "hosts":
         return svc.op_hosts(config=config_path), pretty, False
+    if act == "host":
+        if args.host_action == "probe":
+            return svc.op_host_probe(
+                args.target, port=args.port, root=args.root, paths=args.path, config=config_path,
+            ), pretty, False
+        if args.host_action == "upsert":
+            return svc.op_host_upsert(
+                args.name, ssh=args.ssh, port=args.port, clear_port=args.clear_port,
+                root=args.root,
+                gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
+                clear_gpus=args.clear_gpus,
+                locks_dir=args.locks_dir, clear_locks_dir=args.clear_locks_dir,
+                paths=args.path, add_paths=args.add_path, remove_paths=args.remove_path,
+                env_vars=parse_env_items(args.env) if args.env else None,
+                unset_env=args.unset_env, note=args.note,
+                default=args.default, replace=args.replace, config=config_path,
+            ), pretty, False
     if act == "init":
         return svc.op_init(
             args.target, name=args.name, port=args.port, root=args.root,
-            default=args.default, force=args.force, config=config_path,
+            note=args.note, default=args.default, force=args.force, config=config_path,
         ), pretty, False
     if act == "bind":
         return svc.op_bind(
             args.repo, scope=args.scope, host=cli_host or "", workspace=args.workspace,
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
-            clear_gpus=args.clear_gpus, note=args.note, paths=args.path,
+            clear_gpus=args.clear_gpus, note=args.note,
+            paths=args.path, add_paths=args.add_path, remove_paths=args.remove_path,
             env_vars=parse_env_items(args.env) if args.env else None,
-            unset_env=args.unset_env, replace=args.replace, config=config_path,
+            unset_env=args.unset_env, default=args.default, replace=args.replace, config=config_path,
         ), pretty, False
     if act == "unbind":
-        return svc.op_unbind(args.repo, scope=args.scope), pretty, False
+        return svc.op_unbind(args.repo, scope=args.scope, host=cli_host or ""), pretty, False
     if act == "config":
         return svc.op_config(
             repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,

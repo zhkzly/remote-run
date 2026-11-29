@@ -189,6 +189,87 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertEqual(res["failed_commands"], ["missing_tool"])
             self.assertEqual(len(res["gpu"]["observed"]), 2)
             self.assertEqual(res["gpu"]["observed"][0]["uuid"], "GPU-aaaa")
+            self.assertEqual(res["gpu"]["observed"][0]["locked_by_runs"], [])
+
+    def test_doctor_gpu_metrics_wsl2_na_fallback_and_probe_init_facts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            bin_dir = base / "bin"
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+            # Fake nvidia-smi returning WSL2-style [N/A] / [Not Supported] for utilization/free on GPU 0
+            # and numeric values on GPU 1.
+            make_exec(
+                bin_dir / "nvidia-smi",
+                "#!/bin/sh\n"
+                "printf '0, GPU-wsl0, RTX 4090, 24564 MiB, [N/A], [Not Supported], [N/A]\\n'\n"
+                "printf '1, GPU-nat1, RTX 4090, 24564 MiB, 1024 MiB, 23540 MiB, 17 %%\\n'\n",
+            )
+            # Simulate a live running job holding GPU-nat1 lock in runs/run-live/
+            rw.ensure_root_owned(root)
+            run_dir = root / "runs" / "run-live"
+            run_dir.mkdir(parents=True)
+            locks_dir = root / "locks"
+            (run_dir / "request.json").write_text(json.dumps({
+                "locks_dir": str(locks_dir),
+                "gpu_lock_keys": ["gpu-GPU-nat1"],
+            }))
+            (run_dir / "state.json").write_text(json.dumps({
+                "status": "running",
+                "worker_pid": os.getpid(),
+                "worker_identity": rw.process_identity(os.getpid()),
+                "held_gpu_locks": ["gpu-GPU-nat1"],
+            }))
+
+            doc = rw.control({
+                "protocol_version": 2,
+                "action": "doctor",
+                "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0, 1]}},
+                "path_layers": [{"source": "host", "entry": str(bin_dir), "allow_pending": False}],
+                "check_cmds": [],
+            })
+            obs = doc["gpu"]["observed"]
+            self.assertIsNone(obs[0]["memory_used_mib"])
+            self.assertIsNone(obs[0]["memory_free_mib"])
+            self.assertIsNone(obs[0]["utilization_gpu_pct"])
+            self.assertEqual(obs[0]["locked_by_runs"], [])
+            self.assertEqual(obs[1]["memory_used_mib"], 1024)
+            self.assertEqual(obs[1]["memory_free_mib"], 23540)
+            self.assertEqual(obs[1]["utilization_gpu_pct"], 17)
+            self.assertEqual(obs[1]["locked_by_runs"], ["run-live"])
+            self.assertEqual(doc["gpu"]["active_gpu_runs"], ["run-live"])
+
+            # probe_init returns pure machine facts (system + filesystems + gpus) read-only.
+            pr = rw.control({
+                "protocol_version": 2,
+                "action": "probe_init",
+                "host": {"name": "box", "root": str(base / "new-root"), "path": [str(bin_dir)]},
+            })
+            self.assertFalse((base / "new-root").exists())
+            self.assertEqual(pr["root_state"], "pending")
+            self.assertIn("os", pr["system"])
+            self.assertIsInstance(pr["filesystems"], list)
+            self.assertEqual(len(pr["gpus"]), 2)
+
+            # If 7-field nvidia-smi fails (driver rejects metric field), doctor falls back to 4-field query!
+            make_exec(
+                bin_dir / "nvidia-smi",
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *utilization.gpu*) exit 2 ;;\n"
+                "  *) printf '0, GPU-fb0, OldGPU, 8192 MiB\\n' ;;\n"
+                "esac\n",
+            )
+            doc_fb = rw.control({
+                "protocol_version": 2,
+                "action": "doctor",
+                "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0]}},
+                "path_layers": [{"source": "host", "entry": str(bin_dir), "allow_pending": False}],
+                "check_cmds": [],
+            })
+            self.assertEqual(doc_fb["gpu"]["observed"][0]["uuid"], "GPU-fb0")
+            self.assertIsNone(doc_fb["gpu"]["observed"][0]["utilization_gpu_pct"])
 
     def test_gpu_allocation_sorted_uuid_locks_and_requested_order(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -14,6 +14,7 @@ Describes **machines only** (no project bindings or language-specific keys).
 | `[hosts.<name>].ssh` | string | required | OpenSSH alias from `~/.ssh/config` or `user@host` |
 | `[hosts.<name>].port` | int `1..65535` | OpenSSH default | Optional SSH port |
 | `[hosts.<name>].root` | remote path | `~/.local/share/remote-run-v2` | Level 1 remote state root |
+| `[hosts.<name>].note` | string (1-line) | `""` | Machine profile note (e.g. GPU VRAM, OS/WSL2, disk) |
 | `[hosts.<name>].path` | list[abs/`~/`] | `[]` | Machine-wide shared `PATH` prepends |
 | `[hosts.<name>.env]` | map[str, str] | `{}` | Machine-wide shared literal env vars |
 | `[hosts.<name>.gpu].devices` | list[int] | omitted (CPU-only) | Declared NVIDIA GPU indices |
@@ -36,10 +37,10 @@ Machine-agnostic policy shared across all developers and worktrees.
 | `[pull].exclude` | list[glob] | `[]` | Artifact-relative globs skipped unless selected via `--artifact` |
 
 ### Layer 3: Private XDG Bindings (`$XDG_CONFIG_HOME/remote-run/bindings/<scope>-<sha256>.toml`)
-Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the target repo):
-- **`--scope repo`** (keyed by canonical `git-common-dir`): inherited automatically by **every linked Git worktree**. Allowed keys: `schema_version`, `host`, `host_endpoint` (automatically recorded endpoint fingerprint `ssh|port|root`), `gpus`, `note`, `path`, `env`.
-- **`--scope checkout`** (keyed by canonical checkout root): applies to **this checkout/worktree only**, and also allows `workspace` (Level 3 directory `workspaces/<workspace>`).
-- **Cross-host safety**: Host-bound fields (`gpus`, `note`, `path`, `env`) require both `host` and `host_endpoint`. If you pass `--host other-box` or point the alias to a different endpoint, host-bound fields from the previous target are NOT applied (and reported under `skipped_bindings`), while checkout `workspace` remains portable.
+Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the target repo). Bindings support **per-host slots** (`[hosts.<name>]`) so the same project can store isolated `gpus`, `note`, `path`, `env`, and `host_endpoint` for multiple machines simultaneously (e.g. a 12 GB desktop for light tasks and a 24 GB host for heavy tasks):
+- **`--scope repo`** (keyed by canonical `git-common-dir`): inherited automatically by **every linked Git worktree**. Top-level keys: `schema_version`, `default_host`, `[hosts.<name>]` (`host_endpoint`, `gpus`, `note`, `path`, `[hosts.<name>.env]`).
+- **`--scope checkout`** (keyed by canonical checkout root): applies to **this checkout/worktree only**, and also allows portable top-level `workspace` (Level 3 directory `workspaces/<workspace>`).
+- **Multi-host default & safety**: Adding a second host via `bind --host other-box ...` preserves the existing `default_host` unless `--default` is passed; `--replace` replaces only the target host slot; `unbind --host other-box` removes only that slot (clearing `default_host` if it matched). Host-bound fields require a matching `host_endpoint` (`ssh|port|root`); stale or missing slots are reported under `skipped_bindings` while `remote_config` exposes a redacted `bound_hosts` summary. Legacy v2 single-host flat bindings are upgraded automatically on next write.
 
 ### Unified Precedence
 - **Host**: `--host` > checkout binding > repo binding > `default_host` > sole configured host.
@@ -63,12 +64,14 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 
 | CLI Subcommand | MCP Tool | Purpose |
 | --- | --- | --- |
-| `remote-run hosts` | `remote_hosts` | List configured hosts (env values redacted) |
-| `remote-run init <target>` | — | Probe SSH target and write `hosts.toml` entry |
-| `remote-run bind --scope repo\|checkout ...` | `remote_bind` | Create/update private XDG binding |
-| `remote-run unbind --scope repo\|checkout` | `remote_unbind` | Remove private XDG binding |
-| `remote-run config` | `remote_config` | Inspect merged workspace, PATH layers, env origins, note, GPUs, sync/pull policies |
-| `remote-run doctor --check-cmd ...` | `remote_doctor` | Strictly read-only check of SSH, tools, PATH layers, bare/literal commands, GPUs |
+| `remote-run hosts` | `remote_hosts` | List configured hosts (`configured=false` if `hosts.toml` does not exist yet; env values redacted) |
+| `remote-run host probe <target>` | `remote_host_probe` | Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, `bash/tmux/rsync`) before writing `hosts.toml` |
+| `remote-run host upsert <name> ...` | `remote_host_upsert` | Atomically create or merge-update a host entry in `hosts.toml` (`--note`, `--root`, `--gpus`, `--add-path`, `--env`, `--default`) |
+| `remote-run init <target>` | — | Convenience CLI shortcut: probe SSH target and write `hosts.toml` entry |
+| `remote-run bind --scope repo\|checkout ...` | `remote_bind` | Create/merge a per-host slot in private XDG binding (`--host`, `--default`, `--add-path`/`--remove-path`, `--replace`) |
+| `remote-run unbind --scope repo\|checkout [--host H]` | `remote_unbind` | Remove entire private XDG binding or only a single `--host` slot |
+| `remote-run config` | `remote_config` | Inspect merged workspace, `host.note`, `bound_hosts` summary, PATH layers, env origins, note, GPUs, sync/pull policies |
+| `remote-run doctor --check-cmd ...` | `remote_doctor` | Strictly read-only check of SSH, tools, PATH layers, commands, live GPU VRAM/utilization (WSL2-safe), and `locked_by_runs` |
 | `remote-run sync [--dry-run]` | `remote_sync` | Manifest sync with untracked budget guard and ghost cleanup |
 | `remote-run exec [-- CMD \| --shell STR]` | `remote_exec` | Sync (optional) and run `argv` xor `shell` (CPU default; `--gpus` opt-in; ad-hoc host runs use `--no-project --no-sync` in CLI or omit `repo` + `no_sync=true` in MCP) |
 | `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice (pass `--host` from receipt or `--repo`) |

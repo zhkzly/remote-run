@@ -11,6 +11,7 @@ default_host = "builder"
 ssh = "linux-builder"                   # ~/.ssh/config alias or "user@host"
 # port = 22
 # root = "~/.local/share/remote-run-v2"
+# note = "2x RTX 4090 24GB, native Linux, /data NVMe"
 # path = ["~/.local/bin", "~/.cargo/bin"]
 
 # [hosts.builder.env]
@@ -45,7 +46,7 @@ exclude = ["**/*.trace"]
 ```
 
 ### C. Private XDG Bindings (`~/.config/remote-run/bindings/`)
-Managed via `remote-run bind` / `remote_bind` (never dirties the Git repo). Every host-bound binding automatically records `host_endpoint` (`ssh|port|root`) so host-specific fields (`gpus`, `note`, `path`, `env`) never leak if the host alias is retargeted:
+Managed via `remote-run bind` / `remote_bind` (never dirties the Git repo). Each binding file stores an optional `default_host` and per-host `[hosts.<name>]` slots (each recording `host_endpoint = ssh|port|root`), so the same project can keep isolated envs/paths/GPUs for multiple independent machines without overwriting each other:
 - `--scope repo`: keyed by `git-common-dir`, inherited by **all linked Git worktrees**.
   ```bash
   remote-run bind --scope repo --host builder --gpus 0 \
@@ -54,11 +55,18 @@ Managed via `remote-run bind` / `remote_bind` (never dirties the Git repo). Ever
     --env VIRTUAL_ENV=/opt/envs/proj \
     --env PYTHONUNBUFFERED=1 \
     --env DATA_ROOT=/srv/data/v2
+
+  # Add a second isolated host to the SAME repo (keeps existing default_host unless --default is passed)
+  remote-run bind --scope repo --host big-gpu --gpus 0,1 \
+    --note "24GB heavy training env at /data/envs/proj" \
+    --path /data/envs/proj/bin \
+    --env DATA_ROOT=/data/datasets/v2
   ```
-- `--scope checkout`: keyed by worktree root, overrides `workspace` and/or host-bound settings for one worktree.
+- `--scope checkout`: keyed by worktree root, overrides `workspace` and/or per-host settings for one worktree.
   ```bash
   remote-run bind --scope checkout --host builder --workspace exp-a --gpus 1
   ```
+- Remove one host slot without affecting others: `remote-run unbind --scope repo --host big-gpu`.
 
 ---
 

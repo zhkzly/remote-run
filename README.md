@@ -74,11 +74,13 @@ default_host = "builder"
 ssh = "linux-builder"                   # ~/.ssh/config alias or "user@host"
 # port = 22
 # root = "~/.local/share/remote-run-v2"
+# note = "CPU-only Linux builder"
 # path = ["~/.local/bin", "~/.cargo/bin"]
 
 # Optional: declare GPUs only on CUDA hosts; omit on pure CPU machines
 # [hosts.gpu-workstation]
 # ssh = "workstation"
+# note = "2x RTX 4090 24GB, /data NVMe"
 # [hosts.gpu-workstation.gpu]
 # devices = [0, 1]
 ```

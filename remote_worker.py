@@ -850,14 +850,25 @@ def trusted_tool(name: str, trusted_path: str) -> str:
 
 # === Component 4: Optional NVIDIA GPU Inventory & UUID-Ordered Locking ===
 
-def query_nvidia_gpus(trusted_path: str) -> list[dict]:
+def _parse_gpu_metric_int(raw: str) -> int | None:
+    text = raw.strip()
+    if not text or "n/a" in text.lower() or "not supported" in text.lower():
+        return None
+    m = re.search(r"([0-9]+)", text)
+    return int(m.group(1)) if m else None
+
+
+def query_nvidia_gpus(trusted_path: str, *, include_metrics: bool = False) -> list[dict]:
     smi = shutil.which("nvidia-smi", path=trusted_path)
     if not smi:
         raise ValueError("Host has [gpu] configured but 'nvidia-smi' was not found in trusted host PATH")
-    raw = run_cmd(
-        [smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"],
-        timeout=10,
-    )
+    fields = "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu" if include_metrics else "index,uuid,name,memory.total"
+    try:
+        raw = run_cmd([smi, f"--query-gpu={fields}", "--format=csv,noheader"], timeout=10)
+    except (RuntimeError, OSError):
+        if not include_metrics:
+            raise
+        raw = run_cmd([smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"], timeout=10)
     gpus: list[dict] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -865,16 +876,116 @@ def query_nvidia_gpus(trusted_path: str) -> list[dict]:
             continue
         parts = [p.strip() for p in line.split(",")]
         if len(parts) >= 4 and parts[0].isdigit() and parts[1]:
-            mem_match = re.search(r"([0-9]+)", parts[3])
-            gpus.append({
+            entry: dict = {
                 "index": int(parts[0]),
                 "uuid": parts[1],
                 "name": parts[2],
-                "memory_mib": int(mem_match.group(1)) if mem_match else None,
-            })
+                "memory_mib": _parse_gpu_metric_int(parts[3]),
+            }
+            if include_metrics:
+                entry["memory_used_mib"] = _parse_gpu_metric_int(parts[4]) if len(parts) > 4 else None
+                entry["memory_free_mib"] = _parse_gpu_metric_int(parts[5]) if len(parts) > 5 else None
+                entry["utilization_gpu_pct"] = _parse_gpu_metric_int(parts[6]) if len(parts) > 6 else None
+            gpus.append(entry)
         else:
             raise ValueError(f"Unexpected nvidia-smi output line: {line!r}")
     return gpus
+
+
+def probe_host_system(root: Path, trusted_path: str) -> dict:
+    """Pure read-only machine facts (OS/WSL2, CPU, RAM, real filesystems, base tools, GPUs)."""
+    os_name = ""
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                os_name = line.split("=", 1)[1].strip().strip('"').strip("'")
+                break
+    except OSError:
+        pass
+    uname = os.uname()
+    if not os_name:
+        os_name = f"{uname.sysname} {uname.release}"
+
+    is_wsl2 = False
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
+        is_wsl2 = "microsoft" in proc_ver
+    except OSError:
+        pass
+
+    ram_gib: float | None = None
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    ram_gib = round(int(parts[1]) / (1024 * 1024), 1)
+                break
+    except OSError:
+        pass
+
+    pseudo_fs = {
+        "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "overlay", "squashfs",
+        "autofs", "debugfs", "tracefs", "securityfs", "pstore", "mqueue", "hugetlbfs", "rpc_pipefs",
+        "fusectl", "binfmt_misc", "configfs", "efivarfs", "nsfs", "ramfs", "bpf", "fuse.portal",
+    }
+    by_dev: dict[int, dict] = {}
+    try:
+        for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mnt = parts[1].replace("\\040", " ")
+            fstype = parts[2]
+            if fstype in pseudo_fs or mnt.startswith(("/proc", "/sys", "/dev", "/run", "/snap")):
+                continue
+            try:
+                st = os.stat(mnt)
+                sv = os.statvfs(mnt)
+            except OSError:
+                continue
+            total_bytes = sv.f_blocks * sv.f_frsize
+            free_bytes = sv.f_bavail * sv.f_frsize
+            if total_bytes <= 0:
+                continue
+            cand = {
+                "mount": mnt,
+                "fstype": fstype,
+                "total_gib": round(total_bytes / (1024 ** 3), 1),
+                "free_gib": round(free_bytes / (1024 ** 3), 1),
+                "is_wsl_drvfs": bool(is_wsl2 and (fstype in ("9p", "drvfs") or mnt.startswith("/mnt/"))),
+            }
+            prev = by_dev.get(st.st_dev)
+            if prev is None or len(mnt) < len(prev["mount"]):
+                by_dev[st.st_dev] = cand
+    except OSError:
+        pass
+    filesystems = sorted(by_dev.values(), key=lambda x: (-x["free_gib"], x["mount"]))[:16]
+
+    wsl_nvidia_smi_hint = ""
+    if is_wsl2 and not shutil.which("nvidia-smi", path=trusted_path) and os.access("/usr/lib/wsl/lib/nvidia-smi", os.X_OK):
+        wsl_nvidia_smi_hint = "/usr/lib/wsl/lib"
+
+    root_error = ""
+    try:
+        root_state = ensure_root_owned(root, dry_run=True)
+    except ValueError as exc:
+        root_state = "invalid"
+        root_error = str(exc)
+
+    return {
+        "hostname": uname.nodename,
+        "os": os_name,
+        "arch": uname.machine,
+        "is_wsl2": is_wsl2,
+        "cpu_count": os.cpu_count(),
+        "ram_gib": ram_gib,
+        "home_dir": str(Path.home()),
+        "filesystems": filesystems,
+        "root_state": root_state,
+        "root_error": root_error,
+        "wsl_nvidia_smi_hint": wsl_nvidia_smi_hint,
+    }
 
 
 def resolve_gpu_allocation(
@@ -1372,6 +1483,50 @@ def _resolved_locks_dir(req: dict) -> Path | None:
         return Path(expand_remote_path(raw, "locks_dir")).resolve()
     except (ValueError, OSError, RuntimeError):
         return None
+
+
+def active_gpu_runs_by_lock(root: Path, locks_dir: Path | None) -> tuple[dict[str, list[str]], list[str]]:
+    """Read-only scan of runs/*/state.json to report live remote-run jobs holding GPU locks."""
+    if locks_dir is None:
+        return {}, []
+    try:
+        target_locks = locks_dir.resolve()
+        runs_dir = root / "runs"
+        if not runs_dir.is_dir():
+            return {}, []
+        children = sorted(runs_dir.iterdir())
+    except OSError:
+        return {}, []
+    by_lock: dict[str, list[str]] = {}
+    active_runs: list[str] = []
+    for child in children:
+        try:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            st_p = child / "state.json"
+            req_p = child / "request.json"
+            if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
+                continue
+            req = read_json(req_p)
+            st = read_json(st_p)
+            if not isinstance(req, dict) or not isinstance(st, dict):
+                continue
+            if st.get("status") in TERMINAL or not run_process_alive(st):
+                continue
+            other_locks = _resolved_locks_dir(req)
+            if other_locks is None or other_locks != target_locks:
+                continue
+            held = _valid_lock_keys(st.get("held_gpu_locks"))
+            if not held and st.get("status") == "running":
+                held = _valid_lock_keys(req.get("gpu_lock_keys"))
+            if not held:
+                continue
+            active_runs.append(child.name)
+            for lk in sorted(held):
+                by_lock.setdefault(lk, []).append(child.name)
+        except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+            continue
+    return by_lock, active_runs
 
 
 def queue_holder_runs(root: Path, job: Path, req: dict) -> list[str]:
@@ -2578,17 +2733,34 @@ def control(payload: dict) -> dict | None:
         validate_remote_root(root)
         tools = {t: shutil.which(t, path=trusted_path) for t in ("bash", "tmux", "rsync")}
         missing_tools = [t for t, found in tools.items() if not found]
+        sys_info = probe_host_system(root, trusted_path)
+        gpu_path = trusted_path
+        if sys_info.get("wsl_nvidia_smi_hint"):
+            gpu_path = f"{sys_info['wsl_nvidia_smi_hint']}:{trusted_path}" if trusted_path else sys_info["wsl_nvidia_smi_hint"]
         gpus = []
-        if shutil.which("nvidia-smi", path=trusted_path):
+        if shutil.which("nvidia-smi", path=gpu_path):
             with suppress(RuntimeError, ValueError, OSError):
-                gpus = query_nvidia_gpus(trusted_path)
+                gpus = query_nvidia_gpus(gpu_path, include_metrics=True)
         return {
             "status": "ok",
             "tools": tools,
             "missing_tools": missing_tools,
             "gpus": gpus,
             "resolved_root": str(root),
+            "root_state": sys_info["root_state"],
+            "root_error": sys_info["root_error"],
             "python_version": sys.version.split()[0],
+            "system": {
+                "hostname": sys_info["hostname"],
+                "os": sys_info["os"],
+                "arch": sys_info["arch"],
+                "is_wsl2": sys_info["is_wsl2"],
+                "cpu_count": sys_info["cpu_count"],
+                "ram_gib": sys_info["ram_gib"],
+                "home_dir": sys_info["home_dir"],
+            },
+            "filesystems": sys_info["filesystems"],
+            "wsl_nvidia_smi_hint": sys_info["wsl_nvidia_smi_hint"],
         }
 
     if action == "doctor":
@@ -2643,7 +2815,11 @@ def control(payload: dict) -> dict | None:
         if gpu_cfg:
             configured = validate_gpu_indices(gpu_cfg.get("devices", []), "host.gpu.devices")
             try:
-                observed = query_nvidia_gpus(trusted_path)
+                observed = query_nvidia_gpus(trusted_path, include_metrics=True)
+                by_lock, active_gpu_runs = active_gpu_runs_by_lock(root, locks_dir)
+                for g in observed:
+                    lk = f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', g['uuid'])}"
+                    g["locked_by_runs"] = by_lock.get(lk, [])
                 by_idx = {g["index"]: g for g in observed}
                 missing_idx = [i for i in configured if i not in by_idx]
                 gpu_report = {
@@ -2651,6 +2827,7 @@ def control(payload: dict) -> dict | None:
                     "observed": observed,
                     "missing_devices": missing_idx,
                     "locks_dir": str(locks_dir),
+                    "active_gpu_runs": active_gpu_runs,
                 }
                 if missing_idx:
                     gpu_error = f"Configured GPU index(es) not found: {missing_idx}"

@@ -21,9 +21,9 @@
 
 | 文件 | 归属与职责 | 是否进 Git / 是否上传 |
 | --- | --- | --- |
-| `~/.config/remote-run/hosts.toml` | **只描述机器本身**（`ssh`、`port`、`root`、机器全局 `path`/`env`、可选 `[gpu]`），零项目信息 | 否 / 否 |
+| `~/.config/remote-run/hosts.toml` | **只描述机器本身**（`ssh`、`port`、`root`、`note` 机器画像、机器全局 `path`/`env`、可选 `[gpu]`），零项目信息 | 否 / 否 |
 | `<repo>/.remote-run.toml`（可选） | **团队通用项目策略**（`project`、工作区相对 `path`、通用 `[env]`、`[workspace].shared`、`[sync]`、`[pull]`） | 可提交 / 否 |
-| `~/.config/remote-run/bindings/*.toml`（可选） | **本机私有绑定**（`remote-run bind` 写入）：`--scope repo` 由同仓库全部 worktree 自动继承；`--scope checkout` 仅覆盖当前 worktree（含自定义 `workspace`） | 否 / 否（零污染仓库） |
+| `~/.config/remote-run/bindings/*.toml`（可选） | **本机私有绑定**（`remote-run bind` 写入，按主机分槽 `[hosts.<name>]`，同项目可并存多台孤立主机）：`--scope repo` 由同仓库全部 worktree 自动继承；`--scope checkout` 仅覆盖当前 worktree（含自定义 `workspace`） | 否 / 否（零污染仓库） |
 
 **统一优先级链**（从低到高）：
 - `PATH`：`远端 SSH 基准 < hosts.toml < .remote-run.toml < repo 绑定 < checkout 绑定 < 单次 --path`（越具体越靠左）。

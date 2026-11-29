@@ -64,8 +64,35 @@ def continuation(host: dict, run_id: str, config_path: Path | None = None, *, st
     return base
 
 
+def _apply_path_mutations(
+    base_paths: list[str],
+    *,
+    paths: list[str] | None,
+    add_paths: list[str] | tuple[str, ...],
+    remove_paths: list[str] | tuple[str, ...],
+    label: str,
+    allow_relative: bool,
+) -> list[str]:
+    if paths is not None and (add_paths or remove_paths):
+        raise ValueError("Cannot combine paths with add_paths/remove_paths")
+    if paths is not None:
+        return [validate_path_entry(p, label, allow_relative=allow_relative) for p in paths]
+    out = list(base_paths)
+    if remove_paths:
+        rem = {validate_path_entry(p, label, allow_relative=allow_relative) for p in remove_paths}
+        out = [p for p in out if p not in rem]
+    if add_paths:
+        for p in add_paths:
+            norm = validate_path_entry(p, label, allow_relative=allow_relative)
+            if norm not in out:
+                out.append(norm)
+    return out
+
+
 def op_hosts(*, config: str | Path | None = None) -> dict:
     cfg_path = resolve_config_path(config)
+    if not cfg_path.is_file():
+        return {"configured": False, "default_host": None, "config_path": str(cfg_path), "hosts": {}}
     default_host, hosts = load_hosts_config(cfg_path)
     redacted = {}
     for hname, h in hosts.items():
@@ -73,7 +100,196 @@ def op_hosts(*, config: str | Path | None = None) -> dict:
             **h,
             "env": {k: "<redacted>" for k in h.get("env", {})},
         }
-    return {"default_host": default_host, "config_path": str(cfg_path), "hosts": redacted}
+    return {"configured": True, "default_host": default_host, "config_path": str(cfg_path), "hosts": redacted}
+
+
+def op_host_probe(
+    target: str,
+    *,
+    port: int | None = None,
+    root: str = "",
+    paths: list[str] = (),
+    config: str | Path | None = None,
+) -> dict:
+    """Strictly read-only probe of an SSH target (OS/WSL2, CPU/RAM, disks, GPUs, base tools) before writing hosts.toml."""
+    cfg_path = resolve_config_path(config)
+    clean_target = ssh_target(target, "target")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)):
+        raise ValueError("--port must be an integer between 1 and 65535")
+    root_cfg = remote_path(root, "root") if root else DEFAULT_REMOTE_ROOT
+    norm_paths = [validate_path_entry(p, "host.path", allow_relative=False) for p in paths]
+    default_base = clean_target.split("@", 1)[1] if "@" in clean_target else clean_target
+    suggested_name = sanitize_id(default_base, "server")
+
+    probe_host = {"name": suggested_name, "ssh": clean_target, "port": port, "root": root_cfg, "path": norm_paths, "gpu": None}
+    probe = ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30, read_only_transport=True)
+
+    existing_matches: list[str] = []
+    if cfg_path.is_file():
+        _, existing_hosts = load_hosts_config(cfg_path)
+        for hname, h in existing_hosts.items():
+            if h["ssh"] == clean_target and h.get("port") == port:
+                existing_matches.append(hname)
+
+    return {
+        "ssh": clean_target,
+        "port": port,
+        "root": root_cfg,
+        "resolved_root": probe["resolved_root"],
+        "root_state": probe.get("root_state", "unknown"),
+        "root_error": probe.get("root_error", ""),
+        "suggested_name": suggested_name,
+        "existing_matches": existing_matches,
+        "tools": probe["tools"],
+        "missing_tools": probe["missing_tools"],
+        "gpus": probe.get("gpus", []),
+        "python_version": probe.get("python_version", ""),
+        "system": probe.get("system", {}),
+        "filesystems": probe.get("filesystems", []),
+        "wsl_nvidia_smi_hint": probe.get("wsl_nvidia_smi_hint", ""),
+    }
+
+
+def op_host_upsert(
+    name: str,
+    *,
+    ssh: str = "",
+    port: int | None = None,
+    clear_port: bool = False,
+    root: str = "",
+    gpus: list[int] | None = None,
+    clear_gpus: bool = False,
+    locks_dir: str = "",
+    clear_locks_dir: bool = False,
+    paths: list[str] | None = None,
+    add_paths: list[str] = (),
+    remove_paths: list[str] = (),
+    env_vars: dict[str, str] | None = None,
+    unset_env: list[str] = (),
+    note: str | None = None,
+    default: bool = False,
+    replace: bool = False,
+    config: str | Path | None = None,
+) -> dict:
+    """Atomically create or merge-update a host entry in hosts.toml without clobbering unrelated fields."""
+    host_name = identifier(name, "name")
+    if port is not None and clear_port:
+        raise ValueError("Cannot combine port and clear_port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)):
+        raise ValueError("port must be an integer between 1 and 65535")
+    if gpus is not None and clear_gpus:
+        raise ValueError("Cannot combine gpus and clear_gpus")
+    if locks_dir and clear_locks_dir:
+        raise ValueError("Cannot combine locks_dir and clear_locks_dir")
+    if clear_gpus and (locks_dir or clear_locks_dir):
+        raise ValueError("Cannot combine clear_gpus with locks_dir/clear_locks_dir")
+
+    cfg_path = resolve_config_path(config)
+    cfg_path = cfg_path.parent.resolve() / cfg_path.name
+    check_directory_chain(cfg_path.parent, "Host configuration directory", trusted=True)
+    cfg_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    with open_lock(cfg_path.with_name(f".{cfg_path.name}.lock")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cfg_path.is_symlink():
+            raise ValueError(f"Refusing to update symlink host config: {cfg_path}")
+        current_default, updated_hosts = load_hosts_config(cfg_path) if cfg_path.exists() else (None, {})
+        existed = host_name in updated_hosts
+        base = None if (replace or not existed) else updated_hosts[host_name]
+
+        if ssh:
+            new_ssh = ssh_target(ssh, f"hosts.{host_name}.ssh")
+        elif base is not None:
+            new_ssh = base["ssh"]
+        else:
+            raise ValueError(f"Creating host {host_name!r} requires 'ssh'")
+
+        if clear_port:
+            new_port = None
+        elif port is not None:
+            new_port = port
+        else:
+            new_port = base["port"] if base is not None else None
+
+        new_root = remote_path(root, f"hosts.{host_name}.root") if root else (base["root"] if base is not None else DEFAULT_REMOTE_ROOT)
+
+        new_note = note if note is not None else (base.get("note", "") if base is not None else "")
+        if not isinstance(new_note, str) or any(ord(c) < 32 for c in new_note):
+            raise ValueError("note must be a single-line string without control chars")
+
+        base_paths = list(base["path"]) if base is not None else []
+        new_paths = _apply_path_mutations(
+            base_paths, paths=paths, add_paths=add_paths, remove_paths=remove_paths,
+            label=f"hosts.{host_name}.path", allow_relative=False,
+        )
+
+        old_gpu = base["gpu"] if base is not None else None
+        if clear_gpus:
+            new_gpu = None
+        elif gpus is not None:
+            dev = validate_gpu_indices(gpus, f"hosts.{host_name}.gpu.devices")
+            if not dev:
+                raise ValueError("gpus must be non-empty (use clear_gpus=True for CPU-only host)")
+            if locks_dir:
+                ldir = remote_path(locks_dir, f"hosts.{host_name}.gpu.locks_dir")
+            elif clear_locks_dir:
+                ldir = join_remote_path(new_root, "locks")
+            elif old_gpu is not None and old_gpu.get("locks_dir") and old_gpu["locks_dir"] != join_remote_path(base["root"], "locks"):
+                ldir = old_gpu["locks_dir"]
+            else:
+                ldir = join_remote_path(new_root, "locks")
+            new_gpu = {"devices": dev, "locks_dir": ldir}
+        elif old_gpu is not None:
+            if locks_dir:
+                ldir = remote_path(locks_dir, f"hosts.{host_name}.gpu.locks_dir")
+            elif clear_locks_dir:
+                ldir = join_remote_path(new_root, "locks")
+            elif old_gpu["locks_dir"] == join_remote_path(base["root"], "locks"):
+                ldir = join_remote_path(new_root, "locks")
+            else:
+                ldir = old_gpu["locks_dir"]
+            new_gpu = {"devices": list(old_gpu["devices"]), "locks_dir": ldir}
+        else:
+            if locks_dir or clear_locks_dir:
+                raise ValueError("locks_dir requires a GPU-configured host (pass gpus=[...])")
+            new_gpu = None
+
+        gpu_managed = new_gpu is not None
+        new_env = dict(base["env"]) if base is not None else {}
+        for k in unset_env:
+            new_env.pop(k, None)
+        if env_vars:
+            new_env.update(check_env_map(env_vars, f"hosts.{host_name}.env", reject_reserved=True, gpu_managed=gpu_managed))
+        else:
+            check_env_map(new_env, f"hosts.{host_name}.env", reject_reserved=True, gpu_managed=gpu_managed)
+
+        updated_hosts[host_name] = {
+            "name": host_name,
+            "ssh": new_ssh,
+            "port": new_port,
+            "root": new_root,
+            "note": new_note,
+            "path": new_paths,
+            "env": new_env,
+            "gpu": new_gpu,
+        }
+        chosen_default = host_name if (default or current_default is None) else current_default
+        write_private_text(cfg_path, render_hosts_toml(chosen_default, updated_hosts))
+        saved_entry = updated_hosts[host_name]
+
+    return {
+        "config_path": str(cfg_path),
+        "created": not existed,
+        "host": host_name,
+        "default_host": chosen_default,
+        "ssh": saved_entry["ssh"],
+        "port": saved_entry["port"],
+        "root": saved_entry["root"],
+        "note": saved_entry["note"],
+        "path": saved_entry["path"],
+        "env_keys": sorted(saved_entry["env"]),
+        "gpu": saved_entry["gpu"],
+    }
 
 
 def op_init(
@@ -82,6 +298,7 @@ def op_init(
     name: str = "",
     port: int | None = None,
     root: str = "",
+    note: str = "",
     default: bool = False,
     force: bool = False,
     config: str | Path | None = None,
@@ -99,47 +316,41 @@ def op_init(
         if host_name in existing_hosts and not force:
             raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --force to update")
 
-    probe_host = {"name": host_name, "ssh": clean_target, "port": port, "root": root_cfg, "path": [], "gpu": None}
-    probe = ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30)
+    probe = op_host_probe(clean_target, port=port, root=root_cfg, config=cfg_path)
     if probe["missing_tools"]:
         raise ValueError(f"Compute host missing required tool(s): {', '.join(probe['missing_tools'])}")
 
     observed_gpus = probe.get("gpus", [])
     gpu_indices = [g["index"] for g in observed_gpus if isinstance(g.get("index"), int)]
-    new_entry = {
-        "name": host_name,
-        "ssh": clean_target,
-        "port": port,
-        "root": root_cfg,
-        "path": [],
-        "env": {},
-        "gpu": {"devices": gpu_indices, "locks_dir": join_remote_path(root_cfg, "locks")} if gpu_indices else None,
-    }
-
-    cfg_path = cfg_path.parent.resolve() / cfg_path.name
-    check_directory_chain(cfg_path.parent, "Host configuration directory", trusted=True)
-    cfg_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open_lock(cfg_path.with_name(f".{cfg_path.name}.lock")) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if cfg_path.is_symlink():
-            raise ValueError(f"Refusing to update symlink host config: {cfg_path}")
-        current_default, updated_hosts = load_hosts_config(cfg_path) if cfg_path.exists() else (None, {})
-        if host_name in updated_hosts and not force:
-            raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --force to update")
-        updated_hosts[host_name] = new_entry
-        chosen_default = host_name if (default or current_default is None) else current_default
-        write_private_text(cfg_path, render_hosts_toml(chosen_default, updated_hosts))
+    init_paths = [probe["wsl_nvidia_smi_hint"]] if probe.get("wsl_nvidia_smi_hint") else []
+    up = op_host_upsert(
+        host_name,
+        ssh=clean_target,
+        port=port,
+        clear_port=(port is None and force),
+        root=root_cfg,
+        gpus=gpu_indices if gpu_indices else None,
+        clear_gpus=(not gpu_indices and force),
+        paths=init_paths,
+        note=note,
+        default=default,
+        replace=force,
+        config=cfg_path,
+    )
     return {
-        "config_path": str(cfg_path),
+        "config_path": up["config_path"],
         "host": host_name,
-        "default_host": chosen_default,
+        "default_host": up["default_host"],
         "ssh": clean_target,
         "port": port,
         "root": root_cfg,
         "resolved_root": probe["resolved_root"],
+        "note": up["note"],
         "gpus": observed_gpus,
         "tools": probe["tools"],
         "python_version": probe.get("python_version", ""),
+        "system": probe.get("system", {}),
+        "filesystems": probe.get("filesystems", []),
     }
 
 
@@ -153,8 +364,11 @@ def op_bind(
     clear_gpus: bool = False,
     note: str | None = None,
     paths: list[str] | None = None,
+    add_paths: list[str] = (),
+    remove_paths: list[str] = (),
     env_vars: dict[str, str] | None = None,
     unset_env: list[str] = (),
+    default: bool = False,
     replace: bool = False,
     config: str | Path | None = None,
 ) -> dict:
@@ -169,92 +383,130 @@ def op_bind(
     _, hosts = load_hosts_config(cfg_path)
     repo_ctx = resolve_repo_context(Path(repo))
     key = repo_ctx["repo_binding_key"] if scope == "repo" else repo_ctx["checkout_binding_key"]
+    edited_host_box = {"host": ""}
 
     def mutate(loaded: dict) -> dict:
-        existing = {
-            "host": "", "host_endpoint": "", "workspace": "", "gpus": None, "note": "", "path": [], "env": {},
-        } if replace else loaded
-        target_host = identifier(host, "host") if host else existing["host"]
+        target_host = identifier(host, "host") if host else loaded["default_host"]
+        if default and not target_host:
+            raise ValueError("--default requires --host (or an existing default_host in this scope)")
         if target_host and target_host not in hosts:
             raise ValueError(f"Unknown host {target_host!r}; configured: {', '.join(hosts)}")
-        gpu_managed = bool(target_host and hosts[target_host]["gpu"] is not None)
-        target_ep = host_endpoint_id(hosts[target_host]) if target_host else ""
+        edited_host_box["host"] = target_host
 
-        # If switching host OR host endpoint changed/missing in existing binding, reset old host-bound fields.
-        host_changed = bool(
-            (host and existing["host"] and target_host != existing["host"])
-            or (existing["host"] and target_ep and existing.get("host_endpoint") != target_ep)
+        hosts_map = {h: dict(s) for h, s in loaded["hosts"].items()}
+        new_ws = identifier(workspace, "workspace") if workspace else (
+            "" if (replace and not target_host and scope == "checkout") else (loaded["workspace"] if scope == "checkout" else "")
         )
-        base_gpus = None if host_changed else existing["gpus"]
-        base_note = "" if host_changed else existing["note"]
-        base_paths = [] if host_changed else list(existing["path"])
-        base_env = {} if host_changed else dict(existing["env"])
 
-        new_ws = identifier(workspace, "workspace") if workspace else (existing["workspace"] if scope == "checkout" else "")
-        if clear_gpus:
-            new_gpus = None
-        elif gpus is not None:
-            new_gpus = validate_gpu_indices(gpus, "gpus")
-        else:
-            new_gpus = base_gpus
-
-        new_note = note if note is not None else base_note
-        if not isinstance(new_note, str) or any(ord(c) < 32 for c in new_note):
-            raise ValueError("note must be a single-line string without control chars")
-        new_paths = (
-            [validate_path_entry(p, "binding.path", allow_relative=True) for p in paths]
-            if paths is not None else base_paths
+        has_host_mutation = bool(
+            gpus is not None or clear_gpus or note is not None or paths is not None
+            or add_paths or remove_paths or env_vars or unset_env
         )
-        new_env = dict(base_env)
-        for k in unset_env:
-            new_env.pop(k, None)
-        if env_vars:
-            new_env.update(check_env_map(env_vars, "binding.env", reject_reserved=True, gpu_managed=gpu_managed))
-        else:
-            check_env_map(new_env, "binding.env", reject_reserved=True, gpu_managed=gpu_managed)
-
-        if (new_gpus is not None or new_paths or new_env or new_note) and not target_host:
+        if has_host_mutation and not target_host:
             raise ValueError("Setting host-specific fields (gpus/path/env/note) requires --host")
-        if new_gpus:
-            if not gpu_managed:
-                raise ValueError(f"Host {target_host!r} has no [gpu] configured; cannot bind gpus {new_gpus}")
-            declared = hosts[target_host]["gpu"]["devices"]
-            for idx in new_gpus:
-                if idx not in declared:
-                    raise ValueError(f"GPU {idx} is not in hosts.{target_host}.gpu.devices {declared}")
+
+        if target_host:
+            gpu_managed = hosts[target_host]["gpu"] is not None
+            target_ep = host_endpoint_id(hosts[target_host])
+            old_slot = None if replace else hosts_map.get(target_host)
+            ep_changed = bool(old_slot is not None and old_slot.get("host_endpoint") != target_ep)
+            if old_slot is None or ep_changed:
+                base_gpus = None
+                base_note = ""
+                base_paths: list[str] = []
+                base_env: dict[str, str] = {}
+            else:
+                base_gpus = old_slot["gpus"]
+                base_note = old_slot["note"]
+                base_paths = list(old_slot["path"])
+                base_env = dict(old_slot["env"])
+
+            if clear_gpus:
+                new_gpus = None
+            elif gpus is not None:
+                new_gpus = validate_gpu_indices(gpus, "gpus")
+            else:
+                new_gpus = base_gpus
+
+            new_note = note if note is not None else base_note
+            if not isinstance(new_note, str) or any(ord(c) < 32 for c in new_note):
+                raise ValueError("note must be a single-line string without control chars")
+            new_paths = _apply_path_mutations(
+                base_paths, paths=paths, add_paths=add_paths, remove_paths=remove_paths,
+                label="binding.path", allow_relative=True,
+            )
+            new_env = dict(base_env)
+            for k in unset_env:
+                new_env.pop(k, None)
+            if env_vars:
+                new_env.update(check_env_map(env_vars, "binding.env", reject_reserved=True, gpu_managed=gpu_managed))
+            else:
+                check_env_map(new_env, "binding.env", reject_reserved=True, gpu_managed=gpu_managed)
+
+            if new_gpus:
+                if not gpu_managed:
+                    raise ValueError(f"Host {target_host!r} has no [gpu] configured; cannot bind gpus {new_gpus}")
+                declared = hosts[target_host]["gpu"]["devices"]
+                for idx in new_gpus:
+                    if idx not in declared:
+                        raise ValueError(f"GPU {idx} is not in hosts.{target_host}.gpu.devices {declared}")
+
+            hosts_map[target_host] = {
+                "host_endpoint": target_ep,
+                "gpus": new_gpus,
+                "note": new_note,
+                "path": new_paths,
+                "env": new_env,
+            }
+
+        if default:
+            new_default = target_host
+        elif loaded["default_host"]:
+            new_default = loaded["default_host"]
+        elif target_host:
+            new_default = target_host
+        else:
+            new_default = ""
 
         return {
-            "host": target_host,
-            "host_endpoint": target_ep,
+            "default_host": new_default,
             "workspace": new_ws,
-            "gpus": new_gpus,
-            "note": new_note,
-            "path": new_paths,
-            "env": new_env,
+            "hosts": hosts_map,
         }
 
     saved, data = update_binding_atomic(scope, key, mutate)
+    edited_host = edited_host_box["host"]
+    slot = data["hosts"].get(edited_host) if edited_host else None
     return {
         "bound": True,
         "scope": scope,
         "file": str(saved),
         "repo_root": str(repo_ctx["repo_root"]),
-        "host": data["host"],
+        "host": edited_host,
+        "default_host": data["default_host"],
+        "bound_hosts": sorted(data["hosts"]),
         "workspace": data["workspace"],
-        "gpus": data["gpus"],
-        "note": data["note"],
-        "path": data["path"],
-        "env_keys": sorted(data["env"]),
+        "gpus": slot["gpus"] if slot else None,
+        "note": slot["note"] if slot else "",
+        "path": slot["path"] if slot else [],
+        "env_keys": sorted(slot["env"]) if slot else [],
     }
 
 
-def op_unbind(repo: str | Path, *, scope: str = "checkout") -> dict:
+def op_unbind(repo: str | Path, *, scope: str = "checkout", host: str = "") -> dict:
     if scope not in ("repo", "checkout"):
         raise ValueError("scope must be 'repo' or 'checkout'")
     repo_ctx = resolve_repo_context(Path(repo))
     key = repo_ctx["repo_binding_key"] if scope == "repo" else repo_ctx["checkout_binding_key"]
-    path, existed = delete_binding(scope, key)
-    return {"unbound": True, "scope": scope, "file": str(path), "existed": existed}
+    path, existed, file_deleted = delete_binding(scope, key, host=host)
+    return {
+        "unbound": True,
+        "scope": scope,
+        "host": host,
+        "file": str(path),
+        "existed": existed,
+        "file_deleted": file_deleted,
+    }
 
 
 def op_config(
@@ -313,6 +565,7 @@ def op_doctor(
         "session": identifier(session, "session") if session else "",
     }, read_only_transport=True)
     res["host_origin"] = resolved["host_origin"]
+    res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]
     return res
 
@@ -730,6 +983,8 @@ def op_prune(
 
 OPERATIONS = {
     "hosts": op_hosts,
+    "host_probe": op_host_probe,
+    "host_upsert": op_host_upsert,
     "init": op_init,
     "bind": op_bind,
     "unbind": op_unbind,

@@ -9,6 +9,7 @@ default_host = "builder"
 ssh = "linux-builder"                         # ~/.ssh/config alias or "user@host"
 # port = 22                                   # Optional custom SSH port (1-65535)
 # root = "~/.local/share/remote-run-v2"       # Optional remote state root
+# note = "CPU-only 16-core Linux builder"     # Optional single-line machine profile note
 # path = ["~/.local/bin", "~/.cargo/bin"]     # Optional machine-wide shared PATH entries
 
 # [hosts.builder.env]                         # Optional machine-wide shared env vars (e.g. caches)
@@ -18,6 +19,7 @@ ssh = "linux-builder"                         # ~/.ssh/config alias or "user@hos
 [hosts.gpu-workstation]
 ssh = "workstation"
 root = "/srv/remote-run-v2"
+note = "2x RTX 4090 24GB, native Linux, /srv NVMe"
 path = ["~/.local/bin"]
 
 [hosts.gpu-workstation.gpu]

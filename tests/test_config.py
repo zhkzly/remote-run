@@ -244,6 +244,145 @@ class ConfigAndBindingsTests(unittest.TestCase):
                 config=self.hosts_file,
             )
 
+    def test_cold_start_hosts_and_incremental_host_upsert_with_note(self):
+        # Missing hosts.toml returns configured=False rather than raising.
+        cold = svc.op_hosts(config=self.hosts_file)
+        self.assertFalse(cold["configured"])
+        self.assertEqual(cold["hosts"], {})
+        self.assertIsNone(cold["default_host"])
+
+        # Create first host via host_upsert (auto-becomes default_host).
+        h1 = svc.op_host_upsert(
+            "desktop",
+            ssh="linux_desktop",
+            root="/srv/rr-v2",
+            gpus=[0],
+            paths=["~/.local/bin"],
+            env_vars={"HF_HOME": "/srv/hf"},
+            note="12GB RTX 3060, local Linux",
+            config=self.hosts_file,
+        )
+        self.assertTrue(h1["created"])
+        self.assertEqual(h1["default_host"], "desktop")
+        self.assertEqual(h1["note"], "12GB RTX 3060, local Linux")
+
+        # Merge-update desktop: add_paths and update note without losing ssh/gpus/env!
+        h1_upd = svc.op_host_upsert(
+            "desktop",
+            add_paths=["/opt/tools/bin"],
+            note="12GB RTX 3060, /srv 1TB",
+            config=self.hosts_file,
+        )
+        self.assertFalse(h1_upd["created"])
+        self.assertEqual(h1_upd["path"], ["~/.local/bin", "/opt/tools/bin"])
+        self.assertEqual(h1_upd["gpu"]["devices"], [0])
+        self.assertEqual(h1_upd["env_keys"], ["HF_HOME"])
+
+        # Add second host without --default: preserves desktop as default_host.
+        h2 = svc.op_host_upsert(
+            "desktop2",
+            ssh="win_wsl2",
+            root="/data/rr-v2",
+            gpus=[0, 1],
+            note="2x24GB WSL2",
+            config=self.hosts_file,
+        )
+        self.assertEqual(h2["default_host"], "desktop")
+        listed = svc.op_hosts(config=self.hosts_file)
+        self.assertTrue(listed["configured"])
+        self.assertEqual(listed["hosts"]["desktop"]["note"], "12GB RTX 3060, /srv 1TB")
+        self.assertEqual(listed["hosts"]["desktop2"]["note"], "2x24GB WSL2")
+        self.assertEqual(listed["hosts"]["desktop"]["env"]["HF_HOME"], "<redacted>")
+
+    def test_multi_host_per_slot_bindings_legacy_upgrade_and_scoped_unbind(self):
+        svc.op_host_upsert(
+            "desktop", ssh="desk1", root="/data/rr", gpus=[0], note="12GB light host", config=self.hosts_file,
+        )
+        svc.op_host_upsert(
+            "desktop2", ssh="desk2", root="/mnt/d/rr", gpus=[0, 1], note="24GB heavy host", config=self.hosts_file,
+        )
+        repo = self.tmp / "multi-host-repo"
+        init_git_repo(repo)
+        repo_ctx = cfg.resolve_repo_context(repo)
+
+        # Write a legacy flat v2 binding file first and verify seamless read + upgrade on next bind!
+        bfile = cfg.binding_path("repo", repo_ctx["repo_binding_key"])
+        bfile.parent.mkdir(parents=True, exist_ok=True)
+        bfile.write_text(
+            'schema_version = 2\n'
+            'host = "desktop"\n'
+            'host_endpoint = "desk1||/data/rr"\n'
+            'gpus = [0]\n'
+            'note = "12GB venv ready"\n'
+            'path = ["/data/venv/bin"]\n'
+            '[env]\n'
+            'DATA_DIR = "/data/ds1"\n'
+        )
+        # Adding a second isolated host keeps desktop slot AND keeps desktop as default_host!
+        b2 = svc.op_bind(
+            repo, scope="repo", host="desktop2", gpus=[0, 1],
+            note="24GB heavy venv ready",
+            paths=["/opt/heavy/bin"], env_vars={"DATA_DIR": "/mnt/d/ds2"},
+            config=self.hosts_file,
+        )
+        self.assertEqual(b2["host"], "desktop2")
+        self.assertEqual(b2["default_host"], "desktop")
+        self.assertEqual(b2["bound_hosts"], ["desktop", "desktop2"])
+
+        # Default resolution hits desktop with desktop's env/path/gpus, and exposes BOTH in bound_hosts!
+        view1 = svc.op_config(repo=repo, config=self.hosts_file)
+        self.assertEqual(view1["host"]["name"], "desktop")
+        self.assertEqual(view1["host"]["note"], "12GB light host")
+        self.assertEqual(view1["environment"]["note"], "12GB venv ready")
+        self.assertEqual(view1["resources"]["gpus"], [0])
+        self.assertEqual(view1["files_loaded"]["skipped_bindings"], [])
+        self.assertTrue(view1["bound_hosts"]["desktop"]["is_default"])
+        self.assertTrue(view1["bound_hosts"]["desktop"]["is_selected"])
+        self.assertFalse(view1["bound_hosts"]["desktop2"]["is_selected"])
+        self.assertEqual(view1["bound_hosts"]["desktop2"]["gpus"], [0, 1])
+        self.assertEqual(view1["bound_hosts"]["desktop2"]["note"], "24GB heavy venv ready")
+        self.assertEqual(view1["bound_hosts"]["desktop2"]["env_keys"], ["DATA_DIR"])
+
+        # Explicit --host desktop2 resolves desktop2's isolated slot cleanly with ZERO skipped_bindings!
+        res2 = cfg.resolve_effective_config(self.hosts_file, repo_dir=repo, cli_host="desktop2")
+        self.assertEqual(res2["host"]["name"], "desktop2")
+        self.assertEqual(res2["gpus"], [0, 1])
+        self.assertEqual(res2["note"], "24GB heavy venv ready")
+        self.assertEqual(res2["config_env"]["DATA_DIR"], "/mnt/d/ds2")
+        self.assertEqual([p["entry"] for p in res2["path_layers"]], ["/opt/heavy/bin"])
+        self.assertEqual(res2["bindings"]["skipped"], [])
+
+        # --add-path / --remove-path mutate only target slot; --replace replaces only target slot!
+        svc.op_bind(repo, scope="repo", host="desktop2", add_paths=["/opt/extra/bin"], config=self.hosts_file)
+        res2_add = cfg.resolve_effective_config(self.hosts_file, repo_dir=repo, cli_host="desktop2")
+        self.assertEqual([p["entry"] for p in res2_add["path_layers"]], ["/opt/heavy/bin", "/opt/extra/bin"])
+        svc.op_bind(repo, scope="repo", host="desktop2", replace=True, note="clean slot", config=self.hosts_file)
+        res2_rep = cfg.resolve_effective_config(self.hosts_file, repo_dir=repo, cli_host="desktop2")
+        self.assertEqual(res2_rep["note"], "clean slot")
+        self.assertEqual(res2_rep["gpus"], [])
+        self.assertNotIn("DATA_DIR", res2_rep["config_env"])
+        # desktop slot must be completely untouched by desktop2 --replace!
+        res1_still = cfg.resolve_effective_config(self.hosts_file, repo_dir=repo)
+        self.assertEqual(res1_still["config_env"]["DATA_DIR"], "/data/ds1")
+
+        # Switching default_host via --default works cleanly.
+        b_def = svc.op_bind(repo, scope="repo", host="desktop2", default=True, config=self.hosts_file)
+        self.assertEqual(b_def["default_host"], "desktop2")
+        self.assertEqual(cfg.resolve_effective_config(self.hosts_file, repo_dir=repo)["host"]["name"], "desktop2")
+
+        # Scoped unbind --host desktop2 removes only desktop2 and clears default_host without deleting desktop!
+        ub = svc.op_unbind(repo, scope="repo", host="desktop2")
+        self.assertTrue(ub["existed"])
+        self.assertFalse(ub["file_deleted"])
+        loaded = cfg.load_binding("repo", repo_ctx["repo_binding_key"])
+        self.assertEqual(loaded["default_host"], "")
+        self.assertEqual(list(loaded["hosts"]), ["desktop"])
+
+        # Mixed legacy + canonical keys in a hand-edited binding file are rejected cleanly.
+        bfile.write_text('schema_version = 2\nhost = "desktop"\ndefault_host = "desktop"\n')
+        with self.assertRaisesRegex(ValueError, "mixes legacy"):
+            cfg.load_binding("repo", repo_ctx["repo_binding_key"])
+
 
 if __name__ == "__main__":
     unittest.main()
