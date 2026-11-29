@@ -64,7 +64,16 @@ ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
 
 ### 2. Configure `~/.config/remote-run/hosts.toml` (Machines Only)
 
-Run `remote-run init <ssh-target>` or write a minimal 3-line catalog:
+With SSH configured in `~/.ssh/config`, you can let your AI agent probe and configure hosts for your sign-off (`remote_host_probe` → Approval Card → `remote_host_upsert`; see [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md)), or run CLI commands directly:
+
+```bash
+# Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, bash/tmux/rsync)
+remote-run host probe linux-builder --pretty
+# Register or merge-update hosts.toml (or use `remote-run init <target>`)
+remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
+```
+
+Minimal `hosts.toml` format:
 
 ```toml
 schema_version = 2
@@ -85,9 +94,9 @@ ssh = "linux-builder"                   # ~/.ssh/config alias or "user@host"
 # devices = [0, 1]
 ```
 
-### 3. Bind a Project to a Host (Optional, Zero Repo Pollution)
+### 3. Bind a Project to One or More Isolated Hosts (Optional, Zero Repo Pollution)
 
-Keep personal host names, remote prebuilt paths, dataset paths, and optional GPU picks out of Git using XDG bindings (`~/.config/remote-run/bindings/`):
+Keep personal host names, remote prebuilt paths, dataset paths, and optional GPU picks out of Git using per-host XDG bindings (`~/.config/remote-run/bindings/`). The same repo can bind multiple isolated machines (e.g. a light host and a heavy GPU host) without overwriting each other:
 
 ```bash
 # Repo-scoped binding on a CPU host: automatically inherited by ALL Git worktrees
@@ -96,11 +105,17 @@ remote-run bind --scope repo --host builder \
   --path /opt/envs/proj/bin \
   --env DATASET_DIR=/srv/datasets/v2
 
-# Checkout-scoped binding: pin a readable workspace name (add --gpus 0 on a GPU-configured host)
+# Add a second isolated host to the SAME repo (keeps existing default_host unless --default is passed)
+remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
+  --note "2x24GB heavy training venv at /srv/envs/proj" \
+  --path /srv/envs/proj/bin \
+  --env DATASET_DIR=/srv/datasets/v2
+
+# Checkout-scoped binding: pin a readable workspace name
 remote-run bind --scope checkout --host builder --workspace exp-a
 ```
 
-Inspect the merged result anytime (redacts env values while showing origins and PATH order):
+Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, PATH order, and live GPU VRAM/lock status in `doctor`):
 
 ```bash
 remote-run config --pretty
@@ -139,4 +154,4 @@ remote-run exec --no-gpu -- pytest -q
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 ```
 
-See [docs/usage.md](docs/usage.md) for the complete v2 CLI, MCP, and schema reference.
+See [docs/usage.md](docs/usage.md) for the complete v2 CLI, MCP, and schema reference, and [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) for the agent-led host/project onboarding playbook.

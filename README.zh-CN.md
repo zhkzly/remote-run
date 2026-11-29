@@ -12,8 +12,8 @@
 
 1. **组件 1 · 连接与通道（`remote_run_local/transport.py`）**：OpenSSH ControlMaster 复用、按需投递唯一独立 `remote_worker.py`（仅 stdlib）、帧式 RPC、SSH 255 缺失 `SSH_AUTH_SOCK` 客户端诊断。
 2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`root -> projects/<project> -> workspaces/<ws> -> runs/<id>`）、无语言黑名单的单一发送清单、未跟踪文件体积预算（默认 `256 MiB`）、归属校验幽灵清理、去后缀化的原子 `pull`。
-3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env` 分层叠加、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 流式 `--follow` + 可选 `--session`、UTF-8 码点对齐日志分页、100% 只读通用 `doctor`。
-4. **组件 4 · 可选资源切面**：主机不配 `[gpu]` 即纯 CPU 无锁并发；声明 `[gpu]` 时默认仍不占卡（清空 `CUDA_VISIBLE_DEVICES`），通过绑定或 `--gpus 0,1` 按 NVIDIA UUID 排序防死锁加锁并透明回报排队状态。
+3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env` 分层叠加、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 流式 `--follow` + 可选 `--session`、UTF-8 码点对齐日志分页、只读机器探测（`host probe`）与带实时显存/持锁信息的只读 `doctor`（兼容 WSL2）。
+4. **组件 4 · 可选资源切面**：主机不配 `[gpu]` 即纯 CPU 无锁并发；声明 `[gpu]` 时默认仍不占卡（清空 `CUDA_VISIBLE_DEVICES`），通过绑定或 `--gpus 0,1` 按 NVIDIA UUID 排序防死锁加锁并透明回报排队状态；配合按主机分槽的 XDG 绑定，同一项目可并存多台孤立主机（如 12GB 轻任务机与 24GB 重任务机）。
 
 ---
 
@@ -33,6 +33,8 @@
 
 ## 快速开始
 
+> **Agent 引导配置（推荐）**：只需自己配好本机 `~/.ssh/config`，接上 MCP 和 Skill 后即可直接让 Claude Code / Codex / `agy` 执行只读探测（`remote_host_probe`），输出精简“拍板卡”由你确认后再自动写入配置（详见 [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md)）。也支持直接用 CLI 配置：
+
 ```bash
 # 1. 克隆并链接 CLI 与 MCP 启动器
 git clone <repository-url> ~/remote-run
@@ -40,24 +42,28 @@ mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
 ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
 
-# 2. 探测并注册远端机器（或手写 3 行 hosts.toml）
-remote-run init linux-builder --name builder --default
+# 2. 只读探测远端机器（OS/WSL2、CPU/内存、磁盘空间、GPU）并写入 hosts.toml（也可用 remote-run init）
+remote-run host probe linux-builder --pretty
+remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
 
-# 3. 可选：为仓库绑定默认主机、远端预装 PATH 与数据目录（所有 worktree 自动继承；有 [gpu] 的主机可加 --gpus 0）
+# 3. 可选：为仓库绑定一台或多台孤立主机（所有 worktree 自动继承，新增第二台不覆盖原默认主机）
 remote-run bind --scope repo --host builder \
   --note "Prebuilt env ready; invoke python/pytest directly" \
   --path /opt/envs/proj/bin \
   --env DATASET_DIR=/srv/datasets/v2
 
-# 4. 查看最终合并配置与只读体检
+# 为同一仓库再挂一台孤立大卡机（按主机分槽保存，保留 builder 为默认主机；加 --default 才切换默认）
+# remote-run bind --scope repo --host gpu-box --gpus 0,1 --path /data/envs/proj/bin --note "2x24GB heavy runs"
+
+# 4. 查看最终合并配置（含 bound_hosts 摘要）与只读体检（含实时显存与 GPU 持锁状态）
 remote-run config --pretty
 remote-run doctor --check-cmd cargo --check-cmd /opt/envs/proj/bin/python --pretty
 
-# 5. 直接执行任意语言命令
+# 5. 直接执行任意语言命令（重任务可显式切 --host gpu-box）
 remote-run exec --follow -- cargo test
 remote-run exec --follow -- python -u -m pytest
 ```
 
 > **Codex MCP 注意**：Codex 启动 stdio MCP 默认过滤环境变量；如使用 `ssh-agent`，请在 `~/.codex/config.toml` 的 `[mcp_servers.remote-run]` 下增加 `env_vars = ["SSH_AUTH_SOCK"]`。
 
-完整 CLI / MCP / Schema 说明见 [docs/usage.md](docs/usage.md) 与 [skills/remote-run/references/schema-and-setup.md](skills/remote-run/references/schema-and-setup.md)。
+完整 CLI / MCP / Schema 说明见 [docs/usage.md](docs/usage.md)、[skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) 与 [skills/remote-run/references/schema-and-setup.md](skills/remote-run/references/schema-and-setup.md)。
