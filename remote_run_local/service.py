@@ -8,7 +8,9 @@ import fcntl
 import math
 from pathlib import Path
 import shlex
+import subprocess
 import sys
+import time
 from uuid import uuid4
 
 from remote_worker import (
@@ -622,6 +624,36 @@ def wait_for_status(
     return res
 
 
+def wait_until_done(
+    host: dict,
+    run_id: str,
+    *,
+    poll_sec: float = 60.0,
+    max_retries: int = 5,
+    offset: int | None = None,
+    tail_bytes: int = 8192,
+    raw_log: bool = False,
+    config_path: Path | None = None,
+) -> dict:
+    """Wait across bounded chunks with transient SSH retry until the remote job reaches a terminal state."""
+    consecutive_errors = 0
+    while True:
+        try:
+            res = wait_for_status(
+                host, run_id, poll_sec,
+                offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=config_path,
+            )
+            consecutive_errors = 0
+        except (subprocess.TimeoutExpired, RuntimeError, OSError):
+            consecutive_errors += 1
+            if consecutive_errors > max_retries:
+                raise
+            time.sleep(min(15.0, 2.0 * consecutive_errors))
+            continue
+        if res.get("status") in TERMINAL:
+            return res
+
+
 def output_log_bytes(data: bytes, decoder, *, raw_log: bool, final: bool) -> None:
     if raw_log and hasattr(sys.stdout, "buffer"):
         if data:
@@ -820,9 +852,18 @@ def op_exec(
         if follow:
             out = follow_run(host_cfg, chosen_run_id, raw_log=raw_log)
         elif wait > 0:
-            out = wait_for_status(
-                host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
-            )
+            try:
+                out = wait_for_status(
+                    host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
+                )
+            except (subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
+                out = {
+                    "host": host_cfg["name"],
+                    **receipt,
+                    "detached": True,
+                    "wait_error": str(exc),
+                    "next_action": continuation(host_cfg, chosen_run_id, cfg_path, state=receipt),
+                }
         else:
             out = receipt
     except KeyboardInterrupt:
@@ -869,6 +910,7 @@ def op_status(
     project: str = "",
     wait: float = 0.0,
     follow: bool = False,
+    until_done: bool = False,
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
@@ -878,7 +920,7 @@ def op_status(
     cfg_path = resolve_config_path(config)
     host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
     if not run_id:
-        if follow or wait or offset is not None or tail_bytes != 8192 or raw_log:
+        if follow or until_done or wait or offset is not None or tail_bytes != 8192 or raw_log:
             raise ValueError("Waiting and log options require a run_id")
         if limit < 1:
             raise ValueError("limit must be positive")
@@ -890,6 +932,12 @@ def op_status(
     rid = identifier(run_id, "run_id")
     if project or limit != 20:
         raise ValueError("--project and --limit are for listing runs without a run_id")
+    if until_done:
+        if follow or wait:
+            raise ValueError("--until-done cannot be combined with --follow or --wait")
+        return wait_until_done(
+            host_cfg, rid, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
+        )
     if follow:
         if wait or offset is not None or tail_bytes != 8192:
             raise ValueError("--follow cannot be combined with --wait, --offset or --tail-bytes")

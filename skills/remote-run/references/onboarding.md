@@ -44,7 +44,7 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
    - Run `remote_sync(repo=<abs_path>, host=<H>, dry_run=true)` if helpful to preview tracked/untracked upload size against the `256 MiB` untracked budget.
 2. **Separate Layer 2 vs Layer 3 cleanly**:
    - **Layer 2 (`<repo>/.remote-run.toml`, optional, committable, machine-agnostic)**: `project`, workspace-relative `path` (e.g. `.venv/bin`, `build/bin`), `[workspace].shared` (cross-worktree dirs), `[sync].preserve` (remote-owned build/output/venv trees), `[sync].exclude` / `max_untracked_mib`, `[pull].max_file_mib` / `exclude`. Omit `.remote-run.toml` if defaults suffice.
-   - **Layer 3 (Private XDG binding, per-host slot)**: `scope="repo"` (inherited by all Git worktrees) or `scope="checkout"` (single worktree + optional `workspace` pin), `host`, `gpus` (or CPU default), host-specific `path` (e.g. `/data/envs/proj/bin`), non-secret `env` (e.g. `DATA_ROOT`, `HF_HOME`), and a concise `note` summarizing the prebuilt env and key non-secret data paths (since `remote_config` redacts all `env` values).
+   - **Layer 3 (Private XDG binding, per-host slot)**: `scope="repo"` (inherited by all Git worktrees) or `scope="checkout"` (single worktree + optional `workspace` pin), `host`, `gpus` (or CPU default), host-specific `paths`/`add_paths` (e.g. `/data/envs/proj/bin`), non-secret `env_vars` (e.g. `DATA_ROOT`, `HF_HOME`), and a concise `note` summarizing the prebuilt env and key non-secret data paths (since `remote_config` redacts all `env` values).
    - Adding a second host to the same repo keeps existing host slots intact and keeps the current `default_host` unless `default: true` is approved.
 3. **Present Project Approval Card and STOP**:
    ```text
@@ -67,5 +67,5 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
    ```
 4. **Apply & Verify (only after sign-off)**:
    - Write `.remote-run.toml` if approved (never auto-commit to Git).
-   - Call `remote_bind(...)` (inspect `remote_config` first when updating an existing slot; use `add_paths`/`remove_paths` instead of overwriting `paths` accidentally).
+   - Call `remote_bind(...)` (inspect `remote_config` first when updating an existing slot; pass non-secret `env_vars`, and use `add_paths`/`remove_paths` instead of overwriting `paths` accidentally).
    - Run approved one-time bootstrap if needed, then verify with `remote_config(repo=..., host=<H>)` and `remote_doctor(repo=..., host=<H>, check_cmds=[...])`.

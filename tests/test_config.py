@@ -1,11 +1,14 @@
 """Unit tests for v2 three-layer configuration, bindings, hierarchy, and provenance."""
 from __future__ import annotations
 
+from contextlib import nullcontext, suppress
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -382,6 +385,79 @@ class ConfigAndBindingsTests(unittest.TestCase):
         bfile.write_text('schema_version = 2\nhost = "desktop"\ndefault_host = "desktop"\n')
         with self.assertRaisesRegex(ValueError, "mixes legacy"):
             cfg.load_binding("repo", repo_ctx["repo_binding_key"])
+
+    def test_run_local_timeout_does_not_hang_on_grandchild_pipe(self):
+        pid_file = self.tmp / "grandchild.pid"
+        script = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+            "time.sleep(20)"
+        )
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                transport.run_local([sys.executable, "-c", script], timeout=0.4)
+            self.assertLess(time.monotonic() - t0, 5.0)
+        finally:
+            if pid_file.is_file():
+                with suppress(ValueError, OSError):
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+    def test_op_exec_preserves_run_id_when_post_submit_wait_times_out(self):
+        self.hosts_file.write_text('schema_version = 2\n[hosts.box]\nssh = "sim-host"\n')
+        receipt = {
+            "run_id": "rr-test-1",
+            "host": "box",
+            "status": "queued",
+            "waiting_for_lock": False,
+            "reused": False,
+        }
+        with (
+            mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)),
+            mock.patch.object(svc, "ssh_call", return_value=receipt),
+            mock.patch.object(svc, "wait_for_status", side_effect=subprocess.TimeoutExpired(["ssh"], 75)),
+        ):
+            out = svc.op_exec(
+                repo=None,
+                no_project=True,
+                no_sync=True,
+                argv=["true"],
+                run_id="rr-test-1",
+                wait=15.0,
+                config=self.hosts_file,
+            )
+        self.assertEqual(out["run_id"], "rr-test-1")
+        self.assertEqual(out["host"], "box")
+        self.assertTrue(out["detached"])
+        self.assertIn("timed out", out["wait_error"])
+        self.assertIn("rr-test-1", out["next_action"])
+
+    def test_op_status_until_done_retries_transient_errors_and_validates_flags(self):
+        self.hosts_file.write_text('schema_version = 2\n[hosts.box]\nssh = "sim-host"\n')
+        with self.assertRaisesRegex(ValueError, "require a run_id"):
+            svc.op_status(until_done=True, config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "--until-done cannot be combined"):
+            svc.op_status(run_id="rr-u1", until_done=True, wait=5, config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "--until-done cannot be combined"):
+            svc.op_status(run_id="rr-u1", until_done=True, follow=True, config=self.hosts_file)
+
+        responses = [
+            subprocess.TimeoutExpired(["ssh"], 60),
+            RuntimeError("ssh exited 255"),
+            {"run_id": "rr-u1", "status": "running", "detached": True},
+            {"run_id": "rr-u1", "status": "completed", "exit_code": 0, "detached": False},
+        ]
+        with (
+            mock.patch.object(svc, "wait_for_status", side_effect=responses) as mock_wait,
+            mock.patch.object(svc.time, "sleep") as mock_sleep,
+        ):
+            out = svc.op_status(run_id="rr-u1", until_done=True, config=self.hosts_file)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["exit_code"], 0)
+        self.assertEqual(mock_wait.call_count, 4)
+        self.assertEqual(mock_sleep.call_count, 2)
 
 
 if __name__ == "__main__":

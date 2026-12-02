@@ -11,7 +11,7 @@
 ## 核心架构（4 个正交组件 + 统一交互层）
 
 1. **组件 1 · 连接与通道（`remote_run_local/transport.py`）**：OpenSSH ControlMaster 复用、按需投递唯一独立 `remote_worker.py`（仅 stdlib）、帧式 RPC、SSH 255 缺失 `SSH_AUTH_SOCK` 客户端诊断。
-2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`root -> projects/<project> -> workspaces/<ws> -> runs/<id>`）、无语言黑名单的单一发送清单、未跟踪文件体积预算（默认 `256 MiB`）、归属校验幽灵清理、去后缀化的原子 `pull`。
+2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`<root>/projects/<project>/workspaces/<ws>` 与同级 `<root>/runs/<id>`）、无语言黑名单的单一发送清单、未跟踪文件体积预算（默认 `256 MiB`）、归属校验幽灵清理、去后缀化的原子 `pull`。
 3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env` 分层叠加、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 流式 `--follow` + 可选 `--session`、UTF-8 码点对齐日志分页、只读机器探测（`host probe`）与带实时显存/持锁信息的只读 `doctor`（兼容 WSL2）。
 4. **组件 4 · 可选资源切面**：主机不配 `[gpu]` 即纯 CPU 无锁并发；声明 `[gpu]` 时默认仍不占卡（清空 `CUDA_VISIBLE_DEVICES`），通过绑定或 `--gpus 0,1` 按 NVIDIA UUID 排序防死锁加锁并透明回报排队状态；配合按主机分槽的 XDG 绑定，同一项目可并存多台孤立主机（如 12GB 轻任务机与 24GB 重任务机）。
 

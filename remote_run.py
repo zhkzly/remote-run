@@ -189,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--project", default="", help="Filter listed runs by project_id")
     st_p.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for terminal status (default 0)")
     st_p.add_argument("--follow", action="store_true", help="Stream live output until completion")
+    st_p.add_argument("--until-done", action="store_true", help="Wait in 60s chunks with transient SSH retry until terminal status and print final JSON")
     st_p.add_argument("--offset", type=int, default=None, help="Byte offset to read log from")
     st_p.add_argument("--tail-bytes", type=int, default=8192, help="Max log bytes to return (default 8192)")
     st_p.add_argument("--raw-log", action="store_true", help="Disable carriage-return folding")
@@ -319,7 +320,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         try:
             out = svc.op_status(
                 run_id=args.run_id, host=cli_host, repo=args.repo, project=args.project,
-                wait=args.wait, follow=args.follow, offset=args.offset,
+                wait=args.wait, follow=args.follow, until_done=args.until_done, offset=args.offset,
                 tail_bytes=args.tail_bytes, raw_log=args.raw_log, limit=args.limit,
                 config=config_path,
             )

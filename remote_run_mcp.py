@@ -53,7 +53,7 @@ TOOLS = [
     },
     {
         "name": "remote_host_upsert",
-        "description": "Atomically create or merge-update a host entry in hosts.toml (ssh, port, root, gpus, path, env, note, default) without clobbering unrelated fields. Always get user approval first.",
+        "description": "Atomically create or merge-update a host entry in hosts.toml (ssh, port, root, gpus, paths/add_paths, env_vars, note, default) without clobbering unrelated fields. Always get user approval first.",
         "inputSchema": {
             "type": "object",
             "properties": {

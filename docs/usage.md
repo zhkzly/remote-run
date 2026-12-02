@@ -74,7 +74,7 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 | `remote-run doctor --check-cmd ...` | `remote_doctor` | Strictly read-only check of SSH, tools, PATH layers, commands, live GPU VRAM/utilization (WSL2-safe), and `locked_by_runs` |
 | `remote-run sync [--dry-run]` | `remote_sync` | Manifest sync with untracked budget guard and ghost cleanup |
 | `remote-run exec [-- CMD \| --shell STR]` | `remote_exec` | Sync (optional) and run `argv` xor `shell` (CPU default; `--gpus` opt-in; ad-hoc host runs use `--no-project --no-sync` in CLI or omit `repo` + `no_sync=true` in MCP) |
-| `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice (pass `--host` from receipt or `--repo`) |
+| `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice (CLI `--until-done` waits in 60s chunks with transient SSH retry; pass `--host` from receipt or `--repo`) |
 | `remote-run cancel RUN_ID` | `remote_cancel` | Cancel running/queued job and wait for process group termination (pass `--host` from receipt or `--repo`) |
 | `remote-run pull RUN_ID DEST` | `remote_pull` | Atomically pull logs, eligible artifacts, `--artifact`, or `--path` (pass `--host` from receipt or `--repo`) |
 | `remote-run session list\|reset` | `remote_session` | Inspect or reset opt-in persistent shell sessions |

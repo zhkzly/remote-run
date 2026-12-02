@@ -100,7 +100,15 @@ def run_local(
                 out, errors = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.communicate()
+                try:
+                    proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2)
                 raise
             completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
     else:
@@ -130,6 +138,12 @@ def run_local(
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2)
             completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
     if completed.returncode:
         err_s = completed.stderr if isinstance(completed.stderr, str) else completed.stderr.decode(errors="replace")
