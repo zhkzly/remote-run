@@ -966,6 +966,11 @@ def probe_host_system(root: Path, trusted_path: str) -> dict:
     if is_wsl2 and not shutil.which("nvidia-smi", path=trusted_path) and os.access("/usr/lib/wsl/lib/nvidia-smi", os.X_OK):
         wsl_nvidia_smi_hint = "/usr/lib/wsl/lib"
 
+    try:
+        user_name = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        user_name = str(os.geteuid())
+
     root_error = ""
     try:
         root_state = ensure_root_owned(root, dry_run=True)
@@ -973,8 +978,18 @@ def probe_host_system(root: Path, trusted_path: str) -> dict:
         root_state = "invalid"
         root_error = str(exc)
 
+    if root_state == "pending":
+        check_dir = root if root.exists() else next((p for p in root.parents if p.exists()), None)
+        if check_dir is not None and not os.access(check_dir, os.W_OK | os.X_OK):
+            root_state = "invalid"
+            root_error = (
+                f"Candidate root directory/parent {check_dir} is not writable by user {user_name!r} "
+                "(choose a root under your home directory or ask the host owner to create and chown a dedicated directory)"
+            )
+
     return {
         "hostname": uname.nodename,
+        "user": user_name,
         "os": os_name,
         "arch": uname.machine,
         "is_wsl2": is_wsl2,
@@ -2752,6 +2767,7 @@ def control(payload: dict) -> dict | None:
             "python_version": sys.version.split()[0],
             "system": {
                 "hostname": sys_info["hostname"],
+                "user": sys_info["user"],
                 "os": sys_info["os"],
                 "arch": sys_info["arch"],
                 "is_wsl2": sys_info["is_wsl2"],

@@ -4,6 +4,7 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
 
 **Division of Responsibility**
 - **Human owns SSH & secrets**: `~/.ssh/config`, keys/`ssh-agent` (plus Codex `SSH_AUTH_SOCK`), raw tokens/passwords, and final Git commits of `.remote-run.toml`. Never edit `~/.ssh/config` or pass raw secrets/tokens into `remote_host_upsert` / `remote_bind` (MCP args are logged in transcripts).
+  - **First-time SSH host key**: Because `remote-run` enforces `BatchMode=yes` and `StrictHostKeyChecking=yes`, for any brand-new host ask the user to verify `ssh -o BatchMode=yes <target> true` works (or run `ssh <target> true` once interactively to record its host key in `~/.ssh/known_hosts`).
 - **Agent owns read-only discovery, proposal, apply (after approval), and verification**.
 - **Hard Approval Gate (Cross-Harness)**: Do NOT rely on client tool-permission popups (harness behavior varies across Claude Code, Codex, and Antigravity). Always present a compact **Approval Card** and **STOP for explicit user sign-off** ("OK / 可以") before mutating `hosts.toml`, `bindings/*.toml`, `.remote-run.toml`, or installing large remote environments.
 
@@ -11,10 +12,12 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
 
 ## Journey A: Onboarding a New Host
 
-1. **Detect state**: Call `remote_hosts`. If `configured: false` or the target host is missing, ask the user only for the SSH alias/target (from their `~/.ssh/config`, e.g. `desktop2` or `user@host`).
+1. **Detect state & SSH prerequisite**: Call `remote_hosts` first (do NOT call `remote_config` before `hosts.toml` exists). If `configured: false` or the target host is missing, ask the user only for their configured SSH alias/target (and remind them to confirm `ssh <target> true` has succeeded once if it is a brand-new host).
 2. **Read-only probe**: Call `remote_host_probe(target=<ssh-target>)` (optionally with `port` / candidate `root`).
-   - Check `missing_tools` (`bash`, `tmux`, `rsync` are required).
-   - Inspect `system` (`os`, `is_wsl2`, `cpu_count`, `ram_gib`), `filesystems` (prefer a large non-DrvFs disk like `/data` over a small `/`, avoid WSL2 `/mnt/*` for workspaces), `gpus` (model + VRAM), and `wsl_nvidia_smi_hint` (if set on WSL2, include `/usr/lib/wsl/lib` in host `path`).
+   - Check `missing_tools` (`bash`, `tmux`, `rsync` are required). If `tmux` or `rsync` is missing and the user has no `sudo`, note that user-local binaries (e.g. conda/static builds in `~/.local/bin`) work when added to host `path`.
+   - Inspect `system` (`user`, `os`, `is_wsl2`, `cpu_count`, `ram_gib`), `filesystems` (prefer a large non-DrvFs disk like `/data` over a small `/`, avoid WSL2 `/mnt/*` for workspaces), `gpus` (model + VRAM), and `wsl_nvidia_smi_hint` (if set on WSL2, include `/usr/lib/wsl/lib` in host `path`).
+   - **Shared / borrowed host or shared account**: When connecting to another person's machine or sharing a Linux account, always propose a **dedicated `root` subdirectory** (e.g. `~/<myname>-remote-run-v2` or `/data/<myname>/remote-run-v2`) and dedicated cache dirs (`HF_HOME`, etc.) so you never mix into or overwrite another user's files, and mark the host as shared in `note` (e.g. `"shared host, check doctor VRAM before GPU runs"`).
+   - **Validate non-default `root` before Approval Card**: Whenever proposing a non-default `root` (e.g. under `/data`), call `remote_host_probe(target=<ssh-target>, root=<candidate>)` first and verify `root_state != "invalid"` (`root_error == ""`). `remote-run` rejects roots with non-writable parents, multi-user writable ancestors (non-sticky `777` or group-writable), another user's parent directory, or symlinks in the path — if rejected, use `realpath` for symlinks, fall back to `$HOME`, or ask the host owner to `mkdir` + `chown` + `chmod 700` a dedicated directory.
 3. **Present Host Approval Card and STOP**:
    ```text
    Host Probe: <target> (<os>, WSL2=<yes/no>, <cpu> CPU, <ram> GiB RAM, <gpus or CPU-only>)

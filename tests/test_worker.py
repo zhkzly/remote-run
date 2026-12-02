@@ -248,9 +248,25 @@ class RemoteWorkerTests(unittest.TestCase):
             })
             self.assertFalse((base / "new-root").exists())
             self.assertEqual(pr["root_state"], "pending")
+            self.assertTrue(pr["system"].get("user"))
             self.assertIn("os", pr["system"])
             self.assertIsInstance(pr["filesystems"], list)
             self.assertEqual(len(pr["gpus"]), 2)
+
+            if os.geteuid() != 0:
+                ro_parent = base / "ro_data"
+                ro_parent.mkdir()
+                ro_parent.chmod(0o555)
+                try:
+                    pr_ro = rw.control({
+                        "protocol_version": 2,
+                        "action": "probe_init",
+                        "host": {"name": "box", "root": str(ro_parent / "user" / "rr-v2"), "path": [str(bin_dir)]},
+                    })
+                    self.assertEqual(pr_ro["root_state"], "invalid")
+                    self.assertIn("not writable", pr_ro["root_error"])
+                finally:
+                    ro_parent.chmod(0o755)
 
             # If 7-field nvidia-smi fails (driver rejects metric field), doctor falls back to 4-field query!
             make_exec(
