@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import fcntl
 import math
@@ -56,8 +57,9 @@ def continuation(host: dict, run_id: str, config_path: Path | None = None, *, st
         prefix.extend(["--config", str(config_path.absolute())])
     prefix.extend(["--host", host["name"]])
     status_cmd = shlex.join([*prefix, "status", run_id, "--wait", "30"])
+    until_done_cmd = shlex.join([*prefix, "status", run_id, "--until-done"])
     cancel_cmd = shlex.join([*prefix, "cancel", run_id])
-    base = f"Check with `{status_cmd}` or cancel with `{cancel_cmd}`"
+    base = f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}`, or cancel with `{cancel_cmd}`"
     if isinstance(state, dict) and state.get("status") == "queued" and state.get("waiting_for_lock"):
         holders = state.get("blocked_by_runs") or []
         if holders:
@@ -797,7 +799,8 @@ def op_exec(
     resume = continuation(host_cfg, chosen_run_id, cfg_path)
     submit_state = "before_submit"
     try:
-        with workspace_lease(host_cfg, ws_info["workdir"]) as lease:
+        lease_ctx = nullcontext(None) if (no_project and not adhoc_existing) else workspace_lease(host_cfg, ws_info["workdir"])
+        with lease_ctx as lease:
             rpc = {"lease": lease}
             active_warning: list[str] = []
             workdir = ws_info["workdir"]

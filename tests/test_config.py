@@ -459,6 +459,59 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertEqual(mock_wait.call_count, 4)
         self.assertEqual(mock_sleep.call_count, 2)
 
+    def test_continuation_includes_valid_until_done_and_wait_commands(self):
+        msg = svc.continuation({"name": "box"}, "rr-c1")
+        self.assertIn("status rr-c1 --wait 30", msg)
+        self.assertIn("status rr-c1 --until-done", msg)
+        self.assertIn("cancel rr-c1", msg)
+        self.assertNotIn("--wait 30 --until-done", msg)
+        self.assertNotIn("--until-done --wait", msg)
+
+        queued = svc.continuation(
+            {"name": "box"},
+            "rr-c1",
+            state={"status": "queued", "waiting_for_lock": True, "blocked_by_runs": ["rr-prev"]},
+        )
+        self.assertIn("rr-prev", queued)
+        self.assertIn("status rr-c1 --until-done", queued)
+
+    def test_op_exec_skips_workspace_lease_only_for_managed_adhoc(self):
+        self.hosts_file.write_text('schema_version = 2\n[hosts.box]\nssh = "sim-host"\n')
+        receipt = {
+            "run_id": "rr-adhoc-1",
+            "host": "box",
+            "status": "completed",
+            "exit_code": 0,
+            "waiting_for_lock": False,
+            "reused": False,
+        }
+        with (
+            mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)) as mock_lease,
+            mock.patch.object(svc, "ssh_call", return_value=dict(receipt)),
+        ):
+            svc.op_exec(
+                repo=None,
+                no_project=True,
+                no_sync=True,
+                argv=["true"],
+                run_id="rr-adhoc-1",
+                wait=0.0,
+                config=self.hosts_file,
+            )
+            mock_lease.assert_not_called()
+
+            svc.op_exec(
+                repo=None,
+                no_project=True,
+                no_sync=True,
+                remote_dir="/tmp/existing",
+                argv=["true"],
+                run_id="rr-adhoc-2",
+                wait=0.0,
+                config=self.hosts_file,
+            )
+            mock_lease.assert_called_once_with(mock.ANY, "/tmp/existing")
+
 
 if __name__ == "__main__":
     unittest.main()
