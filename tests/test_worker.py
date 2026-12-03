@@ -1,6 +1,7 @@
 """Unit tests for standalone zero-dependency remote_worker.py (v2)."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -849,6 +850,285 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertEqual(fields[0], "S")
             self.assertEqual(fields[2], "1234")
             self.assertEqual(fields[19], "999")
+
+    def test_live_scan_lock_attribution_startup_grace_truncation_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            runs = root / "runs"
+            rw.private_directory(runs)
+            locks_a = root / "locks"
+            locks_b = root / "other-locks"
+            locks_a.mkdir(exist_ok=True)
+            locks_b.mkdir(exist_ok=True)
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+            ident = rw.process_identity(os.getpid())
+            now_dt = datetime.now(timezone.utc)
+
+            # 1. Partial holder AB holding only gpu-A (with secrets in request.json).
+            holder_ab = runs / "run-holder-ab"
+            holder_ab.mkdir()
+            rw.write_json(holder_ab / "request.json", {
+                "host": "box",
+                "locks_dir": str(locks_a),
+                "gpu_lock_keys": ["gpu-A", "gpu-B"],
+                "gpus": [0, 1],
+                "project_id": "proj-holder",
+                "project_label": "holder-proj",
+                "workspace_id": "default",
+                "git_branch": "main",
+                "workdir": "/secret/workdir/ab",
+                "shared_dir": "/secret/shared/ab",
+                "session": "secret-session-ab",
+                "argv": ["python", "SECRET_ARGV"],
+                "shell": "",
+                "config_env": {"TOKEN": "SECRET_CENV"},
+                "invocation_env": {"KEY": "SECRET_IENV"},
+            })
+            rw.write_json(holder_ab / "state.json", {
+                "run_id": "run-holder-ab",
+                "status": "queued",
+                "waiting_for_lock": True,
+                "held_gpu_locks": ["gpu-A"],
+                "worker_pid": os.getpid(),
+                "worker_identity": ident,
+                "submitted_at": (now_dt - timedelta(minutes=2)).isoformat(),
+                "cwd": "/secret/cwd/path",
+            })
+
+            # 2. Separate holder for gpu-B in DIFFERENT locks_dir (must never cross locks_dir).
+            other_locks_holder = runs / "run-other-locks"
+            other_locks_holder.mkdir()
+            rw.write_json(other_locks_holder / "request.json", {
+                "host": "box", "locks_dir": str(locks_b), "gpu_lock_keys": ["gpu-B"], "gpus": [1],
+            })
+            rw.write_json(other_locks_holder / "state.json", {
+                "run_id": "run-other-locks", "status": "running",
+                "held_gpu_locks": ["gpu-B"], "worker_pid": os.getpid(), "worker_identity": ident,
+                "started_at": now_dt.isoformat(),
+            })
+
+            # 3. Dead worker with surviving child_pgid (cannot hold flock locks!).
+            dead_worker_live_child = runs / "run-dead-worker"
+            dead_worker_live_child.mkdir()
+            rw.write_json(dead_worker_live_child / "request.json", {
+                "host": "box", "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-B"], "gpus": [1],
+                "shell": "SECRET_SHELL",
+            })
+            rw.write_json(dead_worker_live_child / "state.json", {
+                "run_id": "run-dead-worker", "status": "running",
+                "held_gpu_locks": ["gpu-B"], "worker_pid": 999999999, "child_pgid": os.getpgrp(),
+                "started_at": now_dt.isoformat(),
+            })
+
+            # 4. Legacy running job without held_gpu_locks holding gpu-C (worker alive).
+            legacy_holder = runs / "run-legacy-c"
+            legacy_holder.mkdir()
+            rw.write_json(legacy_holder / "request.json", {
+                "host": "box", "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-C"], "gpus": [2],
+                "project_id": "p-legacy1234",
+            })
+            rw.write_json(legacy_holder / "state.json", {
+                "run_id": "run-legacy-c", "status": "running",
+                "worker_pid": os.getpid(), "worker_identity": ident,
+                "started_at": (now_dt - timedelta(seconds=30)).isoformat(),
+            })
+
+            # 5. Terminal run (must trigger ZERO request.json reads!).
+            term_run = runs / "run-terminal-old"
+            term_run.mkdir()
+            rw.write_json(term_run / "request.json", {"host": "box", "project_id": "term"})
+            rw.write_json(term_run / "state.json", {"run_id": "run-terminal-old", "status": "completed"})
+
+            # 6. Waiter tests against partial holder AB, dead worker, legacy holder, and other locks_dir.
+            waiter_a = runs / "run-waiter-a"
+            waiter_a.mkdir()
+            rw.write_json(waiter_a / "request.json", {
+                "host": "box", "workdir": str(root / "adhoc"),
+                "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-A"], "gpus": [0],
+            })
+            rw.write_json(waiter_a / "state.json", {
+                "run_id": "run-waiter-a", "status": "queued", "waiting_for_lock": True,
+                "worker_pid": os.getpid(), "worker_identity": ident,
+                "submitted_at": (now_dt - timedelta(seconds=12)).isoformat(),
+            })
+            waiter_b_req = {"locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-B"]}
+            waiter_ab_holding_a_state = {"held_gpu_locks": ["gpu-A"], "waiting_for_lock": True}
+            waiter_c_req = {"locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-C"]}
+
+            orig_read_json = rw.read_json
+            read_paths: list[Path] = []
+
+            def spy_read_json(path: Path):
+                read_paths.append(path)
+                return orig_read_json(path)
+
+            with mock.patch.object(rw, "read_json", side_effect=spy_read_json):
+                self.assertEqual(rw.queue_holder_runs(root, waiter_a, {"locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-A"]}), ["run-holder-ab"])
+                self.assertEqual(rw.queue_holder_runs(root, runs / "run-waiter-b", waiter_b_req), [])
+                self.assertEqual(
+                    rw.queue_holder_runs(root, runs / "run-waiter-ab", {"locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-A", "gpu-B"]}, state=waiter_ab_holding_a_state),
+                    [],
+                )
+                self.assertEqual(rw.queue_holder_runs(root, runs / "run-waiter-c", waiter_c_req), ["run-legacy-c"])
+                st_a = rw.state_of(waiter_a, root, trusted)
+
+            self.assertNotIn(term_run / "request.json", read_paths)
+            self.assertEqual(st_a["blocked_by_runs"], ["run-holder-ab"])
+            self.assertIsInstance(st_a["queued_sec"], float)
+            self.assertGreaterEqual(st_a["queued_sec"], 10.0)
+            self.assertEqual(st_a["blocked_by_details"][0]["project_label"], "holder-proj")
+            self.assertEqual(st_a["blocked_by_details"][0]["git_branch"], "main")
+            st_a_dump = json.dumps(st_a)
+            for secret in ("SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
+                self.assertNotIn(secret, st_a_dump)
+
+            # 7. Startup grace window (1s valid vs +1 day future rejected) and .pending-* skip.
+            grace_ok = runs / "run-grace-ok"
+            grace_ok.mkdir()
+            rw.write_json(grace_ok / "request.json", {"host": "box", "workdir": str(root / "adhoc")})
+            rw.write_json(grace_ok / "state.json", {
+                "run_id": "run-grace-ok", "status": "queued", "waiting_for_lock": False,
+                "submitted_at": (now_dt - timedelta(seconds=1)).isoformat(),
+            })
+            grace_future = runs / "run-grace-future"
+            grace_future.mkdir()
+            rw.write_json(grace_future / "request.json", {"host": "box", "workdir": str(root / "adhoc")})
+            rw.write_json(grace_future / "state.json", {
+                "run_id": "run-grace-future", "status": "queued", "waiting_for_lock": False,
+                "submitted_at": (now_dt + timedelta(days=1)).isoformat(),
+            })
+            pending_dir = runs / ".pending-staging"
+            pending_dir.mkdir()
+            rw.write_json(pending_dir / "state.json", {
+                "run_id": ".pending-staging", "status": "queued", "worker_pid": os.getpid(), "worker_identity": ident,
+            })
+
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):
+                self.assertEqual(rw.state_of(grace_ok, root, trusted)["status"], "queued")
+                self.assertEqual(rw.state_of(grace_future, root, trusted)["status"], "interrupted")
+                self.assertEqual(rw._scan_live_runs(root)["active_runs"], 6)
+
+            # 8. Missing request.json, bad timestamp, symlinked request.json, >20 runs truncation + GPU-first sort.
+            no_req = runs / "run-no-request"
+            no_req.mkdir()
+            rw.write_json(no_req / "state.json", {
+                "run_id": "run-no-request", "status": "running", "worker_pid": os.getpid(), "worker_identity": ident,
+                "started_at": "not-a-timestamp",
+            })
+            sym_req_run = runs / "run-sym-req"
+            sym_req_run.mkdir()
+            secret_outside = base / "outside.json"
+            rw.write_json(secret_outside, {"project_id": "LEAK_SYMLINK"})
+            (sym_req_run / "request.json").symlink_to(secret_outside)
+            rw.write_json(sym_req_run / "state.json", {
+                "run_id": "run-sym-req", "status": "running", "worker_pid": os.getpid(), "worker_identity": ident,
+            })
+            for i in range(21):
+                cdir = runs / f"run-cpu-{i:02d}"
+                cdir.mkdir()
+                rw.write_json(cdir / "request.json", {"host": "box", "project_id": "cpu-proj", "gpus": []})
+                rw.write_json(cdir / "state.json", {
+                    "run_id": f"run-cpu-{i:02d}", "status": "running", "worker_pid": os.getpid(), "worker_identity": ident,
+                    "started_at": now_dt.isoformat(),
+                })
+            # Foreign waiter sorts after run-cpu-* alphabetically yet must stay inside top 20.
+            foreign_waiter = runs / "zz-foreign-waiter"
+            foreign_waiter.mkdir()
+            rw.write_json(foreign_waiter / "request.json", {
+                "host": "box", "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-A"], "gpus": [0],
+                "project_id": "foreign-proj", "project_label": "foreign-proj",
+            })
+            rw.write_json(foreign_waiter / "state.json", {
+                "run_id": "zz-foreign-waiter", "status": "queued", "waiting_for_lock": True,
+                "worker_pid": os.getpid(), "worker_identity": ident,
+                "submitted_at": now_dt.isoformat(),
+            })
+
+            bin_dir = base / "bin"
+            make_exec(bin_dir / "bash")
+            make_exec(bin_dir / "tmux")
+            make_exec(bin_dir / "rsync")
+            make_exec(bin_dir / "nvidia-smi", "#!/bin/sh\nexit 1\n")
+
+            read_paths.clear()
+            with mock.patch.object(rw, "read_json", side_effect=spy_read_json), mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                doc = rw.control({
+                    "protocol_version": 2,
+                    "action": "doctor",
+                    "host": {"name": "box", "root": str(root), "path": [], "gpu": {"devices": [0], "locks_dir": str(locks_a)}},
+                    "path_layers": [],
+                    "check_cmds": [],
+                })
+            self.assertNotIn(term_run / "request.json", read_paths)
+            # 1(holder_ab)+1(other_locks)+1(dead_worker)+1(legacy_c)+1(waiter_a)+1(grace_ok)+1(no_req)+1(sym_req)+21(cpu)+1(zz-foreign) = 30
+            self.assertEqual(doc["resources"]["active_runs"], 30)
+            self.assertTrue(doc.get("active_runs_truncated"))
+            self.assertEqual(len(doc["active_run_details"]), 20)
+            detail_ids = {r["run_id"] for r in doc["active_run_details"]}
+            self.assertIn("run-holder-ab", detail_ids)
+            self.assertIn("zz-foreign-waiter", detail_ids)
+            zz_row = next(r for r in doc["active_run_details"] if r["run_id"] == "zz-foreign-waiter")
+            self.assertEqual(zz_row["blocked_by_runs"], ["run-holder-ab"])
+            capped = rw._scan_live_runs(root, locks_a, limit=1)
+            self.assertEqual(capped["active_runs"], 30)
+            self.assertTrue(capped["active_runs_truncated"])
+            self.assertEqual(len(capped["active_run_details"]), 1)
+            self.assertEqual(capped["active_gpu_runs"], ["run-holder-ab", "run-legacy-c"])
+            self.assertEqual(capped["by_lock"], {"gpu-A": ["run-holder-ab"], "gpu-C": ["run-legacy-c"]})
+            doc_dump = json.dumps(doc)
+            self.assertNotIn("LEAK_SYMLINK", doc_dump)
+            for secret in ("SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
+                self.assertNotIn(secret, doc_dump)
+
+            # 9. Older request without project_label and label-only retry idempotency match.
+            saved_old = {
+                "host": "box", "gpus": [], "gpu_managed": False, "path_layers": [], "config_env": {},
+                "invocation_env": {}, "workdir": str(root / "adhoc"), "shared_dir": "", "rel_subdir": "",
+                "adhoc_existing_dir": False, "project_id": "p-old", "workspace_id": "default",
+                "root_commit": "", "git_commit": "", "git_branch": "", "git_dirty": False,
+                "session": "", "session_key": "", "argv": ["true"], "shell": "",
+                "pull_policy": {"max_file_mib": 10, "exclude": []},
+                "locks_dir": "", "ssh_base_env": {}, "trusted_path": trusted, "effective_path": trusted,
+                "gpu_uuids": [], "gpu_lock_keys": [],
+            }
+            retry_job = runs / "run-idemp-label"
+            retry_job.mkdir()
+            rw.write_json(retry_job / "request.json", saved_old)
+            rw.write_json(retry_job / "state.json", {"run_id": "run-idemp-label", "status": "completed"})
+            retry_req = dict(saved_old, project_label="new-label", reuse_only=True)
+            reused = rw.remote_submit(
+                root, retry_job, {"name": "box", "root": str(root)}, retry_req, "", trusted, {},
+            )
+            self.assertTrue(reused["reused"])
+
+            # 10. wait_job_terminal polls with include_blockers=False and attaches blocker info at most once.
+            with mock.patch.object(rw, "_attach_blocker_info") as mock_attach:
+                with mock.patch.object(rw, "state_of", return_value={
+                    "run_id": "run-waiter-a", "status": "queued", "waiting_for_lock": True,
+                }) as mock_st:
+                    rw.wait_job_terminal(waiter_a, root, 0.2, trusted, include_log=False)
+                self.assertGreaterEqual(mock_st.call_count, 2)
+                for c in mock_st.call_args_list:
+                    self.assertFalse(c.kwargs.get("include_blockers", True))
+                self.assertEqual(mock_attach.call_count, 1)
+
+            # 11. Active-run workspace refusal from prepare_remote_workspace mentions --no-sync and --workspace.
+            ws_live_dir = root / "projects" / "demo" / "workspaces" / "default"
+            ws_live_dir.mkdir(parents=True)
+            live_ws_run = runs / "run-ws-active"
+            live_ws_run.mkdir()
+            rw.write_json(live_ws_run / "request.json", {"host": "box", "workdir": str(ws_live_dir)})
+            rw.write_json(live_ws_run / "state.json", {
+                "run_id": "run-ws-active", "status": "running", "worker_pid": os.getpid(), "worker_identity": ident,
+            })
+            with self.assertRaisesRegex(ValueError, "--no-sync.*--workspace"):
+                rw.prepare_remote_workspace(
+                    root,
+                    {"project_id": "demo", "workspace_id": "default", "workdir": str(ws_live_dir), "shared_dir": "", "managed": True},
+                    [], trusted_path=trusted, for_sync=True,
+                )
 
 
 if __name__ == "__main__":

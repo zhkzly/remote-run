@@ -31,8 +31,11 @@ from remote_worker import (
 from remote_run_local.config import (
     default_hosts_config_path,
     delete_binding,
+    derive_project_identity,
     host_endpoint_id,
+    load_binding,
     load_hosts_config,
+    load_project_config,
     redact_config_view,
     render_hosts_toml,
     resolve_effective_config,
@@ -58,8 +61,25 @@ def _other_bound_hosts(resolved: dict | None, current_host: str) -> list[str]:
     bound_hosts = (resolved.get("bindings") or {}).get("bound_hosts") or {}
     return sorted(
         h for h, info in bound_hosts.items()
-        if h != current_host and info.get("in_catalog") and info.get("endpoint_ok")
+        if h != current_host and info.get("in_catalog") and info.get("active", info.get("endpoint_ok"))
     )
+
+
+def _clean_note_token(value: object, max_len: int = 48) -> str:
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value if 32 <= ord(ch) != 127).strip()[:max_len]
+
+
+def _format_duration_short(seconds: object) -> str:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
+        return ""
+    sec = int(seconds)
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m"
+    return f"{sec // 3600}h{(sec % 3600) // 60}m"
 
 
 def continuation(
@@ -79,14 +99,45 @@ def continuation(
     cancel_cmd = shlex.join([*prefix, "cancel", run_id])
     base = f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}`, or cancel with `{cancel_cmd}`"
     if isinstance(state, dict) and state.get("status") == "queued" and state.get("waiting_for_lock"):
+        details = state.get("blocked_by_details")
         holders = state.get("blocked_by_runs") or []
         alt = (
             f" Other bound host(s) for this repo: {', '.join(other_bound_hosts)} "
             "(check availability with remote_doctor all_hosts=true; cancel and re-submit there if idle and suitable)."
             if other_bound_hosts else ""
         )
-        if holders:
-            return f"Queued waiting for GPU lock (held by {', '.join(holders)}); starts automatically once free.{alt} {base}"
+        formatted_holders: list[str] = []
+        if isinstance(details, list) and details:
+            for item in details[:3]:
+                if not isinstance(item, dict):
+                    continue
+                rid = _clean_note_token(item.get("run_id"), 64)
+                if not rid:
+                    continue
+                label = _clean_note_token(item.get("project_label"), 48) or _clean_note_token(item.get("project_id"), 48)
+                branch = _clean_note_token(item.get("git_branch"), 48)
+                st_name = _clean_note_token(item.get("status"), 24)
+                dur = _format_duration_short(item.get("elapsed_sec") if "elapsed_sec" in item else item.get("queued_sec"))
+                meta_parts: list[str] = []
+                if label and branch:
+                    meta_parts.append(f"{label}/{branch}")
+                elif label:
+                    meta_parts.append(label)
+                elif st_name:
+                    meta_parts.append("ad-hoc")
+                if st_name and dur:
+                    meta_parts.append(f"{st_name} {dur}")
+                elif st_name:
+                    meta_parts.append(st_name)
+                formatted_holders.append(f"{rid} [{', '.join(meta_parts)}]" if meta_parts else rid)
+            if len(details) > 3:
+                formatted_holders.append(f"+{len(details) - 3} more")
+        elif isinstance(holders, list) and holders:
+            formatted_holders = [tok for h in holders[:3] if (tok := _clean_note_token(h, 64))]
+            if len(holders) > 3:
+                formatted_holders.append(f"+{len(holders) - 3} more")
+        if formatted_holders:
+            return f"Queued waiting for GPU lock (held by {', '.join(formatted_holders)}); starts automatically once free.{alt} {base}"
         return f"Queued waiting for GPU lock; starts automatically once free.{alt} {base}"
     return base
 
@@ -564,6 +615,23 @@ def op_config(
     return redact_config_view(resolved)
 
 
+def _annotate_active_run_details(rows: object, caller_project_id: str) -> list[dict]:
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        run_pid = row.get("project_id", "")
+        if caller_project_id and isinstance(run_pid, str) and run_pid:
+            row["same_project"] = (run_pid == caller_project_id)
+        else:
+            row.pop("same_project", None)
+        out.append(row)
+    return out
+
+
 def _doctor_all_hosts(
     cfg_path: Path,
     *,
@@ -579,38 +647,82 @@ def _doctor_all_hosts(
     cli_paths = list(paths)
     cli_cmds = list(check_cmds)
 
-    targets: list[tuple[str, dict, dict | None, dict]] = []
+    preloaded_repo = None
     repo_root_str = ""
-    bound_hosts_view: dict[str, dict] = {}
-    for hname in hosts:
-        res_h = resolve_effective_config(
-            cfg_path,
-            repo_dir=repo_path,
-            cli_host=hname,
-            workspace_override=workspace,
-            cli_paths=cli_paths,
-            inspect_dirty=False,
+    caller_project_id = ""
+    effective_default = default_host or (next(iter(hosts)) if len(hosts) == 1 else "")
+    if repo_path is not None:
+        repo_ctx = resolve_repo_context(repo_path)
+        proj_cfg = load_project_config(repo_ctx["repo_root"])
+        repo_bind = load_binding("repo", repo_ctx["repo_binding_key"])
+        checkout_bind = load_binding("checkout", repo_ctx["checkout_binding_key"])
+        preloaded_repo = (repo_ctx, proj_cfg, repo_bind, checkout_bind)
+        repo_root_str = str(repo_ctx["repo_root"])
+        caller_project_id, _, _ = derive_project_identity(repo_ctx, proj_cfg)
+        effective_default = (
+            checkout_bind["default_host"]
+            or repo_bind["default_host"]
+            or default_host
+            or (next(iter(hosts)) if len(hosts) == 1 else "")
         )
-        if res_h["repo_ctx"] is not None:
-            repo_root_str = str(res_h["repo_ctx"]["repo_root"])
-        bound_hosts_view = res_h["bindings"]["bound_hosts"]
-        targets.append((hname, res_h["host"], res_h["workspace"], res_h))
 
-    effective_default = (
-        next((h for h, info in bound_hosts_view.items() if info.get("is_default")), "")
-        or default_host
-        or (next(iter(hosts)) if len(hosts) == 1 else "")
-    )
+    def _static_slot_summary(hname: str, host_cfg: dict) -> tuple[bool, str]:
+        if preloaded_repo is None:
+            return False, ""
+        _, _, r_bind, c_bind = preloaded_repo
+        cat_ep = host_endpoint_id(host_cfg)
+        active = False
+        note = ""
+        for b in (r_bind, c_bind):
+            slot = (b.get("hosts") or {}).get(hname)
+            if slot is None:
+                continue
+            has_hb = bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
+            slot_ok = (slot.get("host_endpoint") == cat_ep) if has_hb else (
+                not slot.get("host_endpoint") or slot["host_endpoint"] == cat_ep
+            )
+            if slot_ok:
+                active = True
+                if slot.get("note"):
+                    note = slot["note"]
+        return active, note
 
-    def _probe_one(item: tuple[str, dict, dict | None, dict]) -> dict:
-        hname, host_cfg, ws, res_h = item
-        binfo = res_h["bindings"]["bound_hosts"].get(hname)
-        bound = bool(binfo and binfo.get("in_catalog") and binfo.get("endpoint_ok"))
+    def _probe_one(hname: str) -> dict:
+        host_cfg = hosts[hname]
         is_default = (hname == effective_default)
         host_note = host_cfg.get("note", "")
-        binding_note = binfo.get("note", "") if binfo else ""
+        configured_devices = list(host_cfg["gpu"]["devices"]) if host_cfg.get("gpu") else []
+        static_bound, static_note = _static_slot_summary(hname, host_cfg)
         try:
-            doc = ssh_call(host_cfg, "doctor", {
+            res_h = resolve_effective_config(
+                cfg_path,
+                repo_dir=repo_path,
+                cli_host=hname,
+                workspace_override=workspace,
+                cli_paths=cli_paths,
+                inspect_dirty=False,
+                inspect_git_refs=False,
+                _preloaded_catalog=(default_host, hosts),
+                _preloaded_repo=preloaded_repo,
+            )
+        except Exception as exc:
+            return {
+                "host": hname,
+                "status": "config_error",
+                "bound": static_bound,
+                "is_default": is_default,
+                "host_note": host_note,
+                "binding_note": static_note,
+                "configured_devices": configured_devices,
+                "error": str(exc),
+            }
+
+        ws = res_h["workspace"]
+        bound = bool(res_h["bindings"]["repo"]["active"] or res_h["bindings"]["checkout"]["active"])
+        binding_note = res_h["note"]
+        bound_gpus = list(res_h["gpus"])
+        try:
+            doc = ssh_call(res_h["host"], "doctor", {
                 "workdir": ws["workdir"] if ws else "",
                 "rel_subdir": ws["rel_subdir"] if ws else "",
                 "path_layers": res_h["path_layers"],
@@ -618,15 +730,20 @@ def _doctor_all_hosts(
                 "session": "",
             }, timeout=25, read_only_transport=True)
         except Exception as exc:
-            return {
+            out_unreach: dict = {
                 "host": hname,
                 "status": "unreachable",
                 "bound": bound,
                 "is_default": is_default,
                 "host_note": host_note,
                 "binding_note": binding_note,
+                "configured_devices": configured_devices,
                 "error": str(exc),
             }
+            if bound_gpus:
+                out_unreach["bound_gpus"] = bound_gpus
+            return out_unreach
+
         entry: dict = {
             "host": hname,
             "status": doc.get("status", "unknown"),
@@ -634,7 +751,9 @@ def _doctor_all_hosts(
             "is_default": is_default,
             "host_note": host_note,
             "binding_note": binding_note,
+            "configured_devices": configured_devices,
             "resources": doc.get("resources", {}),
+            "active_run_details": _annotate_active_run_details(doc.get("active_run_details"), caller_project_id),
             "gpus": [
                 {
                     "index": g.get("index"),
@@ -648,6 +767,10 @@ def _doctor_all_hosts(
                 for g in ((doc.get("gpu") or {}).get("observed") or [])
             ],
         }
+        if bound_gpus:
+            entry["bound_gpus"] = bound_gpus
+        if doc.get("active_runs_truncated"):
+            entry["active_runs_truncated"] = True
         if doc.get("missing_tools"):
             entry["missing_tools"] = doc["missing_tools"]
         if doc.get("failed_commands"):
@@ -656,8 +779,9 @@ def _doctor_all_hosts(
             entry["gpu_error"] = doc["gpu_error"]
         return entry
 
-    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-        summaries = list(pool.map(_probe_one, targets))
+    host_names = list(hosts)
+    with ThreadPoolExecutor(max_workers=min(8, len(host_names))) as pool:
+        summaries = list(pool.map(_probe_one, host_names))
 
     summaries.sort(key=lambda e: (not e["bound"], not e["is_default"], e["host"]))
     out: dict = {
@@ -666,6 +790,8 @@ def _doctor_all_hosts(
         "default_host": effective_default,
         "hosts": summaries,
     }
+    if caller_project_id:
+        out["project_id"] = caller_project_id
     if not any(e["status"] == "ready" for e in summaries):
         out["_exec_failed"] = True
     return out
@@ -696,8 +822,10 @@ def op_doctor(
         workspace_override=workspace,
         cli_paths=list(paths),
         inspect_dirty=False,
+        inspect_git_refs=False,
     )
     ws = resolved["workspace"]
+    caller_project_id = ws["project_id"] if ws else ""
     res = ssh_call(resolved["host"], "doctor", {
         "workdir": ws["workdir"] if ws else "",
         "rel_subdir": ws["rel_subdir"] if ws else "",
@@ -708,6 +836,10 @@ def op_doctor(
     res["host_origin"] = resolved["host_origin"]
     res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]
+    if caller_project_id:
+        res["project_id"] = caller_project_id
+    if "active_run_details" in res:
+        res["active_run_details"] = _annotate_active_run_details(res["active_run_details"], caller_project_id)
     return res
 
 
@@ -917,6 +1049,7 @@ def op_exec(
         workdir_raw = remote_path(remote_dir, "remote_dir") if remote_dir else join_remote_path(host_cfg["root"], "adhoc")
         ws_info = {
             "project_id": "",
+            "project_label": "",
             "workspace_id": "",
             "managed": not adhoc_existing,
             "workdir": workdir_raw,
@@ -977,6 +1110,7 @@ def op_exec(
                 "reuse_only": skipped_for_existing_run,
                 "adhoc_existing_dir": adhoc_existing,
                 "project_id": ws_info["project_id"],
+                "project_label": ws_info.get("project_label", ""),
                 "workspace_id": ws_info["workspace_id"],
                 "root_commit": ws_info.get("root_commit", ""),
                 "git_commit": ws_info.get("git_commit", ""),
@@ -989,7 +1123,16 @@ def op_exec(
                 "pull_policy": resolved["pull_policy"],
             }
             submit_state = "submitting"
-            receipt = ssh_call(host_cfg, "submit", {"run_id": chosen_run_id, "request": request}, **rpc)
+            try:
+                receipt = ssh_call(host_cfg, "submit", {"run_id": chosen_run_id, "request": request}, **rpc)
+            except Exception as exc:
+                msg = str(exc)
+                if "exited 1: remote-run:" in msg:
+                    raise
+                raise RuntimeError(
+                    f"Submit of {chosen_run_id} on {host_cfg['name']!r} left unconfirmed after transport/timeout error: {exc}. "
+                    f"Check status before retrying: {resume}"
+                ) from exc
             submit_state = "submitted"
             if emit_banner:
                 print(f"remote-run: run {chosen_run_id} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)

@@ -96,6 +96,19 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertFalse(responses[3]["result"]["isError"])
             self.assertTrue(responses[3]["result"]["structuredContent"]["configured"])
             self.assertEqual(responses[3]["result"]["structuredContent"]["default_host"], "b")
+            txt3 = responses[3]["result"]["content"][0]["text"]
+            self.assertNotIn("\n  ", txt3)
+            self.assertEqual(json.loads(txt3), responses[3]["result"]["structuredContent"])
+            # Structured rc=2 error (e.g. doctor all_hosts with unreachable hosts) returns compact equal JSON + isError=True.
+            reqs_err = json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "remote_doctor", "arguments": {"all_hosts": True}},
+            }) + "\n"
+            merr = subprocess.run([str(mcp_link)], input=reqs_err, env=env, capture_output=True, text=True, check=True)
+            resp6 = json.loads(merr.stdout.splitlines()[0])["result"]
+            self.assertTrue(resp6["isError"])
+            self.assertNotIn("\n  ", resp6["content"][0]["text"])
+            self.assertEqual(json.loads(resp6["content"][0]["text"]), resp6["structuredContent"])
             # Mutual exclusion error for passing both argv and shell (even when argv is empty).
             self.assertTrue(responses[4]["result"]["isError"])
             self.assertIn("never both", responses[4]["result"]["content"][0]["text"])

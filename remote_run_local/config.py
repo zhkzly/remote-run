@@ -637,6 +637,24 @@ def delete_binding(scope: str, key: str, *, host: str = "") -> tuple[Path, bool,
 
 # === Workspace & Complete Layered Resolution ===
 
+def derive_project_identity(repo_ctx: dict, proj_cfg: dict) -> tuple[str, str, str]:
+    """Return (project_id, project_origin, project_label) from repo context and project config."""
+    if proj_cfg["project"]:
+        return proj_cfg["project"], "project_config", proj_cfg["project"]
+    repo_root: Path = repo_ctx["repo_root"]
+    in_git: bool = repo_ctx["in_git"]
+    common_dir: Path | None = repo_ctx["common_dir"]
+    src = common_dir if (in_git and common_dir is not None) else repo_root
+    project_id = "p-" + sha256(os.fsencode(src)).hexdigest()[:24]
+    raw_label = (
+        common_dir.parent.name
+        if (in_git and common_dir is not None and common_dir.name == ".git" and common_dir.parent.name)
+        else repo_root.name
+    )
+    project_label = sanitize_id(raw_label, fallback=project_id)
+    return project_id, "derived", project_label
+
+
 def resolve_workspace_info(
     repo_ctx: dict,
     proj_cfg: dict,
@@ -645,6 +663,7 @@ def resolve_workspace_info(
     workspace_override: str = "",
     checkout_workspace: str = "",
     inspect_dirty: bool = True,
+    inspect_git_refs: bool = True,
 ) -> dict:
     repo_root: Path = repo_ctx["repo_root"]
     in_git: bool = repo_ctx["in_git"]
@@ -656,7 +675,7 @@ def resolve_workspace_info(
     git_commit = ""
     git_branch = ""
     git_dirty = False
-    if in_git:
+    if in_git and inspect_git_refs:
         ok_rc, rc_out = git_query(["rev-list", "--max-parents=0", "HEAD"], cwd=repo_root)
         if ok_rc and rc_out:
             root_commit = sorted(rc_out.splitlines())[0][:8]
@@ -675,13 +694,7 @@ def resolve_workspace_info(
         else:
             git_branch = "unborn"
 
-    if proj_cfg["project"]:
-        project_id = proj_cfg["project"]
-        project_origin = "project_config"
-    else:
-        src = common_dir if (in_git and common_dir is not None) else repo_root
-        project_id = "p-" + sha256(os.fsencode(src)).hexdigest()[:24]
-        project_origin = "derived"
+    project_id, project_origin, project_label = derive_project_identity(repo_ctx, proj_cfg)
 
     if workspace_override:
         workspace_id = identifier(workspace_override, "workspace")
@@ -702,6 +715,7 @@ def resolve_workspace_info(
     return {
         "project_id": project_id,
         "project_origin": project_origin,
+        "project_label": project_label,
         "workspace_id": workspace_id,
         "workspace_origin": ws_origin,
         "managed": True,
@@ -729,22 +743,30 @@ def resolve_effective_config(
     cli_env: dict[str, str] = None,
     max_untracked_mib: int | None = None,
     inspect_dirty: bool = False,
+    inspect_git_refs: bool = True,
+    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None = None,
+    _preloaded_repo: tuple[dict, dict, dict, dict] | None = None,
 ) -> dict:
     """Resolve and merge all 4 hierarchy levels with complete per-field provenance."""
     if cli_no_gpu and cli_gpus is not None:
         raise ValueError("Cannot combine --no-gpu with --gpus")
-    default_host, hosts = load_hosts_config(config_path)
+    if _preloaded_catalog is not None:
+        default_host, hosts = _preloaded_catalog
+    else:
+        default_host, hosts = load_hosts_config(config_path)
 
-    repo_ctx = resolve_repo_context(repo_dir) if repo_dir is not None else None
-    proj_cfg = load_project_config(repo_ctx["repo_root"]) if repo_ctx is not None else empty_project_config()
-    repo_bind = (
-        load_binding("repo", repo_ctx["repo_binding_key"]) if repo_ctx is not None
-        else empty_binding("repo")
-    )
-    checkout_bind = (
-        load_binding("checkout", repo_ctx["checkout_binding_key"]) if repo_ctx is not None
-        else empty_binding("checkout")
-    )
+    if _preloaded_repo is not None:
+        repo_ctx, proj_cfg, repo_bind, checkout_bind = _preloaded_repo
+    elif repo_dir is not None:
+        repo_ctx = resolve_repo_context(repo_dir)
+        proj_cfg = load_project_config(repo_ctx["repo_root"])
+        repo_bind = load_binding("repo", repo_ctx["repo_binding_key"])
+        checkout_bind = load_binding("checkout", repo_ctx["checkout_binding_key"])
+    else:
+        repo_ctx = None
+        proj_cfg = empty_project_config()
+        repo_bind = empty_binding("repo")
+        checkout_bind = empty_binding("checkout")
 
     host, host_origin = select_host_from_catalog(
         default_host, hosts,
@@ -806,6 +828,7 @@ def resolve_effective_config(
             workspace_override=workspace_override,
             checkout_workspace=checkout_bind["workspace"] if checkout_bind["present"] else "",
             inspect_dirty=inspect_dirty,
+            inspect_git_refs=inspect_git_refs,
         )
         if repo_ctx is not None
         else None
@@ -908,6 +931,15 @@ def resolve_effective_config(
     if repo_ctx is not None:
         all_bound = sorted(set(repo_bind["hosts"]) | set(checkout_bind["hosts"]))
         effective_default = checkout_bind["default_host"] or repo_bind["default_host"]
+
+        def _slot_endpoint_ok(slot: dict, in_cat: bool, cat_ep: str) -> bool:
+            if not in_cat:
+                return False
+            has_host_bound = bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
+            if has_host_bound:
+                return slot.get("host_endpoint") == cat_ep
+            return not slot.get("host_endpoint") or slot["host_endpoint"] == cat_ep
+
         for hname in all_bound:
             in_catalog = hname in hosts
             cat_host = hosts.get(hname)
@@ -915,6 +947,7 @@ def resolve_effective_config(
             r_slot = repo_bind["hosts"].get(hname)
             c_slot = checkout_bind["hosts"].get(hname)
             scopes: list[str] = []
+            active_scopes: list[str] = []
             ep_ok = in_catalog
             eff_gpus = None
             eff_note = ""
@@ -922,24 +955,30 @@ def resolve_effective_config(
             eff_env_keys: set[str] = set()
             if r_slot is not None:
                 scopes.append("repo")
-                if not in_catalog or (r_slot.get("host_endpoint") and r_slot["host_endpoint"] != cat_ep):
+                if _slot_endpoint_ok(r_slot, in_catalog, cat_ep):
+                    active_scopes.append("repo")
+                    eff_gpus = list(r_slot["gpus"]) if r_slot["gpus"] is not None else None
+                    eff_note = r_slot["note"]
+                    eff_paths = list(r_slot["path"])
+                    eff_env_keys.update(r_slot["env"])
+                else:
                     ep_ok = False
-                eff_gpus = list(r_slot["gpus"]) if r_slot["gpus"] is not None else None
-                eff_note = r_slot["note"]
-                eff_paths = list(r_slot["path"])
-                eff_env_keys.update(r_slot["env"])
             if c_slot is not None:
                 scopes.append("checkout")
-                if not in_catalog or (c_slot.get("host_endpoint") and c_slot["host_endpoint"] != cat_ep):
+                if _slot_endpoint_ok(c_slot, in_catalog, cat_ep):
+                    active_scopes.append("checkout")
+                    if c_slot["gpus"] is not None:
+                        eff_gpus = list(c_slot["gpus"])
+                    if c_slot["note"]:
+                        eff_note = c_slot["note"]
+                    eff_paths = [*c_slot["path"], *eff_paths]
+                    eff_env_keys.update(c_slot["env"])
+                else:
                     ep_ok = False
-                if c_slot["gpus"] is not None:
-                    eff_gpus = list(c_slot["gpus"])
-                if c_slot["note"]:
-                    eff_note = c_slot["note"]
-                eff_paths = [*c_slot["path"], *eff_paths]
-                eff_env_keys.update(c_slot["env"])
             bound_hosts[hname] = {
                 "scopes": scopes,
+                "active_scopes": active_scopes,
+                "active": bool(active_scopes),
                 "in_catalog": in_catalog,
                 "endpoint_ok": ep_ok,
                 "is_default": hname == effective_default,

@@ -599,6 +599,193 @@ class ConfigAndBindingsTests(unittest.TestCase):
         )
         self.assertNotIn("Other bound host", single)
 
+        rich = svc.continuation(
+            {"name": "wsl5090"},
+            "rr-q1",
+            state={
+                "status": "queued",
+                "waiting_for_lock": True,
+                "blocked_by_runs": ["rr-b1"],
+                "blocked_by_details": [{
+                    "run_id": "rr-b1",
+                    "status": "running",
+                    "project_id": "p-abc",
+                    "project_label": "other\x1b-proj",
+                    "git_branch": "feat/x\nline2",
+                    "elapsed_sec": 305,
+                    "argv": ["SECRET_SHOULD_NOT_SHOW"],
+                }],
+            },
+            other_bound_hosts=["desktop"],
+        )
+        self.assertIn("rr-b1 [other-proj/feat/xline2, running 5m]", rich)
+        self.assertNotIn("SECRET_SHOULD_NOT_SHOW", rich)
+        self.assertNotIn("\x1b", rich)
+
+    def test_project_label_variants_submodule_and_separate_git_dir(self):
+        # 1. Normal repo and linked worktree share main repo basename.
+        main_repo = self.tmp / "alpha-main"
+        init_git_repo(main_repo)
+        wt_repo = self.tmp / "alpha-wt-custom"
+        git(main_repo, "worktree", "add", "-q", "-b", "exp", str(wt_repo))
+        main_ws = cfg.resolve_workspace_info(
+            cfg.resolve_repo_context(main_repo), cfg.empty_project_config(), {"root": "~/.local/share/rr"},
+        )
+        wt_ws = cfg.resolve_workspace_info(
+            cfg.resolve_repo_context(wt_repo), cfg.empty_project_config(), {"root": "~/.local/share/rr"},
+        )
+        self.assertEqual(main_ws["project_id"], wt_ws["project_id"])
+        self.assertEqual(main_ws["project_label"], "alpha-main")
+        self.assertEqual(wt_ws["project_label"], "alpha-main")
+
+        # 2. Explicit .remote-run.toml project wins.
+        (main_repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "named-proj"\n')
+        cfg_ws = cfg.resolve_workspace_info(
+            cfg.resolve_repo_context(main_repo), cfg.load_project_config(main_repo), {"root": "~/.local/share/rr"},
+        )
+        self.assertEqual(cfg_ws["project_label"], "named-proj")
+
+        # 3. Git submodule (common_dir ends with .git/modules/submod, not .git) uses checkout basename.
+        submod_dir = self.tmp / "parent" / "submod"
+        submod_dir.mkdir(parents=True)
+        modules_git = self.tmp / "parent" / ".git" / "modules" / "submod"
+        modules_git.mkdir(parents=True)
+        sub_ctx = {
+            "repo_root": submod_dir, "rel_subdir": "", "in_git": True,
+            "git_dir": modules_git, "common_dir": modules_git, "is_linked_worktree": False,
+        }
+        _, _, sub_label = cfg.derive_project_identity(sub_ctx, cfg.empty_project_config())
+        self.assertEqual(sub_label, "submod")
+
+        # 4. Separate --git-dir uses checkout basename, not parent of external gitdir.
+        ext_dir = self.tmp / "ext-checkout"
+        ext_dir.mkdir()
+        ext_git = self.tmp / "external-meta" / "gitdata"
+        ext_git.mkdir(parents=True)
+        ext_ctx = {
+            "repo_root": ext_dir, "rel_subdir": "", "in_git": True,
+            "git_dir": ext_git, "common_dir": ext_git, "is_linked_worktree": False,
+        }
+        _, _, ext_label = cfg.derive_project_identity(ext_ctx, cfg.empty_project_config())
+        self.assertEqual(ext_label, "ext-checkout")
+
+    def test_single_vs_fleet_doctor_agreement_config_error_wsl_same_project_and_git_calls(self):
+        svc.op_host_upsert("alpha", ssh="ssh-alpha", gpus=[0, 1], note="WSL2 host", config=self.hosts_file)
+        svc.op_host_upsert("beta", ssh="ssh-beta", gpus=[0], note="Desktop 12GB", config=self.hosts_file)
+        svc.op_host_upsert("broken", ssh="ssh-broken", gpus=[0], note="Broken cfg", config=self.hosts_file)
+        repo = self.tmp / "fleet-repo"
+        init_git_repo(repo)
+        svc.op_bind(repo, scope="repo", host="alpha", gpus=[0], note="Valid Repo Note", config=self.hosts_file)
+        svc.op_bind(repo, scope="repo", host="beta", gpus=[0], default=True, note="Beta Note", config=self.hosts_file)
+        # Stale checkout binding endpoint on alpha must NOT shadow valid repo binding in single OR fleet doctor.
+        ctx = cfg.resolve_repo_context(repo)
+        co_path = cfg.binding_path("checkout", ctx["checkout_binding_key"])
+        cfg.write_private_text(co_path, (
+            'schema_version = 2\n'
+            '[hosts.alpha]\n'
+            'host_endpoint = "ssh-old|22|/old"\n'
+            'note = "STALE CHECKOUT NOTE"\n'
+            'gpus = [1]\n'
+            # Also misconfigure broken host slot requesting undeclared GPU 1!
+            '[hosts.broken]\n'
+            'host_endpoint = "ssh-broken||~/.local/share/remote-run-v2"\n'
+            'gpus = [1]\n'
+        ))
+
+        caller_ws = cfg.resolve_effective_config(self.hosts_file, repo_dir=repo, cli_host="beta")["workspace"]
+        caller_pid = caller_ws["project_id"]
+
+        def fake_doctor(host_cfg, action, payload, **kwargs):
+            if host_cfg["name"] == "alpha":
+                return {
+                    "status": "ready",
+                    "resources": {"cpu_count": 16, "loadavg": [0.2, 0.1, 0.1], "ram_total_gib": 32.0, "ram_available_gib": 20.0, "root_disk_total_gib": 200.0, "root_disk_free_gib": 100.0, "active_runs": 1},
+                    "active_run_details": [
+                        {"run_id": "rr-foreign", "status": "running", "project_id": "p-other999", "elapsed_sec": 60},
+                        {"run_id": "rr-adhoc", "status": "running"},
+                    ],
+                    "gpu": {"configured_devices": [0, 1], "observed": [
+                        {"index": 0, "name": "RTX 5090", "memory_free_mib": None, "memory_used_mib": None, "memory_mib": 32607, "utilization_gpu_pct": None, "locked_by_runs": []},
+                        {"index": 1, "name": "GPU 1", "memory_free_mib": None, "memory_used_mib": None, "memory_mib": 8000, "utilization_gpu_pct": None, "locked_by_runs": []},
+                    ]},
+                }
+            return {
+                "status": "ready",
+                "resources": {"cpu_count": 8, "loadavg": [0.5, 0.4, 0.3], "ram_total_gib": 16.0, "ram_available_gib": 10.0, "root_disk_total_gib": 100.0, "root_disk_free_gib": 50.0, "active_runs": 2},
+                "active_run_details": [
+                    {"run_id": "rr-same", "status": "running", "project_id": caller_pid, "elapsed_sec": 120},
+                ],
+                "gpu": {"configured_devices": [0], "observed": [
+                    {"index": 0, "name": "RTX 3060", "memory_free_mib": 2000, "memory_used_mib": 10000, "memory_mib": 12288, "utilization_gpu_pct": 85, "locked_by_runs": ["rr-same"]},
+                ]},
+            }
+
+        orig_git_query = cfg.git_query
+        git_calls = 0
+
+        def count_git(*args, **kwargs):
+            nonlocal git_calls
+            git_calls += 1
+            return orig_git_query(*args, **kwargs)
+
+        with mock.patch.object(svc, "ssh_call", side_effect=fake_doctor), mock.patch.object(cfg, "git_query", side_effect=count_git):
+            fleet = svc.op_doctor(repo=repo, all_hosts=True, config=self.hosts_file)
+            git_count = git_calls
+            single_alpha = svc.op_doctor(repo=repo, host="alpha", config=self.hosts_file)
+
+        self.assertLessEqual(git_count, 3)
+        self.assertNotIn("advisory", fleet)
+        self.assertEqual(fleet["project_id"], caller_pid)
+        self.assertEqual(single_alpha["project_id"], caller_pid)
+        self.assertEqual(single_alpha["note"], "Valid Repo Note")
+
+        by_host = {h["host"]: h for h in fleet["hosts"]}
+        self.assertEqual(by_host["alpha"]["status"], "ready")
+        self.assertTrue(by_host["alpha"]["bound"])
+        self.assertEqual(by_host["alpha"]["binding_note"], "Valid Repo Note")
+        self.assertEqual(by_host["alpha"]["configured_devices"], [0, 1])
+        self.assertEqual(by_host["alpha"]["bound_gpus"], [0])
+        self.assertIsNone(by_host["alpha"]["gpus"][0]["memory_used_mib"])
+        self.assertIsNone(by_host["alpha"]["gpus"][0]["utilization_gpu_pct"])
+        self.assertIs(by_host["alpha"]["active_run_details"][0]["same_project"], False)
+        self.assertNotIn("same_project", by_host["alpha"]["active_run_details"][1])
+
+        self.assertEqual(by_host["beta"]["status"], "ready")
+        self.assertIs(by_host["beta"]["active_run_details"][0]["same_project"], True)
+
+        self.assertEqual(by_host["broken"]["status"], "config_error")
+        self.assertEqual(by_host["broken"]["configured_devices"], [0])
+        self.assertIn("not in hosts.broken.gpu.devices", by_host["broken"]["error"])
+
+        # Host-only fleet doctor omits project_id and same_project.
+        with mock.patch.object(svc, "ssh_call", side_effect=fake_doctor):
+            host_only = svc.op_doctor(all_hosts=True, config=self.hosts_file)
+        self.assertNotIn("project_id", host_only)
+        for h in host_only["hosts"]:
+            for r in h.get("active_run_details", []):
+                self.assertNotIn("same_project", r)
+
+    def test_op_exec_submit_transport_failure_reports_unconfirmed_run(self):
+        svc.op_host_upsert("alpha", ssh="ssh-alpha", default=True, config=self.hosts_file)
+        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("ssh exited 255: connection dropped")):
+            with self.assertRaises(RuntimeError) as ctx:
+                svc.op_exec(
+                    host="alpha", no_project=True, no_sync=True, argv=["true"],
+                    run_id="rr-unconfirmed-test", config=self.hosts_file,
+                )
+        msg = str(ctx.exception)
+        self.assertIn("rr-unconfirmed-test", msg)
+        self.assertIn("alpha", msg)
+        self.assertIn("unconfirmed", msg)
+
+        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("ssh exited 1: remote-run: clean worker refusal")):
+            with self.assertRaises(RuntimeError) as ctx2:
+                svc.op_exec(
+                    host="alpha", no_project=True, no_sync=True, argv=["true"],
+                    run_id="rr-refused-test", config=self.hosts_file,
+                )
+        self.assertEqual(str(ctx2.exception), "ssh exited 1: remote-run: clean worker refusal")
+
 
 if __name__ == "__main__":
     unittest.main()

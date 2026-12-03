@@ -681,7 +681,7 @@ def call_tool(name: str, args: dict) -> dict:
         try:
             parsed = json.loads(stdout)
             return {
-                "content": [{"type": "text", "text": json.dumps(parsed, ensure_ascii=False, indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))}],
                 "structuredContent": parsed,
                 "isError": rc == 2,
             }

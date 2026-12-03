@@ -572,19 +572,23 @@ def owns_process(pid, expected, *, group: bool = False) -> bool:
     )
 
 
-def run_process_alive(state: dict) -> bool:
-    worker_pid, pgid = state.get("worker_pid"), state.get("child_pgid")
-    worker = (
+def worker_process_alive(state: dict) -> bool:
+    worker_pid = state.get("worker_pid")
+    return (
         owns_process(worker_pid, state["worker_identity"])
         if "worker_identity" in state
         else single_pid_alive(worker_pid)
     )
+
+
+def run_process_alive(state: dict) -> bool:
+    pgid = state.get("child_pgid")
     group = (
         owns_process(pgid, state["child_identity"], group=True)
         if "child_identity" in state
         else pid_alive(pgid)
     )
-    return worker or group
+    return worker_process_alive(state) or group
 
 
 # === Component 2: Remote Path & Workspace Safety ===
@@ -1146,7 +1150,7 @@ def active_runs_for_workdir(root: Path, workdir: str, trusted_path: str) -> list
             raw_status = raw_st.get("status") if isinstance(raw_st, dict) else None
             if not isinstance(raw_status, str) or raw_status in TERMINAL:
                 continue
-            st = state_of(child, root, trusted_path)
+            st = state_of(child, root, trusted_path, include_blockers=False)
         except (ValueError, KeyError, TypeError, OSError):
             continue
         other = Path(st["workdir"]).resolve()
@@ -1248,7 +1252,11 @@ def prepare_remote_workspace(
     # Check active runs BEFORE any filesystem mutation so a rejected sync never touches mounts or markers.
     active_runs = active_runs_for_workdir(root, str(wdir), trusted_path)
     if for_sync and not dry_run and active_runs:
-        raise ValueError(f"Cannot sync a workspace used by active runs: {', '.join(active_runs)}")
+        raise ValueError(
+            f"Cannot sync a workspace used by active runs: {', '.join(active_runs)}. "
+            "Wait for them to finish, pass --no-sync (no_sync=true) if remote code is unchanged, "
+            "or pass an isolated --workspace <name> (workspace='<name>') / separate git worktree for modified code."
+        )
 
     managed = bool(ws_info.get("managed", True))
     expected = {
@@ -1499,10 +1507,50 @@ def reconcile_synced_manifest(
 
 # === Component 3 & 4 (Remote): Run State, Queue Inspection, Submit, Cancel ===
 
-def _valid_lock_keys(raw) -> set[str]:
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _within_startup_grace(state: dict, now_dt: datetime | None = None) -> bool:
+    if state.get("status") != "queued" or state.get("worker_pid") is not None:
+        return False
+    sub_dt = _parse_iso_utc(state.get("submitted_at"))
+    if sub_dt is None:
+        return False
+    cur = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    age = (cur - sub_dt).total_seconds()
+    return 0.0 <= age < 5.0
+
+
+def _clean_display_str(value: object, max_len: int = 64) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if 32 <= ord(ch) != 127).strip()
+    return cleaned[:max_len]
+
+
+def _valid_gpu_list(raw: object) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if type(x) is int and x >= 0]
+
+
+def _valid_lock_key_list(raw: object) -> list[str]:
     if not isinstance(raw, list) or not all(isinstance(s, str) and s for s in raw):
-        return set()
-    return set(raw)
+        return []
+    return list(raw)
+
+
+def _valid_lock_keys(raw) -> set[str]:
+    return set(_valid_lock_key_list(raw))
 
 
 def _resolved_locks_dir(req: dict) -> Path | None:
@@ -1515,34 +1563,214 @@ def _resolved_locks_dir(req: dict) -> Path | None:
         return None
 
 
-def _read_live_run_state(child: Path) -> dict | None:
-    try:
-        if child.is_symlink() or not child.is_dir():
-            return None
-        st_p = child / "state.json"
-        if st_p.is_symlink() or not st_p.is_file():
-            return None
-        st = read_json(st_p)
-        if not isinstance(st, dict) or st.get("status") in TERMINAL or not run_process_alive(st):
-            return None
-        return st
-    except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+def _effective_held_gpu_locks(st: dict, req: dict | None, *, worker_alive: bool | None = None) -> set[str]:
+    """Return GPU lock keys actually held by a live worker process."""
+    if worker_alive is None:
+        worker_alive = worker_process_alive(st)
+    if not worker_alive:
+        return set()
+    raw_held = st.get("held_gpu_locks")
+    if "held_gpu_locks" in st and raw_held is not None:
+        return _valid_lock_keys(raw_held)
+    if st.get("status") == "running" and req is not None:
+        return _valid_lock_keys(req.get("gpu_lock_keys"))
+    return set()
+
+
+def _next_unheld_lock_key(req: dict, state: dict | None = None) -> str | None:
+    """Return the next lock key in acquisition order that the waiter has not yet acquired."""
+    wanted = _valid_lock_key_list(req.get("gpu_lock_keys"))
+    if not wanted:
         return None
+    held = _valid_lock_keys(state.get("held_gpu_locks")) if isinstance(state, dict) else set()
+    for key in wanted:
+        if key not in held:
+            return key
+    return None
+
+
+def _project_run_summary_row(
+    *,
+    run_id: str,
+    status: str,
+    project_id: str,
+    project_label: str,
+    workspace_id: str,
+    git_branch: str,
+    gpus: list[int],
+    started_at: object,
+    submitted_at: object,
+    now_dt: datetime,
+) -> dict:
+    """Build a fresh allowlisted summary dict (never leaking argv/shell/env/cwd/paths)."""
+    row: dict = {
+        "run_id": _clean_display_str(run_id, 96) or run_id[:96],
+        "status": _clean_display_str(status, 32) or "unknown",
+    }
+    if project_id:
+        row["project_id"] = project_id
+    if project_label and project_label != project_id:
+        row["project_label"] = project_label
+    if workspace_id and workspace_id != "default":
+        row["workspace_id"] = workspace_id
+    if git_branch:
+        row["git_branch"] = git_branch
+    if gpus:
+        row["gpus"] = gpus
+    if row["status"] == "running":
+        st_dt = _parse_iso_utc(started_at)
+        if st_dt is not None:
+            row["elapsed_sec"] = int(max(0.0, (now_dt - st_dt).total_seconds()))
+    elif row["status"] == "queued":
+        sub_dt = _parse_iso_utc(submitted_at)
+        if sub_dt is not None:
+            row["queued_sec"] = int(max(0.0, (now_dt - sub_dt).total_seconds()))
+    return row
+
+
+def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 20) -> dict:
+    """Single-pass read-only scan of root/runs for totals, lock ownership, and bounded display rows."""
+    empty = {
+        "active_runs": 0,
+        "by_lock": {},
+        "active_gpu_runs": [],
+        "active_run_details": [],
+        "active_runs_truncated": False,
+    }
+    try:
+        runs_dir = root / "runs"
+        if runs_dir.is_symlink() or not runs_dir.is_dir():
+            return empty
+        children = sorted(runs_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return empty
+
+    target_locks: Path | None = None
+    if locks_dir is not None:
+        try:
+            target_locks = locks_dir.resolve()
+        except (ValueError, OSError, RuntimeError):
+            target_locks = None
+
+    now_dt = datetime.now(timezone.utc)
+    active_runs = 0
+    by_lock: dict[str, list[str]] = {}
+    active_gpu_runs: list[str] = []
+    holders_by_dir_and_key: dict[tuple[Path, str], list[str]] = {}
+    records: list[dict] = []
+
+    for child in children:
+        if child.name.startswith(".pending-"):
+            continue
+        try:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            st_p = child / "state.json"
+            if st_p.is_symlink() or not st_p.is_file():
+                continue
+            st = read_json(st_p)
+            if not isinstance(st, dict):
+                continue
+            status = st.get("status")
+            if not isinstance(status, str) or status in TERMINAL:
+                continue
+            worker_alive = worker_process_alive(st)
+            alive = worker_alive or run_process_alive(st) or _within_startup_grace(st, now_dt)
+            if not alive:
+                continue
+        except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+            continue
+
+        # Count every live CPU/GPU run under root/runs even if request.json is missing/corrupt/symlinked.
+        active_runs += 1
+
+        req: dict | None = None
+        req_p = child / "request.json"
+        try:
+            if not req_p.is_symlink() and req_p.is_file():
+                raw_req = read_json(req_p)
+                if isinstance(raw_req, dict):
+                    req = raw_req
+        except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+            req = None
+
+        run_locks_dir = _resolved_locks_dir(req) if req is not None else None
+        held_locks = _effective_held_gpu_locks(st, req, worker_alive=worker_alive)
+        if held_locks and run_locks_dir is not None:
+            sorted_held = sorted(held_locks)
+            for lk in sorted_held:
+                holders_by_dir_and_key.setdefault((run_locks_dir, lk), []).append(child.name)
+            if target_locks is not None and run_locks_dir == target_locks:
+                active_gpu_runs.append(child.name)
+                for lk in sorted_held:
+                    by_lock.setdefault(lk, []).append(child.name)
+
+        waiting = (status == "queued" and bool(st.get("waiting_for_lock")))
+        next_key = _next_unheld_lock_key(req, st) if (waiting and req is not None) else None
+        req_lock_keys = _valid_lock_key_list(req.get("gpu_lock_keys")) if req is not None else []
+        gpus = _valid_gpu_list(req.get("gpus")) if req is not None else []
+        sub_dt = _parse_iso_utc(st.get("submitted_at"))
+
+        row = _project_run_summary_row(
+            run_id=child.name,
+            status=status,
+            project_id=_clean_display_str(req.get("project_id"), 64) if req is not None else "",
+            project_label=_clean_display_str(req.get("project_label"), 64) if req is not None else "",
+            workspace_id=_clean_display_str(req.get("workspace_id"), 64) if req is not None else "",
+            git_branch=_clean_display_str(req.get("git_branch"), 80) if req is not None else "",
+            gpus=gpus,
+            started_at=st.get("started_at"),
+            submitted_at=st.get("submitted_at"),
+            now_dt=now_dt,
+        )
+        if waiting:
+            row["waiting_for_lock"] = True
+
+        records.append({
+            "row": row,
+            "run_id": child.name,
+            "status": status,
+            "waiting": waiting,
+            "held": bool(held_locks),
+            "gpu_intent": bool(held_locks or waiting or gpus or req_lock_keys),
+            "locks_dir": run_locks_dir,
+            "next_key": next_key,
+            "sub_sort": (sub_dt is None, sub_dt.timestamp() if sub_dt is not None else 0.0),
+        })
+
+    for rec in records:
+        if rec["waiting"] and rec["locks_dir"] is not None and rec["next_key"]:
+            blockers = [
+                rid for rid in holders_by_dir_and_key.get((rec["locks_dir"], rec["next_key"]), [])
+                if rid != rec["run_id"]
+            ]
+            if blockers:
+                rec["row"]["blocked_by_runs"] = blockers
+
+    records.sort(
+        key=lambda rec: (
+            not rec["held"],
+            not rec["gpu_intent"],
+            rec["status"] != "running",
+            rec["sub_sort"],
+            rec["run_id"],
+        )
+    )
+    return {
+        "active_runs": active_runs,
+        "by_lock": by_lock,
+        "active_gpu_runs": active_gpu_runs,
+        "active_run_details": [rec["row"] for rec in records[:limit]],
+        "active_runs_truncated": len(records) > limit,
+    }
 
 
 def count_active_runs(root: Path) -> int:
     """Count live non-terminal remote-run jobs (running or queued, CPU or GPU) under root/runs."""
-    try:
-        runs_dir = root / "runs"
-        if runs_dir.is_symlink() or not runs_dir.is_dir():
-            return 0
-        children = list(runs_dir.iterdir())
-    except OSError:
-        return 0
-    return sum(1 for child in children if _read_live_run_state(child) is not None)
+    return _scan_live_runs(root)["active_runs"]
 
 
-def probe_live_resources(root: Path) -> dict:
+def probe_live_resources(root: Path, *, active_runs: int | None = None) -> dict:
     """Pure read-only live CPU, RAM, root disk, and active-run snapshot (<1ms, stdlib only)."""
     loadavg: list[float] | None = None
     try:
@@ -1573,73 +1801,48 @@ def probe_live_resources(root: Path) -> dict:
         "ram_available_gib": ram_available_gib,
         "root_disk_total_gib": disk_total_gib,
         "root_disk_free_gib": disk_free_gib,
-        "active_runs": count_active_runs(root),
+        "active_runs": count_active_runs(root) if active_runs is None else active_runs,
     }
 
 
 def active_gpu_runs_by_lock(root: Path, locks_dir: Path | None) -> tuple[dict[str, list[str]], list[str]]:
     """Read-only scan of runs/*/state.json to report live remote-run jobs holding GPU locks."""
-    if locks_dir is None:
-        return {}, []
-    try:
-        target_locks = locks_dir.resolve()
-        runs_dir = root / "runs"
-        if not runs_dir.is_dir():
-            return {}, []
-        children = sorted(runs_dir.iterdir())
-    except OSError:
-        return {}, []
-    by_lock: dict[str, list[str]] = {}
-    active_runs: list[str] = []
-    for child in children:
-        try:
-            st = _read_live_run_state(child)
-            if st is None:
-                continue
-            req_p = child / "request.json"
-            if req_p.is_symlink() or not req_p.is_file():
-                continue
-            req = read_json(req_p)
-            if not isinstance(req, dict):
-                continue
-            other_locks = _resolved_locks_dir(req)
-            if other_locks is None or other_locks != target_locks:
-                continue
-            held = _valid_lock_keys(st.get("held_gpu_locks"))
-            if not held and st.get("status") == "running":
-                held = _valid_lock_keys(req.get("gpu_lock_keys"))
-            if not held:
-                continue
-            active_runs.append(child.name)
-            for lk in sorted(held):
-                by_lock.setdefault(lk, []).append(child.name)
-        except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
-            continue
-    return by_lock, active_runs
+    scan = _scan_live_runs(root, locks_dir)
+    return scan["by_lock"], scan["active_gpu_runs"]
 
 
-def queue_holder_runs(root: Path, job: Path, req: dict) -> list[str]:
+def queue_holder_runs(root: Path, job: Path, req: dict, state: dict | None = None) -> list[str]:
     try:
-        wanted = _valid_lock_keys(req.get("gpu_lock_keys"))
+        next_key = _next_unheld_lock_key(req, state)
         target_locks = _resolved_locks_dir(req)
-        if not wanted or target_locks is None:
+        if not next_key or target_locks is None:
             return []
         runs_dir = root / "runs"
-        if not runs_dir.is_dir():
+        if runs_dir.is_symlink() or not runs_dir.is_dir():
             return []
-        children = sorted(runs_dir.iterdir())
+        children = sorted(runs_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return []
     holders: list[str] = []
     for child in children:
-        if child.name == job.name:
+        if child.name == job.name or child.name.startswith(".pending-"):
             continue
         try:
             if child.is_symlink() or not child.is_dir():
                 continue
             st_p = child / "state.json"
+            if st_p.is_symlink() or not st_p.is_file():
+                continue
+            other_st = read_json(st_p)
+            if not isinstance(other_st, dict):
+                continue
+            status = other_st.get("status")
+            if not isinstance(status, str) or status in TERMINAL:
+                continue
+            if not worker_process_alive(other_st):
+                continue
             req_p = child / "request.json"
-            if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
+            if req_p.is_symlink() or not req_p.is_file():
                 continue
             other_req = read_json(req_p)
             if not isinstance(other_req, dict):
@@ -1647,22 +1850,68 @@ def queue_holder_runs(root: Path, job: Path, req: dict) -> list[str]:
             other_locks = _resolved_locks_dir(other_req)
             if other_locks is None or other_locks != target_locks:
                 continue
-            if not (wanted & _valid_lock_keys(other_req.get("gpu_lock_keys"))):
-                continue
-            other_st = read_json(st_p)
-            if not isinstance(other_st, dict) or other_st.get("status") in TERMINAL:
-                continue
-            if not run_process_alive(other_st):
-                continue
-            # Include running runs and queued runs that already acquired partial locks (holding >=1 lock).
-            if other_st.get("status") == "running" or other_st.get("held_gpu_locks"):
+            held = _effective_held_gpu_locks(other_st, other_req, worker_alive=True)
+            if next_key in held:
                 holders.append(child.name)
         except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
             continue
     return holders
 
 
-def state_of(job: Path, root: Path, trusted_path: str) -> dict:
+def _blocker_summary_row(root: Path, run_id: str, now_dt: datetime) -> dict | None:
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or "/" in run_id
+        or "\\" in run_id
+        or run_id in (".", "..")
+        or run_id.startswith(".pending-")
+    ):
+        return None
+    child = root / "runs" / run_id
+    try:
+        if child.is_symlink() or not child.is_dir():
+            return None
+        st_p = child / "state.json"
+        if st_p.is_symlink() or not st_p.is_file():
+            return None
+        st = read_json(st_p)
+        if not isinstance(st, dict) or not isinstance(st.get("status"), str):
+            return None
+        req: dict = {}
+        req_p = child / "request.json"
+        if not req_p.is_symlink() and req_p.is_file():
+            raw_req = read_json(req_p)
+            if isinstance(raw_req, dict):
+                req = raw_req
+    except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+        return None
+    return _project_run_summary_row(
+        run_id=run_id,
+        status=st["status"],
+        project_id=_clean_display_str(req.get("project_id"), 64),
+        project_label=_clean_display_str(req.get("project_label"), 64),
+        workspace_id=_clean_display_str(req.get("workspace_id"), 64),
+        git_branch=_clean_display_str(req.get("git_branch"), 80),
+        gpus=_valid_gpu_list(req.get("gpus")),
+        started_at=st.get("started_at"),
+        submitted_at=st.get("submitted_at"),
+        now_dt=now_dt,
+    )
+
+
+def _attach_blocker_info(root: Path, job: Path, req: dict, out: dict) -> None:
+    if out.get("status") == "queued" and out.get("waiting_for_lock"):
+        holders = queue_holder_runs(root, job, req, state=out)
+        if holders:
+            out["blocked_by_runs"] = holders
+            now_dt = datetime.now(timezone.utc)
+            details = [d for rid in holders if (d := _blocker_summary_row(root, rid, now_dt)) is not None]
+            if details:
+                out["blocked_by_details"] = details
+
+
+def state_of(job: Path, root: Path, trusted_path: str, *, include_blockers: bool = True) -> dict:
     state_path = job / "state.json"
     request_path = job / "request.json"
     if job.is_symlink() or state_path.is_symlink() or request_path.is_symlink():
@@ -1674,10 +1923,7 @@ def state_of(job: Path, root: Path, trusted_path: str) -> dict:
         raise ValueError(f"Corrupt run metadata for {job.name}")
     t_session = session_name(root, job.name)
     if state["status"] not in TERMINAL and not run_process_alive(state):
-        submitted = state.get("submitted_at")
-        starting = state["status"] == "queued" and submitted and (
-            datetime.now(timezone.utc) - datetime.fromisoformat(submitted)
-        ).total_seconds() < 5
+        starting = _within_startup_grace(state)
         tmux_bin = shutil.which("tmux", path=trusted_path)
         has_tmux = starting or (
             tmux_bin is not None
@@ -1693,11 +1939,17 @@ def state_of(job: Path, root: Path, trusted_path: str) -> dict:
     req = read_json(request_path)
     if not isinstance(req, dict):
         raise ValueError(f"Corrupt run metadata for {job.name}")
+    now_dt = datetime.now(timezone.utc)
     elapsed = None
-    if state.get("started_at"):
-        t0 = datetime.fromisoformat(state["started_at"])
-        t1 = datetime.fromisoformat(state["finished_at"]) if state.get("finished_at") else datetime.now(timezone.utc)
+    t0 = _parse_iso_utc(state.get("started_at"))
+    if t0 is not None:
+        t1 = _parse_iso_utc(state.get("finished_at")) or now_dt
         elapsed = round(max(0.0, (t1 - t0).total_seconds()), 3)
+    queued_sec = None
+    if state.get("status") == "queued":
+        sub_dt = _parse_iso_utc(state.get("submitted_at"))
+        if sub_dt is not None:
+            queued_sec = round(max(0.0, (now_dt - sub_dt).total_seconds()), 3)
     out = {
         **state,
         "host": req["host"],
@@ -1714,10 +1966,13 @@ def state_of(job: Path, root: Path, trusted_path: str) -> dict:
         "git_branch": req.get("git_branch", ""),
         "git_dirty": req.get("git_dirty", False),
     }
-    if out.get("status") == "queued" and out.get("waiting_for_lock"):
-        holders = queue_holder_runs(root, job, req)
-        if holders:
-            out["blocked_by_runs"] = holders
+    plabel = _clean_display_str(req.get("project_label"), 64)
+    if plabel:
+        out["project_label"] = plabel
+    if queued_sec is not None:
+        out["queued_sec"] = queued_sec
+    if include_blockers:
+        _attach_blocker_info(root, job, req, out)
     return out
 
 
@@ -1736,13 +1991,22 @@ def wait_job_terminal(
 ) -> dict:
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
-    state = state_of(job, root, trusted_path)
+    state = state_of(job, root, trusted_path, include_blockers=False)
     while state["status"] not in TERMINAL and time.monotonic() < deadline:
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
         interval = 0.15 if wake_on_output else 0.5
         time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
-        state = state_of(job, root, trusted_path)
+        state = state_of(job, root, trusted_path, include_blockers=False)
+    if state.get("status") == "queued" and state.get("waiting_for_lock"):
+        req_p = job / "request.json"
+        if not req_p.is_symlink() and req_p.is_file():
+            try:
+                raw_req = read_json(req_p)
+                if isinstance(raw_req, dict):
+                    _attach_blocker_info(root, job, raw_req, state)
+            except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+                pass
     if include_log:
         state["log"] = read_log_slice(
             log_path,
@@ -1810,7 +2074,7 @@ def normalize_request(root: Path, host_cfg: dict, request: dict, trusted_path: s
 
 def _canonical_idempotency_view(req: dict) -> dict:
     """Compare semantic request fields without transient SSH baseline, retry flags, or resolved UUID churn."""
-    drop = {"ssh_base_env", "trusted_path", "effective_path", "gpu_uuids", "gpu_lock_keys", "reuse_only"}
+    drop = {"ssh_base_env", "trusted_path", "effective_path", "gpu_uuids", "gpu_lock_keys", "reuse_only", "project_label"}
     return {k: v for k, v in req.items() if k not in drop}
 
 
@@ -1996,14 +2260,14 @@ def kill_pgid(pgid: int, expected) -> bool:
 
 
 def remote_cancel(root: Path, job: Path, trusted_path: str) -> dict:
-    state = state_of(job, root, trusted_path)
+    state = state_of(job, root, trusted_path, include_blockers=False)
     if state["status"] in TERMINAL:
         return state
     with open_lock(job / "launch.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         latest = read_json(job / "state.json")
         if latest["status"] in TERMINAL:
-            return state_of(job, root, trusted_path)
+            return state_of(job, root, trusted_path, include_blockers=False)
         write_json(job / "cancel.request", {"requested_at": now()})
         pgid = latest.get("child_pgid")
         wpid = latest.get("worker_pid")
@@ -2027,7 +2291,7 @@ def remote_cancel(root: Path, job: Path, trusted_path: str) -> dict:
     if latest["status"] not in TERMINAL and not run_process_alive(latest):
         latest.update(status="cancelled", finished_at=now())
         write_json(job / "state.json", latest)
-    return {**state_of(job, root, trusted_path), "cancellation_requested": True}
+    return {**state_of(job, root, trusted_path, include_blockers=False), "cancellation_requested": True}
 
 
 # === Component 2 (Remote): Type-Neutral Pull Selection & Prune ===
@@ -2282,7 +2546,7 @@ def prune_runs(root: Path, host_name: str, days: float, apply_del: bool, trusted
                 if (time.time() - mtime) < 5.0:
                     continue
                 try:
-                    st = state_of(child, root, trusted_path)
+                    st = state_of(child, root, trusted_path, include_blockers=False)
                     status_label = st["status"]
                     if not isinstance(status_label, str) or status_label not in TERMINAL:
                         continue
@@ -2309,7 +2573,7 @@ def prune_runs(root: Path, host_name: str, days: float, apply_del: bool, trusted
                         continue
                     if raw_st.get("status") not in TERMINAL:
                         try:
-                            if state_of(child, root, trusted_path)["status"] not in TERMINAL:
+                            if state_of(child, root, trusted_path, include_blockers=False)["status"] not in TERMINAL:
                                 continue
                         except (ValueError, KeyError, OSError):
                             continue
@@ -2904,13 +3168,16 @@ def control(payload: dict) -> dict | None:
         ]
         failed_cmds = [r["input"] for r in cmd_results if not r["ok"]]
 
+        live_scan = _scan_live_runs(root, locks_dir)
+
         gpu_report = None
         gpu_error = None
         if gpu_cfg:
             configured = validate_gpu_indices(gpu_cfg.get("devices", []), "host.gpu.devices")
             try:
                 observed = query_nvidia_gpus(trusted_path, include_metrics=True)
-                by_lock, active_gpu_runs = active_gpu_runs_by_lock(root, locks_dir)
+                by_lock = live_scan["by_lock"]
+                active_gpu_runs = live_scan["active_gpu_runs"]
                 for g in observed:
                     lk = f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', g['uuid'])}"
                     g["locked_by_runs"] = by_lock.get(lk, [])
@@ -2943,9 +3210,12 @@ def control(payload: dict) -> dict | None:
             "path_layers": visible_path_layers,
             "commands": cmd_results,
             "failed_commands": failed_cmds,
-            "resources": probe_live_resources(root),
+            "resources": probe_live_resources(root, active_runs=live_scan["active_runs"]),
+            "active_run_details": live_scan["active_run_details"],
             "gpu": gpu_report,
         }
+        if live_scan["active_runs_truncated"]:
+            result["active_runs_truncated"] = True
         if gpu_error:
             result["gpu_error"] = gpu_error
         if not ok:
@@ -3116,7 +3386,7 @@ def control(payload: dict) -> dict | None:
         job = root / "runs" / identifier(payload["run_id"], "run_id")
         if action == "cancel":
             return remote_cancel(root, job, trusted_path)
-        state = state_of(job, root, trusted_path)
+        state = state_of(job, root, trusted_path, include_blockers=False)
         if action == "pull":
             if state["status"] not in TERMINAL:
                 raise ValueError(f"Run {job.name} is still {state['status']}; wait or cancel before pulling")
