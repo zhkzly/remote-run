@@ -154,8 +154,8 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertTrue(p_rel["ok"])
             self.assertEqual(p_rel["resolved"], str(workdir / "scripts" / "run.sh"))
 
-            # Strict mode rejects missing explicit host/invocation dirs.
-            with self.assertRaises(ValueError):
+            # Strict mode rejects missing explicit host/invocation dirs with an actionable bootstrap hint.
+            with self.assertRaisesRegex(ValueError, r"does not exist on host:.*bootstrapping a new env"):
                 rw.resolve_path_layers(
                     [{"source": "host", "entry": str(base / "does-not-exist"), "allow_pending": False}],
                     str(d_ssh), workdir=workdir, strict=True,

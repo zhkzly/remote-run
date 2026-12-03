@@ -756,7 +756,10 @@ def resolve_path_layers(
         else:
             status = "missing"
             if strict:
-                raise ValueError(f"Configured PATH entry from {source} does not exist on host: {resolved}")
+                raise ValueError(
+                    f"Configured PATH entry from {source} does not exist on host: {resolved} "
+                    "(if bootstrapping a new env, create it before adding its bin dir to binding paths)"
+                )
 
         duplicate = resolved in seen
         if not duplicate:
