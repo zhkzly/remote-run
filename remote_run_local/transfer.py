@@ -423,7 +423,11 @@ def sync_workspace(
             }
         if prep.get("active_runs_warning") and not dry_run:
             runs = ", ".join(prep["active_runs_warning"])
-            raise ValueError(f"Cannot sync a workspace used by active runs: {runs}")
+            raise ValueError(
+                f"Cannot sync a workspace used by active runs: {runs}. "
+                "Wait for them to finish, pass --no-sync (no_sync=true) if remote code is unchanged, "
+                "or pass an isolated --workspace <name> (workspace='<name>') / separate git worktree for modified code."
+            )
 
         remote_workdir = prep["workdir"]
         peer = prep.get("rsync")

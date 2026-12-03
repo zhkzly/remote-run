@@ -67,7 +67,7 @@ ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
 With SSH configured in `~/.ssh/config`, you can let your AI agent probe and configure hosts for your sign-off (`remote_host_probe` → Approval Card → `remote_host_upsert`; see [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md)), or run CLI commands directly:
 
 ```bash
-# Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, bash/tmux/rsync)
+# Read-only machine probe (OS/WSL2, login user, CPU/RAM, disks, candidate root writability, GPUs, bash/tmux/rsync)
 remote-run host probe linux-builder --pretty
 # Register or merge-update hosts.toml (or use `remote-run init <target>`)
 remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
@@ -115,7 +115,7 @@ remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
 remote-run bind --scope checkout --host builder --workspace exp-a
 ```
 
-Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, PATH order, and live GPU VRAM/lock status in `doctor`):
+Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/disk `resources` and GPU VRAM/lock status in `doctor`):
 
 ```bash
 remote-run config --pretty
@@ -150,7 +150,7 @@ remote-run exec --follow -- go test ./...
 remote-run exec --follow -- node --test
 remote-run exec --follow -- cmake --build build
 remote-run exec --host gpu-workstation --gpus 0,1 --wait 15 -- python -u train.py  # on a GPU-configured host
-remote-run exec --no-gpu -- pytest -q
+remote-run exec --no-gpu -- pytest -q                                             # pure CPU on GPU-bound repo
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 ```
 

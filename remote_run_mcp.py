@@ -187,7 +187,7 @@ TOOLS = [
             "properties": {
                 "repo": {"type": "string", "description": "Absolute path to local project dir (required for project runs; omit with no_sync=true for ad-hoc host runs)"},
                 "host": {"type": "string", "description": "Optional host alias override"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override"},
+                "workspace": {"type": "string", "description": "Optional workspace ID override (use a distinct name to isolate modified code while another run is active in the default workspace)"},
                 "remote_dir": {"type": "string", "description": "Existing remote dir (only for ad-hoc runs without repo + no_sync=true; omit to run in <root>/adhoc)"},
                 "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Executable + arguments array (mutually exclusive with shell)"},
                 "shell": {"type": "string", "minLength": 1, "description": "Explicit bash command string (mutually exclusive with argv)"},
@@ -195,7 +195,7 @@ TOOLS = [
                 "session": {"type": "string", "description": "Opt-in persistent shell session name"},
                 "wait": {"type": "number", "minimum": 0, "description": "Seconds to wait before detaching (0=async, default 15)"},
                 "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Allocate NVIDIA GPU indices (use no_gpu=true for CPU)"},
-                "no_gpu": {"type": "boolean", "description": "Force CPU execution without GPU locks"},
+                "no_gpu": {"type": "boolean", "description": "Force CPU execution without GPU locks (always set true for pure CPU jobs on GPU-bound repos)"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Prepend remote or workspace-relative PATH directories"},
                 "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra literal KEY=VALUE env vars"},
                 "run_id": {"type": "string", "description": "Optional run ID for idempotent retries"},

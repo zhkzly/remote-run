@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -151,6 +152,40 @@ class TransferManifestTests(unittest.TestCase):
                     os.environ["XDG_CONFIG_HOME"] = old
             self.assertIn(" leading.txt", m["files"])
             self.assertFalse(any("bindings" in f for f in m["files"]))
+
+    def test_sync_workspace_blocks_active_runs_with_actionable_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('ok')\n")
+            resolved = {
+                "host": {"name": "box", "ssh": "sim-host", "root": "/tmp/rr"},
+                "workspace": {
+                    "project_id": "proj",
+                    "workspace_id": "default",
+                    "workdir": "/tmp/rr/projects/proj/workspaces/default",
+                    "shared_dir": "/tmp/rr/projects/proj/shared",
+                    "in_git": False,
+                },
+                "sync_policy": {"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 256},
+                "config_path": str(base / "hosts.toml"),
+            }
+            prep = {
+                "workdir": resolved["workspace"]["workdir"],
+                "workspace_exists": False,
+                "active_runs_warning": ["rr-active-1"],
+            }
+            with mock.patch.object(transfer, "ssh_call", return_value=prep):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Cannot sync a workspace used by active runs: rr-active-1.*--no-sync.*--workspace",
+                ):
+                    transfer.sync_workspace(repo, resolved, dry_run=False, lease=lambda: None)
+
+                with mock.patch.object(transfer, "run_local", return_value=""):
+                    preview = transfer.sync_workspace(repo, resolved, dry_run=True)
+            self.assertEqual(preview["active_runs_warning"], ["rr-active-1"])
 
 
 if __name__ == "__main__":

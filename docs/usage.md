@@ -57,6 +57,7 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 - **Single sender manifest**: Git checkouts use `git ls-files` (tracked + non-ignored untracked + initialized submodules) and send exact NUL-delimited paths to `rsync` without `-r` or `--delete`.
 - **Ghost cleanup**: Previously uploaded files/symlinks are removed only when absent locally and still matching their recorded remote snapshot; newly excluded or newly gitignored files still present locally are never deleted remotely.
 - **Type-neutral atomic `pull`**: No `.pt`/`.ckpt` suffix blacklist. `[pull].max_file_mib` and `[pull].exclude` filter auto-pulled `artifacts/` only; `--artifact REL` fetches an exact artifact bypassing filters; `--path REL` recursively fetches workspace or registered shared-dir paths (without artifact size/exclude filtering and without `rsync -k` symlink traversal); publication is atomic.
+- **Active-run workspace guard**: `sync` refuses to overwrite a remote workspace with live running/queued jobs; wait, pass `--no-sync` (`no_sync=true`) when code is unchanged, or isolate modified code via `--workspace <name>` or a separate Git worktree (still sharing project `shared/` dirs).
 
 ---
 
@@ -65,15 +66,15 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 | CLI Subcommand | MCP Tool | Purpose |
 | --- | --- | --- |
 | `remote-run hosts` | `remote_hosts` | List configured hosts (`configured=false` if `hosts.toml` does not exist yet; env values redacted) |
-| `remote-run host probe <target>` | `remote_host_probe` | Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, `bash/tmux/rsync`) before writing `hosts.toml` |
+| `remote-run host probe <target>` | `remote_host_probe` | Read-only machine probe (OS/WSL2, login user, CPU/RAM, disks, GPUs, `bash/tmux/rsync`, candidate `root` writability) before writing `hosts.toml` |
 | `remote-run host upsert <name> ...` | `remote_host_upsert` | Atomically create or merge-update a host entry in `hosts.toml` (`--note`, `--root`, `--gpus`, `--add-path`, `--env`, `--default`) |
 | `remote-run init <target>` | — | Convenience CLI shortcut: probe SSH target and write `hosts.toml` entry |
 | `remote-run bind --scope repo\|checkout ...` | `remote_bind` | Create/merge a per-host slot in private XDG binding (`--host`, `--default`, `--add-path`/`--remove-path`, `--replace`) |
 | `remote-run unbind --scope repo\|checkout [--host H]` | `remote_unbind` | Remove entire private XDG binding or only a single `--host` slot |
 | `remote-run config` | `remote_config` | Inspect merged workspace, `host.note`, `bound_hosts` summary, PATH layers, env origins, note, GPUs, sync/pull policies |
-| `remote-run doctor --check-cmd ...` | `remote_doctor` | Strictly read-only check of SSH, tools, PATH layers, commands, live GPU VRAM/utilization (WSL2-safe), and `locked_by_runs` |
+| `remote-run doctor --check-cmd ...` | `remote_doctor` | Strictly read-only check of SSH, tools, compact configured/failing PATH layers, commands, live host `resources` (`cpu_count`, `loadavg`, `ram_available_gib`, `root_disk_free_gib`, `active_runs`), and GPU telemetry (WSL2-safe, `locked_by_runs`) |
 | `remote-run sync [--dry-run]` | `remote_sync` | Manifest sync with untracked budget guard and ghost cleanup |
-| `remote-run exec [-- CMD \| --shell STR]` | `remote_exec` | Sync (optional) and run `argv` xor `shell` (CPU default; `--gpus` opt-in; ad-hoc host runs use `--no-project --no-sync` in CLI or omit `repo` + `no_sync=true` in MCP) |
+| `remote-run exec [-- CMD \| --shell STR]` | `remote_exec` | Sync (optional) and run `argv` xor `shell` (CPU default; `--gpus` opt-in; `--no-gpu` for pure CPU jobs on GPU-bound repos; `--workspace <name>` to isolate modified code while another run is active; ad-hoc uses `--no-project --no-sync` in CLI or omits `repo` + `no_sync=true` in MCP) |
 | `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice (CLI `--until-done` waits in 60s chunks with transient SSH retry; pass `--host` from receipt or `--repo`) |
 | `remote-run cancel RUN_ID` | `remote_cancel` | Cancel running/queued job and wait for process group termination (pass `--host` from receipt or `--repo`) |
 | `remote-run pull RUN_ID DEST` | `remote_pull` | Atomically pull logs, eligible artifacts, `--artifact`, or `--path` (pass `--host` from receipt or `--repo`) |
