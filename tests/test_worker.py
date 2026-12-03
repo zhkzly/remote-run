@@ -287,6 +287,64 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertEqual(doc_fb["gpu"]["observed"][0]["uuid"], "GPU-fb0")
             self.assertIsNone(doc_fb["gpu"]["observed"][0]["utilization_gpu_pct"])
 
+    def test_doctor_live_resources_and_compact_path_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "pending-root"
+            bin_dir = base / "bin"
+            ssh_bin = base / "ssh_bin"
+            ssh_bin.mkdir()
+            missing_ssh = base / "missing_ssh"
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+
+            with mock.patch.dict(os.environ, {"PATH": f"{ssh_bin}{os.pathsep}{missing_ssh}"}):
+                doc = rw.control({
+                    "protocol_version": 2,
+                    "action": "doctor",
+                    "host": {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                    "path_layers": [{"source": "host", "entry": str(bin_dir), "allow_pending": False}],
+                    "check_cmds": [],
+                })
+
+            self.assertFalse(root.exists())
+            self.assertEqual(doc["root_state"], "pending")
+            res = doc["resources"]
+            self.assertGreaterEqual(res["cpu_count"], 1)
+            self.assertEqual(len(res["loadavg"]), 3)
+            self.assertGreater(res["ram_total_gib"], 0)
+            self.assertGreater(res["ram_available_gib"], 0)
+            self.assertGreater(res["root_disk_total_gib"], 0)
+            self.assertGreaterEqual(res["root_disk_free_gib"], 0)
+            self.assertEqual(res["active_runs"], 0)
+
+            layer_entries = {(p["source"], p["entry"], p["status"]) for p in doc["path_layers"]}
+            self.assertIn(("host", str(bin_dir), "ok"), layer_entries)
+            self.assertNotIn(("ssh_base", str(ssh_bin), "ok"), layer_entries)
+            self.assertIn(("ssh_base", str(missing_ssh), "missing"), layer_entries)
+            self.assertIn(str(ssh_bin), doc["effective_path"].split(os.pathsep))
+
+            # Active runs counts live CPU and GPU non-terminal runs while ignoring completed ones.
+            rw.ensure_root_owned(root)
+            ident = rw.process_identity(os.getpid())
+            for rname, st in (
+                ("run-cpu-live", {"status": "running", "worker_pid": os.getpid(), "worker_identity": ident}),
+                ("run-gpu-queued", {"status": "queued", "waiting_for_lock": True, "worker_pid": os.getpid(), "worker_identity": ident}),
+                ("run-done", {"status": "completed", "worker_pid": os.getpid(), "worker_identity": ident}),
+            ):
+                rdir = root / "runs" / rname
+                rdir.mkdir(parents=True)
+                (rdir / "state.json").write_text(json.dumps(st))
+
+            doc2 = rw.control({
+                "protocol_version": 2,
+                "action": "doctor",
+                "host": {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                "path_layers": [{"source": "host", "entry": str(bin_dir), "allow_pending": False}],
+                "check_cmds": [],
+            })
+            self.assertEqual(doc2["resources"]["active_runs"], 2)
+
     def test_gpu_allocation_sorted_uuid_locks_and_requested_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"

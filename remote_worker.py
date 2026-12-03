@@ -892,6 +892,27 @@ def query_nvidia_gpus(trusted_path: str, *, include_metrics: bool = False) -> li
     return gpus
 
 
+def _read_meminfo_gib() -> tuple[float | None, float | None]:
+    """Read (ram_total_gib, ram_available_gib) from /proc/meminfo in a single pass."""
+    total_gib: float | None = None
+    avail_gib: float | None = None
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_gib = round(int(parts[1]) / (1024 * 1024), 1)
+            elif line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_gib = round(int(parts[1]) / (1024 * 1024), 1)
+            if total_gib is not None and avail_gib is not None:
+                break
+    except OSError:
+        pass
+    return total_gib, avail_gib
+
+
 def probe_host_system(root: Path, trusted_path: str) -> dict:
     """Pure read-only machine facts (OS/WSL2, CPU, RAM, real filesystems, base tools, GPUs)."""
     os_name = ""
@@ -913,16 +934,7 @@ def probe_host_system(root: Path, trusted_path: str) -> dict:
     except OSError:
         pass
 
-    ram_gib: float | None = None
-    try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("MemTotal:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    ram_gib = round(int(parts[1]) / (1024 * 1024), 1)
-                break
-    except OSError:
-        pass
+    ram_gib, _ = _read_meminfo_gib()
 
     pseudo_fs = {
         "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "overlay", "squashfs",
@@ -1500,6 +1512,68 @@ def _resolved_locks_dir(req: dict) -> Path | None:
         return None
 
 
+def _read_live_run_state(child: Path) -> dict | None:
+    try:
+        if child.is_symlink() or not child.is_dir():
+            return None
+        st_p = child / "state.json"
+        if st_p.is_symlink() or not st_p.is_file():
+            return None
+        st = read_json(st_p)
+        if not isinstance(st, dict) or st.get("status") in TERMINAL or not run_process_alive(st):
+            return None
+        return st
+    except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
+        return None
+
+
+def count_active_runs(root: Path) -> int:
+    """Count live non-terminal remote-run jobs (running or queued, CPU or GPU) under root/runs."""
+    try:
+        runs_dir = root / "runs"
+        if runs_dir.is_symlink() or not runs_dir.is_dir():
+            return 0
+        children = list(runs_dir.iterdir())
+    except OSError:
+        return 0
+    return sum(1 for child in children if _read_live_run_state(child) is not None)
+
+
+def probe_live_resources(root: Path) -> dict:
+    """Pure read-only live CPU, RAM, root disk, and active-run snapshot (<1ms, stdlib only)."""
+    loadavg: list[float] | None = None
+    try:
+        loadavg = [round(x, 2) for x in os.getloadavg()]
+    except (OSError, AttributeError):
+        pass
+
+    ram_total_gib, ram_available_gib = _read_meminfo_gib()
+
+    disk_total_gib: float | None = None
+    disk_free_gib: float | None = None
+    check_dir = root if root.exists() else next((p for p in root.parents if p.exists()), None)
+    if check_dir is not None:
+        try:
+            sv = os.statvfs(check_dir)
+            total_bytes = sv.f_blocks * sv.f_frsize
+            free_bytes = sv.f_bavail * sv.f_frsize
+            if total_bytes > 0:
+                disk_total_gib = round(total_bytes / (1024 ** 3), 1)
+                disk_free_gib = round(free_bytes / (1024 ** 3), 1)
+        except OSError:
+            pass
+
+    return {
+        "cpu_count": os.cpu_count(),
+        "loadavg": loadavg,
+        "ram_total_gib": ram_total_gib,
+        "ram_available_gib": ram_available_gib,
+        "root_disk_total_gib": disk_total_gib,
+        "root_disk_free_gib": disk_free_gib,
+        "active_runs": count_active_runs(root),
+    }
+
+
 def active_gpu_runs_by_lock(root: Path, locks_dir: Path | None) -> tuple[dict[str, list[str]], list[str]]:
     """Read-only scan of runs/*/state.json to report live remote-run jobs holding GPU locks."""
     if locks_dir is None:
@@ -1516,17 +1590,14 @@ def active_gpu_runs_by_lock(root: Path, locks_dir: Path | None) -> tuple[dict[st
     active_runs: list[str] = []
     for child in children:
         try:
-            if child.is_symlink() or not child.is_dir():
+            st = _read_live_run_state(child)
+            if st is None:
                 continue
-            st_p = child / "state.json"
             req_p = child / "request.json"
-            if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
+            if req_p.is_symlink() or not req_p.is_file():
                 continue
             req = read_json(req_p)
-            st = read_json(st_p)
-            if not isinstance(req, dict) or not isinstance(st, dict):
-                continue
-            if st.get("status") in TERMINAL or not run_process_alive(st):
+            if not isinstance(req, dict):
                 continue
             other_locks = _resolved_locks_dir(req)
             if other_locks is None or other_locks != target_locks:
@@ -2808,6 +2879,10 @@ def control(payload: dict) -> dict | None:
             payload.get("path_layers", []), ssh_base_path, workdir=workdir, strict=False,
         )
         bad_paths = [p for p in path_report if p["source"] != "ssh_base" and p["status"] in ("missing", "unusable")]
+        visible_path_layers = [
+            p for p in path_report
+            if p["source"] != "ssh_base" or p["status"] in ("missing", "unusable")
+        ]
 
         cmd_cwd = None
         if workdir is not None:
@@ -2862,9 +2937,10 @@ def control(payload: dict) -> dict | None:
             "missing_tools": missing_tools,
             "rsync": remote_rsync_info(trusted_path),
             "effective_path": effective_path,
-            "path_layers": path_report,
+            "path_layers": visible_path_layers,
             "commands": cmd_results,
             "failed_commands": failed_cmds,
+            "resources": probe_live_resources(root),
             "gpu": gpu_report,
         }
         if gpu_error:

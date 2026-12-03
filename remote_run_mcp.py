@@ -145,7 +145,7 @@ TOOLS = [
     },
     {
         "name": "remote_doctor",
-        "description": "Read-only check of SSH connectivity, remote bash/tmux/rsync, root/workspace readiness, layered PATH, bare or literal-path commands, and optional NVIDIA GPUs.",
+        "description": "Read-only check of SSH connectivity, remote bash/tmux/rsync, root/workspace readiness, configured PATH layers, commands, live CPU/RAM/disk/active-run resources, and optional NVIDIA GPUs.",
         "inputSchema": {
             "type": "object",
             "properties": {
