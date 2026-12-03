@@ -45,7 +45,7 @@ from remote_run_local.config import (
     ssh_target,
     update_binding_atomic,
 )
-from remote_run_local.transfer import pull_run_files, sync_workspace
+from remote_run_local.transfer import pull_run_files, push_data, sync_workspace, transfer_between_hosts
 from remote_run_local.transport import ssh_call, workspace_lease
 
 
@@ -864,6 +864,95 @@ def op_sync(
     return sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, dry_run=dry_run)
 
 
+def op_push(
+    source: str | Path,
+    *,
+    dest: str = "",
+    repo: str | Path | None = None,
+    host: str | None = None,
+    target: str = "shared",
+    workspace: str = "",
+    overwrite: bool = False,
+    compress: bool = False,
+    dry_run: bool = False,
+    config: str | Path | None = None,
+    emit_progress: bool = False,
+) -> dict:
+    if repo is None:
+        raise ValueError("Controlled push requires repo (or default cwd repo)")
+    if target == "shared" and workspace:
+        raise ValueError("--workspace cannot be combined with --target shared")
+    cfg_path = resolve_config_path(config)
+    resolved = resolve_effective_config(
+        cfg_path,
+        repo_dir=Path(repo),
+        cli_host=host,
+        workspace_override=workspace,
+        inspect_dirty=False,
+    )
+    return push_data(
+        resolved["repo_ctx"]["repo_root"],
+        resolved,
+        Path(source),
+        dest=dest,
+        target=target,
+        overwrite=overwrite,
+        compress=compress,
+        dry_run=dry_run,
+        emit_progress=emit_progress,
+    )
+
+
+def op_transfer(
+    from_host: str,
+    to_host: str,
+    paths: list[str] = (),
+    *,
+    repo: str | Path | None = None,
+    scope: str = "workspace",
+    from_workspace: str = "",
+    to_workspace: str = "",
+    overwrite: bool = False,
+    dry_run: bool = False,
+    config: str | Path | None = None,
+    emit_progress: bool = False,
+) -> dict:
+    if repo is None:
+        raise ValueError("Cross-host transfer requires repo")
+    if scope not in ("workspace", "shared"):
+        raise ValueError("scope must be 'workspace' or 'shared'")
+    if scope == "shared" and (from_workspace or to_workspace):
+        raise ValueError("--from-workspace / --to-workspace cannot be combined with --scope shared")
+    if not paths:
+        raise ValueError("transfer requires at least one relative path")
+    cfg_path = resolve_config_path(config)
+    from_resolved = resolve_effective_config(
+        cfg_path,
+        repo_dir=Path(repo),
+        cli_host=identifier(from_host, "from_host"),
+        workspace_override="" if scope == "shared" else from_workspace,
+        inspect_dirty=False,
+        inspect_git_refs=False,
+    )
+    to_resolved = resolve_effective_config(
+        cfg_path,
+        repo_dir=Path(repo),
+        cli_host=identifier(to_host, "to_host"),
+        workspace_override="" if scope == "shared" else to_workspace,
+        inspect_dirty=False,
+        inspect_git_refs=False,
+    )
+    return transfer_between_hosts(
+        from_resolved,
+        to_resolved,
+        list(paths),
+        scope=scope,
+        overwrite=overwrite,
+        dry_run=dry_run,
+        emit_progress=emit_progress,
+    )
+
+
 def wait_for_status(
     host: dict,
     run_id: str,
@@ -1332,6 +1421,8 @@ OPERATIONS = {
     "config": op_config,
     "doctor": op_doctor,
     "sync": op_sync,
+    "push": op_push,
+    "transfer": op_transfer,
     "exec": op_exec,
     "status": op_status,
     "cancel": op_cancel,

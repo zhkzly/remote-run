@@ -26,9 +26,9 @@ Keep your editor, AI agents, and credentials on your laptop. Ship a single stdli
         ▼                ▼                 ▼                 ▼                │
   1. Transport     2. Space & Transfer  3. Execution & Env  4. Resources      │ Security Invariants
   - OpenSSH mux    - 4-level hierarchy  - Pure PATH + env   - CPU by default  │ - 0700 state dirs
-  - Standalone     - Single manifest    - argv xor shell    - Optional [gpu]  │ - Ownership markers
+  - Standalone     - Single manifest    - $REMOTE_RUN_SHARED - Optional [gpu]  │ - Ownership markers
     remote_worker  - Untracked budget   - tmux / --session  - UUID-sorted     │ - Pinned pull/sync
-  - Auth hints     - Atomic pull        - Read-only doctor    flock + mask    │ - Strict schema v2
+  - Auth hints     - Push/relay/pull    - Read-only doctor    flock + mask    │ - Strict schema v2
 ```
 
 ### Remote 4-Level Hierarchy
@@ -115,7 +115,7 @@ remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
 remote-run bind --scope checkout --host builder --workspace exp-a
 ```
 
-Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/disk `resources` and GPU VRAM/lock status in `doctor`; add `--all` to compare all configured hosts at once):
+Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/Swap/disk `resources`, `child_procs`, and GPU VRAM/lock status in `doctor`; add `--all` to compare all configured hosts at once):
 
 ```bash
 remote-run config --pretty
@@ -152,6 +152,8 @@ remote-run exec --follow -- node --test
 remote-run exec --follow -- cmake --build build
 remote-run exec --host gpu-workstation --gpus 0,1 --wait 15 -- python -u train.py  # on a GPU-configured host
 remote-run exec --no-gpu -- pytest -q                                             # pure CPU on GPU-bound repo
+remote-run push ./dataset.tar.gz datasets/v1.tar.gz                               # push data to $REMOTE_RUN_SHARED
+remote-run transfer --from-host gpu-a --to-host gpu-b --path outputs/fold_0       # SHA-256 verified cross-host relay
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 ```
 

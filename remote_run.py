@@ -163,6 +163,29 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--dry-run", action="store_true", help="Preview manifest, budget, updates and ghost cleanup")
     sync_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB, 0=unlimited)")
 
+    pu_p = sub.add_parser("push", parents=[common], help="Push gitignored or external data file/dir to managed project shared/ or workspace")
+    pu_p.add_argument("source", type=Path, help="Local source regular file or directory")
+    pu_p.add_argument("dest", nargs="?", default="", help="Remote relative path under target root (required when source is outside repo)")
+    pu_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
+    pu_p.add_argument("--target", choices=("shared", "workspace"), default="shared", help="Remote destination root (default: shared)")
+    pu_p.add_argument("--workspace", default="", help="Workspace ID override (when --target workspace)")
+    pu_p.add_argument("--overwrite", action="store_true", help="Overwrite existing remote files with different content")
+    pu_p.add_argument("--compress", action="store_true", help="Enable rsync wire compression (off by default for binary payloads)")
+    pu_p.add_argument("--dry-run", action="store_true", help="Preview uploads, skips, and conflicts without mutating")
+
+    tr_p = sub.add_parser("transfer", help="Stream project files/dirs from one remote host to another via local relay")
+    tr_p.add_argument("--config", type=Path, default=None, help="Path to hosts.toml (default: $XDG_CONFIG_HOME/remote-run/hosts.toml)")
+    tr_p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+    tr_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
+    tr_p.add_argument("--from-host", required=True, type=identifier, help="Source host alias")
+    tr_p.add_argument("--to-host", required=True, type=identifier, help="Destination host alias")
+    tr_p.add_argument("--scope", choices=("workspace", "shared"), default="workspace", help="Project root scope on both hosts (default: workspace)")
+    tr_p.add_argument("--from-workspace", default="", help="Source workspace ID override (when --scope workspace)")
+    tr_p.add_argument("--to-workspace", default="", help="Destination workspace ID override (when --scope workspace)")
+    tr_p.add_argument("--path", action="append", required=True, help="Relative path inside target root to transfer (repeatable)")
+    tr_p.add_argument("--overwrite", action="store_true", help="Overwrite differing files at destination (refused if active runs exist)")
+    tr_p.add_argument("--dry-run", action="store_true", help="Preview needed files, skips, conflicts, and blocks")
+
     ex_p = sub.add_parser("exec", parents=[common], help="Sync (optional) and run command or shell snippet remotely")
     ex_p.add_argument("--repo", type=Path, default=None, help="Local project directory (default: cwd unless --no-project)")
     ex_p.add_argument("--workspace", default="", help="Workspace ID override")
@@ -299,6 +322,18 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         return svc.op_sync(
             args.repo, host=cli_host, workspace=args.workspace,
             dry_run=args.dry_run, max_untracked_mib=args.max_untracked_mib, config=config_path,
+        ), pretty, False
+    if act == "push":
+        return svc.op_push(
+            args.source, dest=args.dest, repo=args.repo, host=cli_host,
+            target=args.target, workspace=args.workspace, overwrite=args.overwrite,
+            compress=args.compress, dry_run=args.dry_run, config=config_path, emit_progress=True,
+        ), pretty, False
+    if act == "transfer":
+        return svc.op_transfer(
+            args.from_host, args.to_host, args.path, repo=args.repo, scope=args.scope,
+            from_workspace=args.from_workspace, to_workspace=args.to_workspace,
+            overwrite=args.overwrite, dry_run=args.dry_run, config=config_path, emit_progress=True,
         ), pretty, False
     if act == "exec":
         cmd = list(args.command)

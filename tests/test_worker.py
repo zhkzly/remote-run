@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1129,6 +1133,582 @@ class RemoteWorkerTests(unittest.TestCase):
                     {"project_id": "demo", "workspace_id": "default", "workdir": str(ws_live_dir), "shared_dir": "", "managed": True},
                     [], trusted_path=trusted, for_sync=True,
                 )
+
+    def test_swap_meminfo_and_live_resources(self):
+        orig_read_text = Path.read_text
+
+        def with_meminfo(content: str):
+            def _fake(path_self: Path, *args, **kwargs):
+                if path_self == Path("/proc/meminfo"):
+                    return content
+                return orig_read_text(path_self, *args, **kwargs)
+
+            return mock.patch.object(Path, "read_text", autospec=True, side_effect=_fake)
+
+        # (a) Normal RAM + Swap (16.0 GiB total, 1.5 GiB used)
+        normal = (
+            "MemTotal:       33554432 kB\n"
+            "MemAvailable:   16777216 kB\n"
+            "SwapCached:      1048576 kB\n"
+            "SwapTotal:      16777216 kB\n"
+            "SwapFree:       15204352 kB\n"
+        )
+        with with_meminfo(normal):
+            self.assertEqual(rw._read_meminfo_gib(), (32.0, 16.0, 16.0, 1.5))
+            with tempfile.TemporaryDirectory() as tmp:
+                res = rw.probe_live_resources(Path(tmp), active_runs=0)
+            self.assertEqual(res["swap_total_gib"], 16.0)
+            self.assertEqual(res["swap_used_gib"], 1.5)
+
+        # (b) SwapTotal: 0 kB without SwapFree -> (0.0, 0.0)
+        no_swap = "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\nSwapTotal: 0 kB\n"
+        with with_meminfo(no_swap):
+            self.assertEqual(rw._read_meminfo_gib(), (8.0, 4.0, 0.0, 0.0))
+
+        # (c) SwapTotal > 0 without SwapFree -> (total, None)
+        missing_free = "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\nSwapTotal: 16777216 kB\n"
+        with with_meminfo(missing_free):
+            self.assertEqual(rw._read_meminfo_gib(), (8.0, 4.0, 16.0, None))
+
+        # (d) SwapFree > SwapTotal clamped to 0.0, SwapCached ignored
+        clamped = (
+            "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"
+            "SwapCached: 2097152 kB\nSwapTotal: 4194304 kB\nSwapFree: 5000000 kB\n"
+        )
+        with with_meminfo(clamped):
+            self.assertEqual(rw._read_meminfo_gib(), (8.0, 4.0, 4.0, 0.0))
+
+    def test_shared_dir_validation_and_remote_run_shared_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+
+            expected_shared = (root / "projects" / "demo" / "shared").resolve()
+            self.assertEqual(
+                rw.validate_remote_shared_dir(root, root / "projects" / "demo" / "shared", "demo"),
+                expected_shared,
+            )
+            with self.assertRaisesRegex(ValueError, "expected"):
+                rw.validate_remote_shared_dir(root, root / "projects" / "other" / "shared", "demo")
+
+            sym_shared = root / "projects" / "symp" / "shared"
+            sym_shared.parent.mkdir(parents=True)
+            sym_shared.symlink_to(base)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.validate_remote_shared_dir(root, sym_shared, "symp")
+
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            # dry_run=True must not mkdir shared/
+            rw.prepare_remote_workspace(
+                root,
+                {"project_id": "demo", "workspace_id": "default", "workdir": str(wdir), "shared_dir": str(expected_shared), "managed": True},
+                [], trusted_path=trusted, dry_run=True, for_sync=True,
+            )
+            self.assertFalse(expected_shared.exists())
+
+            # for_sync=True creates shared/ even with shared_dirs=[]
+            rw.prepare_remote_workspace(
+                root,
+                {"project_id": "demo", "workspace_id": "default", "workdir": str(wdir), "shared_dir": str(expected_shared), "managed": True},
+                [], trusted_path=trusted, dry_run=False, for_sync=True,
+            )
+            self.assertTrue(expected_shared.is_dir())
+            rw.reconcile_synced_manifest(root, str(wdir), {}, [], [])
+
+            # Even if shared/ is removed before a --no-sync submit, remote_submit recreates it safely.
+            shutil.rmtree(expected_shared)
+            self.assertFalse(expected_shared.exists())
+            host_cfg = {"name": "box", "root": str(root)}
+            submit_req = {
+                "host": "box", "gpus": [], "path_layers": [], "config_env": {}, "invocation_env": {},
+                "workdir": str(wdir), "shared_dir": str(expected_shared), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "root_commit": "",
+                "session": "", "argv": [sys.executable, "-c", "import os; print(os.environ.get('REMOTE_RUN_SHARED', ''))"],
+                "shell": "", "pull_policy": {"max_file_mib": 10, "exclude": []},
+            }
+            fake_bin = base / "fake_bin"
+            make_exec(fake_bin / "tmux", "#!/bin/sh\nexit 0\n")
+            submit_trusted = f"{fake_bin}:{trusted}"
+            rw.remote_submit(root, root / "runs" / "run-nosync-mkshared", host_cfg, submit_req, "", submit_trusted, {"PATH": submit_trusted})
+            self.assertTrue(expected_shared.is_dir())
+
+            # Managed project worker exports REMOTE_RUN_SHARED; ad-hoc worker omits it.
+            out_proj = base / "env_proj.json"
+            job_proj = root / "runs" / "run-shared-env"
+            (job_proj / "artifacts").mkdir(parents=True)
+            req_proj = {
+                "host": "box", "workdir": str(wdir), "shared_dir": str(expected_shared), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "gpu_managed": False,
+                "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [], "locks_dir": "",
+                "effective_path": trusted, "trusted_path": trusted, "ssh_base_env": {},
+                "config_env": {}, "invocation_env": {}, "session": "", "session_key": "",
+                "argv": [sys.executable, "-c", f"import json,os; open({str(out_proj)!r},'w').write(json.dumps(dict(os.environ)))"],
+                "shell": "",
+            }
+            rw.write_json(job_proj / "request.json", req_proj)
+            rw.write_json(job_proj / "state.json", {"run_id": "run-shared-env", "status": "queued", "waiting_for_lock": False})
+            rw.worker(root, job_proj)
+            self.assertEqual(json.loads(out_proj.read_text())["REMOTE_RUN_SHARED"], str(expected_shared))
+
+            adhoc_dir = root / "adhoc"
+            adhoc_dir.mkdir(exist_ok=True)
+            out_adhoc = base / "env_adhoc.json"
+            job_adhoc = root / "runs" / "run-adhoc-noshared"
+            (job_adhoc / "artifacts").mkdir(parents=True)
+            req_adhoc = dict(
+                req_proj,
+                workdir=str(adhoc_dir), shared_dir="", project_id="", workspace_id="",
+                argv=[sys.executable, "-c", f"import json,os; open({str(out_adhoc)!r},'w').write(json.dumps(dict(os.environ)))"],
+            )
+            rw.write_json(job_adhoc / "request.json", req_adhoc)
+            rw.write_json(job_adhoc / "state.json", {"run_id": "run-adhoc-noshared", "status": "queued", "waiting_for_lock": False})
+            rw.worker(root, job_adhoc)
+            self.assertNotIn("REMOTE_RUN_SHARED", json.loads(out_adhoc.read_text()))
+
+    def test_child_procs_verified_pgid_and_batch_scanning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+
+            # _is_proc_entry_live detects zombie vs zombie with live sibling thread
+            fake_proc = base / "fake_proc"
+            fake_proc.mkdir()
+            (fake_proc / "stat").write_bytes(b"123 (sh) Z 1 1 1 0 0 0\n")
+            self.assertFalse(rw._is_proc_entry_live(fake_proc, rw._read_proc_stat_fields(fake_proc / "stat")))
+            (fake_proc / "task" / "124").mkdir(parents=True)
+            (fake_proc / "task" / "124" / "stat").write_bytes(b"124 (worker) S 1 1 1 0 0 0\n")
+            self.assertTrue(rw._is_proc_entry_live(fake_proc, rw._read_proc_stat_fields(fake_proc / "stat")))
+
+            # Real PGID process group with two background children
+            p = subprocess.Popen(
+                ["/bin/sh", "-c", "sleep 30 & sleep 30 & wait"],
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                ident = rw.process_identity(p.pid)
+                self.assertIsNotNone(ident)
+                count = 0
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    count = rw._count_pgid_procs({p.pid}).get(p.pid, 0)
+                    if count >= 2:
+                        break
+                    time.sleep(0.05)
+                self.assertGreaterEqual(count, 2)
+
+                self.assertEqual(
+                    rw._verified_running_pgid({"status": "running", "child_pgid": p.pid, "child_identity": ident}),
+                    p.pid,
+                )
+                self.assertIsNone(rw._verified_running_pgid({"status": "running", "child_pgid": p.pid}))
+                self.assertIsNone(
+                    rw._verified_running_pgid({"status": "running", "child_pgid": p.pid, "child_identity": ["bad"]})
+                )
+
+                # _scan_live_runs must skip /proc when 0 running jobs exist
+                with mock.patch.object(rw, "_count_pgid_procs", side_effect=AssertionError("should not scan /proc")) as _:
+                    scan_empty = rw._scan_live_runs(root)
+                self.assertEqual(scan_empty["active_runs"], 0)
+
+                wdir = root / "projects" / "demo" / "workspaces" / "default"
+                wdir.mkdir(parents=True)
+                job = root / "runs" / "run-pgid-live"
+                job.mkdir(parents=True)
+                rw.write_json(job / "request.json", {
+                    "host": "box", "workdir": str(wdir), "project_id": "demo",
+                    "workspace_id": "default", "gpus": [], "gpu_uuids": [],
+                })
+                rw.write_json(job / "state.json", {
+                    "run_id": "run-pgid-live", "status": "running",
+                    "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+                    "child_pgid": p.pid, "child_identity": ident,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "submitted_at": datetime.now(timezone.utc).isoformat(),
+                })
+
+                # control("list") attaches child_procs in a single batch scan
+                with mock.patch.object(rw, "_count_pgid_procs", wraps=rw._count_pgid_procs) as spy_count:
+                    listed = rw.control({
+                        "protocol_version": rw.PROTOCOL_VERSION,
+                        "action": "list",
+                        "host": {"name": "box", "root": str(root)},
+                        "limit": 10,
+                    })
+                self.assertEqual(spy_count.call_count, 1)
+                self.assertEqual(spy_count.call_args.args[0], {p.pid})
+                self.assertGreaterEqual(listed["runs"][0]["child_procs"], 2)
+
+                # wait_job_terminal polls with include_child_procs=False and attaches child_procs once on exit
+                running_row = {
+                    "run_id": "run-pgid-live", "status": "running",
+                    "child_pgid": p.pid, "child_identity": ident,
+                    "host": "box", "workdir": str(wdir), "gpus": [], "gpu_uuids": [],
+                }
+                with mock.patch.object(rw, "state_of", return_value=dict(running_row)) as mock_st:
+                    waited = rw.wait_job_terminal(job, root, 0.12, trusted, include_log=False)
+                self.assertGreaterEqual(mock_st.call_count, 2)
+                for call in mock_st.call_args_list:
+                    self.assertFalse(call.kwargs.get("include_child_procs", True))
+                self.assertGreaterEqual(waited["child_procs"], 2)
+            finally:
+                try:
+                    os.killpg(p.pid, 9)
+                except OSError:
+                    pass
+                p.wait()
+
+    def test_workspace_lease_shared_vs_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            sdir = root / "projects" / "demo" / "shared"
+            wdir.mkdir(parents=True)
+            sdir.mkdir(parents=True)
+
+            with self.assertRaisesRegex(ValueError, "Unsupported lease_target"):
+                rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "workspace_lease",
+                    "host": {"name": "box", "root": str(root)},
+                    "lease_target": "bogus",
+                    "workdir": str(wdir),
+                })
+            with self.assertRaisesRegex(ValueError, "expected"):
+                rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "workspace_lease",
+                    "host": {"name": "box", "root": str(root)},
+                    "lease_target": "shared",
+                    "project_id": "other",
+                    "workdir": str(sdir),
+                })
+
+            boot = (
+                "import json, sys;"
+                "sys.path.insert(0, sys.argv[1]);"
+                "import remote_worker as rw;"
+                "p = json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
+                "rw.control(p)"
+            )
+            shared_payload = json.dumps({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "workspace_lease",
+                "host": {"name": "box", "root": str(root)},
+                "lease_target": "shared",
+                "project_id": "demo",
+                "workdir": str(sdir),
+            }) + "\n"
+            ws_payload = json.dumps({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "workspace_lease",
+                "host": {"name": "box", "root": str(root)},
+                "lease_target": "workspace",
+                "workdir": str(wdir),
+            }) + "\n"
+
+            p_shared = subprocess.Popen(
+                [sys.executable, "-c", boot, str(ROOT)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            p_ws = None
+            try:
+                assert p_shared.stdin is not None and p_shared.stdout is not None
+                p_shared.stdin.write(shared_payload.encode("utf-8"))
+                p_shared.stdin.flush()
+                self.assertEqual(rw.parse_reply(p_shared.stdout.readline().decode("utf-8")), {"locked": True})
+
+                # Lock file for shared/ must be held exclusively now.
+                lock_name = rw.sha256(os.fsencode(sdir.resolve())).hexdigest() + ".lock"
+                with open(root / "workspace-locks" / lock_name, "r+b") as probe_f:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                # Sibling workspace lease on workspaces/default must acquire immediately without blocking.
+                p_ws = subprocess.Popen(
+                    [sys.executable, "-c", boot, str(ROOT)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                assert p_ws.stdin is not None and p_ws.stdout is not None
+                p_ws.stdin.write(ws_payload.encode("utf-8"))
+                p_ws.stdin.flush()
+                self.assertEqual(rw.parse_reply(p_ws.stdout.readline().decode("utf-8")), {"locked": True})
+            finally:
+                for proc in (p_ws, p_shared):
+                    if proc is not None:
+                        for stream in (proc.stdin, proc.stdout, proc.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+                        proc.wait(timeout=5)
+                        self.assertEqual(proc.returncode, 0)
+
+    def test_push_prepare_security_and_conflict_no_mkdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            sdir = root / "projects" / "demo" / "shared"
+            ws_info = {
+                "project_id": "demo", "workspace_id": "default", "workdir": str(wdir),
+                "shared_dir": str(sdir), "managed": True, "root_commit": "",
+            }
+
+            # 1. workspace target refuses unsynced workspace (sync_completed=False)
+            wdir.mkdir(parents=True)
+            rw.write_json(wdir / rw.WORKSPACE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "project_id": "demo",
+                "workspace_id": "default", "root_commit": "", "sync_completed": False, "shared_links": {},
+            })
+            with self.assertRaisesRegex(ValueError, "sync_completed=false"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "data/a.bin",
+                    "files": ["data/a.bin"], "create_parents": ["data"],
+                }, trusted_path=trusted)
+
+            # Complete sync and mark tracked file
+            rw.write_json(wdir / rw.WORKSPACE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "project_id": "demo",
+                "workspace_id": "default", "root_commit": "", "sync_completed": True,
+                "shared_links": {"shared-cache": str(sdir / "shared-cache")},
+            })
+            rw.write_json(wdir / rw.SYNCED_MANIFEST, {
+                "schema_version": rw.SCHEMA_VERSION,
+                "files": {"src/app.py": {"sha256": "0" * 64, "version": [0, 0, 0, 0, 0]}},
+            })
+
+            with self.assertRaisesRegex(ValueError, "synced code file"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "src/app.py",
+                    "files": ["src/app.py"], "create_parents": ["src"],
+                }, trusted_path=trusted)
+            with self.assertRaisesRegex(ValueError, r"\[workspace\]\.shared"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "shared-cache/x.bin",
+                    "files": ["shared-cache/x.bin"], "shared_dirs": ["shared-cache"],
+                    "create_parents": ["shared-cache"],
+                }, trusted_path=trusted)
+            with self.assertRaisesRegex(ValueError, "security-excluded"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "sub/.env.local",
+                    "files": ["sub/.env.local"], "create_parents": ["sub"],
+                }, trusted_path=trusted)
+            with self.assertRaisesRegex(ValueError, "security-excluded push parent"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "sub",
+                    "files": ["sub/ok.txt"], "create_parents": ["sub/.git"],
+                }, trusted_path=trusted)
+            with self.assertRaisesRegex(ValueError, "mount path"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "shared-cache",
+                    "files": [], "shared_dirs": ["shared-cache"], "create_parents": ["shared-cache/sub"],
+                }, trusted_path=trusted)
+
+            (wdir / "sym_dir").symlink_to(base)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "sym_dir/x.bin",
+                    "files": ["sym_dir/x.bin"], "create_parents": ["sym_dir"],
+                }, trusted_path=trusted)
+
+            # Active run on workspace refuses non-dry push
+            active_run = root / "runs" / "run-ws-busy"
+            active_run.mkdir(parents=True)
+            rw.write_json(active_run / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo", "workspace_id": "default",
+            })
+            rw.write_json(active_run / "state.json", {
+                "run_id": "run-ws-busy", "status": "running",
+                "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+            })
+            with self.assertRaisesRegex(ValueError, "active runs"):
+                rw.push_prepare(root, {
+                    "target": "workspace", "workspace": ws_info, "dest": "extra/x.bin",
+                    "files": ["extra/x.bin"], "create_parents": ["extra"],
+                }, trusted_path=trusted)
+
+            # 2. shared target: dry_run=True does not mkdir shared/
+            res_dry = rw.push_prepare(root, {
+                "target": "shared", "workspace": ws_info, "dest": "bundle",
+                "files": ["bundle/a.bin"], "create_parents": ["bundle"], "dry_run": True,
+            }, trusted_path=trusted)
+            self.assertFalse(sdir.exists())
+            self.assertFalse(res_dry["parents_created"])
+
+            # shared allows overwrite=False with active project runs (with warning), refuses overwrite=True
+            (sdir / "bundle").mkdir(parents=True)
+            (sdir / "bundle" / "a.bin").write_bytes(b"existing")
+            res_no_mkdir = rw.push_prepare(root, {
+                "target": "shared", "workspace": ws_info, "dest": "bundle",
+                "files": ["bundle/a.bin", "bundle/new_sub/b.bin"],
+                "create_parents": ["bundle", "bundle/new_sub"],
+                "overwrite": False, "dry_run": False,
+            }, trusted_path=trusted)
+            self.assertEqual(res_no_mkdir["active_runs_warning"], ["run-ws-busy"])
+            self.assertFalse(res_no_mkdir["parents_created"])
+            self.assertFalse((sdir / "bundle" / "new_sub").exists())
+
+            with self.assertRaisesRegex(ValueError, "Cannot overwrite project shared files"):
+                rw.push_prepare(root, {
+                    "target": "shared", "workspace": ws_info, "dest": "bundle",
+                    "files": ["bundle/a.bin"], "create_parents": ["bundle"],
+                    "overwrite": True, "dry_run": False,
+                }, trusted_path=trusted)
+
+            # Explicit create_parents with files=[] creates sub/deep safely
+            res_mk = rw.push_prepare(root, {
+                "target": "shared", "workspace": ws_info, "dest": "bundle",
+                "files": [], "create_parents": ["bundle", "bundle/new_sub/deep"],
+                "overwrite": False, "dry_run": False,
+            }, trusted_path=trusted)
+            self.assertTrue(res_mk["parents_created"])
+            self.assertTrue((sdir / "bundle" / "new_sub" / "deep").is_dir())
+
+    def test_transfer_worker_security_protocol_and_gc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root_src = base / "root_src"
+            root_dst = base / "root_dst"
+            rw.ensure_root_owned(root_src)
+            rw.ensure_root_owned(root_dst)
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+
+            w_src = root_src / "projects" / "demo" / "workspaces" / "default"
+            s_src = root_src / "projects" / "demo" / "shared"
+            w_dst = root_dst / "projects" / "demo" / "workspaces" / "default"
+            s_dst = root_dst / "projects" / "demo" / "shared"
+            w_src.mkdir(parents=True)
+            s_src.mkdir(parents=True)
+            w_dst.mkdir(parents=True)
+            rw.write_json(w_src / rw.WORKSPACE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "project_id": "demo",
+                "workspace_id": "default", "root_commit": "", "sync_completed": True,
+                "shared_links": {"shared-cache": str(s_src / "shared-cache")},
+            })
+            rw.write_json(w_dst / rw.WORKSPACE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "project_id": "demo",
+                "workspace_id": "default", "root_commit": "", "sync_completed": True, "shared_links": {},
+            })
+            rw.write_json(w_dst / rw.SYNCED_MANIFEST, {
+                "schema_version": rw.SCHEMA_VERSION,
+                "files": {"src/main.py": {"sha256": "a" * 64, "version": [0, 0, 0, 0, 0]}},
+            })
+
+            ws_src = {"project_id": "demo", "workspace_id": "default", "workdir": str(w_src), "shared_dir": str(s_src), "managed": True, "root_commit": ""}
+            ws_dst = {"project_id": "demo", "workspace_id": "default", "workdir": str(w_dst), "shared_dir": str(s_dst), "managed": True, "root_commit": ""}
+
+            # 1. transfer_inspect rejects [workspace].shared under scope="workspace", skips .env.local, strips SUID
+            with self.assertRaisesRegex(ValueError, "--scope shared"):
+                rw.transfer_inspect(root_src, {
+                    "scope": "workspace", "workspace": ws_src, "paths": ["shared-cache/x"], "shared_dirs": ["shared-cache"],
+                }, trusted_path=trusted)
+
+            out_dir = w_src / "outputs"
+            out_dir.mkdir()
+            (out_dir / ".env.local").write_text("SECRET=1\n")
+            tool = out_dir / "tool.sh"
+            tool.write_bytes(b"#!/bin/sh\necho hi\n")
+            os.chmod(tool, 0o4755)
+            insp = rw.transfer_inspect(root_src, {
+                "scope": "workspace", "workspace": ws_src, "paths": ["outputs"], "shared_dirs": ["shared-cache"],
+            }, trusted_path=trusted)
+            self.assertEqual([f["rel"] for f in insp["files"]], ["outputs/tool.sh"])
+            self.assertEqual(insp["files"][0]["mode"], 0o755)
+
+            (out_dir / "bad_sym").symlink_to(base)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.transfer_inspect(root_src, {
+                    "scope": "workspace", "workspace": ws_src, "paths": ["outputs"], "shared_dirs": [],
+                }, trusted_path=trusted)
+            (out_dir / "bad_sym").unlink()
+
+            # 2. transfer_plan hard-blocks synced files & shared mounts, detects conflicts, checks active runs
+            plan_block = rw.transfer_plan(root_dst, {
+                "scope": "workspace", "workspace": ws_dst, "shared_dirs": ["shared-cache"], "overwrite": True, "dry_run": True,
+                "files": [
+                    {"rel": "src/main.py", "size": 3, "sha256": "b" * 64, "mode": 0o644, "mtime_ns": 0},
+                    {"rel": "shared-cache/x.bin", "size": 3, "sha256": "b" * 64, "mode": 0o644, "mtime_ns": 0},
+                    insp["files"][0],
+                ],
+            }, trusted_path=trusted)
+            blocked_rels = {b["rel"]: b["reason"] for b in plan_block["hard_blocked"]}
+            self.assertEqual(blocked_rels["src/main.py"], "synced_code_file")
+            self.assertIn("shared-cache/x.bin", blocked_rels)
+            self.assertEqual([f["rel"] for f in plan_block["needed"]], ["outputs/tool.sh"])
+
+            # 3. Binary framing safety & truncated/aborted/race handling in transfer_stream + transfer_receive
+            bad_frame = io.BytesIO(struct.pack("!BI", rw.FRAME_DATA, rw.MAX_STREAM_CHUNK + 1))
+            with self.assertRaisesRegex(ValueError, "exceeds safety limit"):
+                rw._read_stream_frame(bad_frame)
+
+            trunc_payload = rw.STREAM_SENTINEL_PREFIX + b"tok_trunc\n"
+            with mock.patch.object(sys, "stdin", type("S", (), {"buffer": io.BytesIO(trunc_payload)})()):
+                with self.assertRaisesRegex(ValueError, "Unexpected EOF"):
+                    rw.transfer_receive(root_dst, {
+                        "scope": "workspace", "workspace": ws_dst, "token": "tok_trunc",
+                        "overwrite": False, "needed": insp["files"],
+                    }, trusted_path=trusted)
+            self.assertEqual(list((root_dst / "transfer-stages").iterdir()), [])
+
+            # Concurrent creation race with overwrite=False preserves existing file via atomic os.link
+            stream_buf = io.BytesIO()
+            with mock.patch.object(sys, "stdout", type("S", (), {"buffer": stream_buf})()):
+                rw.transfer_stream(root_src, {
+                    "scope": "workspace", "workspace": ws_src, "token": "tok_ok", "needed": insp["files"],
+                })
+            # Pre-create differing file at destination before transfer_receive
+            (w_dst / "outputs").mkdir()
+            (w_dst / "outputs" / "tool.sh").write_bytes(b"preexisting-winner")
+            with mock.patch.object(sys, "stdin", type("S", (), {"buffer": io.BytesIO(stream_buf.getvalue())})()):
+                with self.assertRaisesRegex(ValueError, "concurrently created file"):
+                    rw.transfer_receive(root_dst, {
+                        "scope": "workspace", "workspace": ws_dst, "token": "tok_ok",
+                        "overwrite": False, "needed": insp["files"],
+                    }, trusted_path=trusted)
+            self.assertEqual((w_dst / "outputs" / "tool.sh").read_bytes(), b"preexisting-winner")
+            self.assertEqual(list((root_dst / "transfer-stages").iterdir()), [])
+
+            # Mid-stream file mutation aborts cleanly
+            mut_file = w_src / "outputs" / "mut.bin"
+            mut_file.write_bytes(b"1234567890")
+            stale_meta = {"rel": "outputs/mut.bin", "size": 10, "sha256": "0" * 64, "mode": 0o644, "mtime_ns": 0}
+            abort_buf = io.BytesIO()
+            with mock.patch.object(sys, "stdout", type("S", (), {"buffer": abort_buf})()):
+                with self.assertRaisesRegex(ValueError, "mutated mid-stream"):
+                    rw.transfer_stream(root_src, {
+                        "scope": "workspace", "workspace": ws_src, "token": "tok_mut", "needed": [stale_meta],
+                    })
+            with mock.patch.object(sys, "stdin", type("S", (), {"buffer": io.BytesIO(abort_buf.getvalue())})()):
+                with self.assertRaisesRegex(RuntimeError, "Remote sender aborted"):
+                    rw.transfer_receive(root_dst, {
+                        "scope": "workspace", "workspace": ws_dst, "token": "tok_mut",
+                        "overwrite": False, "needed": [stale_meta],
+                    }, trusted_path=trusted)
+
+            # Stale transfer-stages GC cleans owned old xfer-* and ignores unmanaged dirs
+            troot = root_dst / "transfer-stages"
+            owned_old = troot / "xfer-old123"
+            owned_old.mkdir(parents=True)
+            rw.write_json(owned_old / rw.TRANSFER_STAGE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "transfer_id": "xfer-old123",
+            })
+            old_t = time.time() - 7200
+            os.utime(owned_old, (old_t, old_t))
+            unmanaged = troot / "xfer-foreign"
+            unmanaged.mkdir()
+            os.utime(unmanaged, (old_t, old_t))
+            rw._cleanup_stale_transfer_stages(root_dst)
+            self.assertFalse(owned_old.exists())
+            self.assertTrue(unmanaged.exists())
 
 
 if __name__ == "__main__":

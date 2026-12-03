@@ -1,6 +1,8 @@
 """Unit tests for v2 single-manifest transfer, budget guard, ghost cleanup, and pull."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from remote_run_local import transfer
+from remote_run_local import service, transfer
 
 
 def git(repo: Path, *args: str) -> str:
@@ -186,6 +188,183 @@ class TransferManifestTests(unittest.TestCase):
                 with mock.patch.object(transfer, "run_local", return_value=""):
                     preview = transfer.sync_workspace(repo, resolved, dry_run=True)
             self.assertEqual(preview["active_runs_warning"], ["rr-active-1"])
+
+
+class PushAndTransferTests(unittest.TestCase):
+    def test_push_source_and_dest_security_rejections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "ok.txt").write_text("hi\n")
+            ext_file = base / "external.bin"
+            ext_file.write_bytes(b"abc")
+
+            home = Path.home()
+            for unsafe in (Path("/"), Path("/etc/passwd"), home):
+                with self.assertRaisesRegex(ValueError, "Refusing"):
+                    transfer._validate_push_source(unsafe)
+
+            ssh_key = base / ".ssh" / "id_ed25519"
+            ssh_key.parent.mkdir()
+            ssh_key.write_text("key")
+            aws_cred = base / ".aws" / "credentials"
+            aws_cred.parent.mkdir()
+            aws_cred.write_text("cred")
+            netrc = base / ".netrc"
+            netrc.write_text("machine x")
+            env_prod = base / ".env.production"
+            env_prod.write_text("SECRET=1")
+            xdg_cfg = base / "xdg" / "remote-run" / "hosts.toml"
+            xdg_cfg.parent.mkdir(parents=True)
+            xdg_cfg.write_text("schema_version = 2\n")
+            sym_src = base / "sym_ext"
+            sym_src.symlink_to(ext_file)
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(base / "xdg")}):
+                for sensitive in (ssh_key, aws_cred, netrc, env_prod, xdg_cfg, sym_src):
+                    with self.assertRaisesRegex(ValueError, "Refusing"):
+                        transfer._validate_push_source(sensitive)
+
+            # Directory containing an internal symlink is refused cleanly
+            bad_dir = base / "bad_bundle"
+            bad_dir.mkdir()
+            (bad_dir / "link").symlink_to(ext_file)
+
+            resolved = {
+                "host": {"name": "box", "ssh": "sim-host", "root": "/tmp/rr"},
+                "workspace": {
+                    "project_id": "proj", "workspace_id": "default",
+                    "workdir": "/tmp/rr/projects/proj/workspaces/default",
+                    "shared_dir": "/tmp/rr/projects/proj/shared",
+                },
+                "sync_policy": {"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 256},
+            }
+
+            with self.assertRaisesRegex(ValueError, "Explicit dest"):
+                transfer.push_data(repo, resolved, ext_file)
+            with self.assertRaisesRegex(ValueError, "Refusing symlink inside push source"):
+                transfer.push_data(repo, resolved, bad_dir, dest="bundle")
+            for bad_dest in (".env.production", ".remote-run-synced.json", "sub/.ssh/key"):
+                with self.assertRaisesRegex(ValueError, "Refusing"):
+                    transfer.push_data(repo, resolved, ext_file, dest=bad_dest)
+
+    def test_push_data_conflict_and_incremental_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            bundle = repo / "bundle"
+            (bundle / "sub").mkdir(parents=True)
+            unchanged = bundle / "same.bin"
+            unchanged.write_bytes(b"same-bytes")
+            new_file = bundle / "sub" / "new.bin"
+            new_file.write_bytes(b"new-bytes")
+            same_sha = hashlib.sha256(b"same-bytes").hexdigest()
+
+            resolved = {
+                "host": {"name": "box", "ssh": "sim-host", "root": "/tmp/rr"},
+                "workspace": {
+                    "project_id": "proj", "workspace_id": "default",
+                    "workdir": "/tmp/rr/projects/proj/workspaces/default",
+                    "shared_dir": "/tmp/rr/projects/proj/shared",
+                },
+                "sync_policy": {"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 256},
+            }
+
+            # 1. Conflict raises before rsync or second push_prepare
+            conflict_prep = {
+                "target": "shared",
+                "target_dir": resolved["workspace"]["shared_dir"],
+                "existing_files": {"bundle/same.bin": {"size": 10, "sha256": "f" * 64}},
+                "parents_created": False,
+                "rsync": {"secluded": True},
+                "active_runs_warning": [],
+            }
+            with mock.patch.object(transfer, "workspace_lease", return_value=nullcontext(lambda: None)):
+                with mock.patch.object(transfer, "ssh_call", return_value=conflict_prep) as mock_ssh:
+                    with mock.patch.object(transfer, "run_local") as mock_run:
+                        with self.assertRaisesRegex(ValueError, "already contains different"):
+                            transfer.push_data(repo, resolved, bundle, dest="bundle", overwrite=False)
+                self.assertEqual(mock_ssh.call_count, 1)
+                self.assertEqual(mock_run.call_count, 0)
+
+            # 2. Incremental push (parents_created=False): invokes second push_prepare(files=[]) then rsyncs only new.bin
+            inc_prep_1 = {
+                "target": "shared",
+                "target_dir": resolved["workspace"]["shared_dir"],
+                "existing_files": {"bundle/same.bin": {"size": 10, "sha256": same_sha}},
+                "parents_created": False,
+                "rsync": {"secluded": True},
+                "active_runs_warning": [],
+            }
+            inc_prep_2 = {
+                "target": "shared",
+                "target_dir": resolved["workspace"]["shared_dir"],
+                "existing_files": {},
+                "parents_created": True,
+                "rsync": {"secluded": True},
+                "active_runs_warning": [],
+            }
+            with mock.patch.object(transfer, "workspace_lease", return_value=nullcontext(lambda: None)):
+                with mock.patch.object(transfer, "ssh_call", side_effect=[inc_prep_1, inc_prep_2]) as mock_ssh:
+                    with mock.patch.object(transfer, "run_local", return_value="") as mock_run:
+                        res = transfer.push_data(repo, resolved, bundle, dest="bundle", overwrite=False)
+            self.assertEqual(res["skipped_unchanged"], ["bundle/same.bin"])
+            self.assertEqual(res["files_uploaded"], 1)
+            self.assertEqual(mock_ssh.call_count, 2)
+            second_call_data = mock_ssh.call_args_list[1].args[2]
+            self.assertEqual(second_call_data["files"], [])
+            self.assertEqual(second_call_data["create_parents"], ["bundle", "bundle/sub"])
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(mock_run.call_args.kwargs["stdin"], b"sub/new.bin\x00")
+
+    def test_transfer_manifest_validation_and_self_transfer_guard(self):
+        valid_sha = "a" * 64
+        with self.assertRaisesRegex(ValueError, "unrequested"):
+            transfer._validate_inspect_manifest(
+                [{"rel": "other/x.bin", "size": 1, "sha256": valid_sha, "mode": 0o644}],
+                ["outputs/fold_0"],
+            )
+        with self.assertRaisesRegex(ValueError, "security-excluded"):
+            transfer._validate_inspect_manifest(
+                [{"rel": "outputs/.env.local", "size": 1, "sha256": valid_sha, "mode": 0o644}],
+                ["outputs"],
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid sha256"):
+            transfer._validate_inspect_manifest(
+                [{"rel": "outputs/a.bin", "size": 1, "sha256": "not-hex", "mode": 0o644}],
+                ["outputs"],
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid size"):
+            transfer._validate_inspect_manifest(
+                [{"rel": "outputs/a.bin", "size": -5, "sha256": valid_sha, "mode": 0o644}],
+                ["outputs"],
+            )
+        norm = transfer._validate_inspect_manifest(
+            [{"rel": "outputs/tool.sh", "size": 12, "sha256": valid_sha, "mode": 0o4755, "mtime_ns": 100}],
+            ["outputs"],
+        )
+        self.assertEqual(norm[0]["mode"], 0o755)
+
+        same_resolved = {
+            "host": {"name": "a", "ssh": "same-host", "port": 2222, "root": "/tmp/rr"},
+            "workspace": {
+                "project_id": "proj", "workspace_id": "default",
+                "workdir": "/tmp/rr/projects/proj/workspaces/default",
+                "shared_dir": "/tmp/rr/projects/proj/shared",
+            },
+            "sync_policy": {"shared": []},
+        }
+        with self.assertRaisesRegex(ValueError, "same location"):
+            transfer.transfer_between_hosts(same_resolved, same_resolved, ["outputs"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            with self.assertRaisesRegex(ValueError, "--scope shared"):
+                service.op_transfer("a", "b", ["outputs"], repo=repo, scope="shared", from_workspace="ws1")
+            with self.assertRaisesRegex(ValueError, "--scope shared"):
+                service.op_transfer("a", "b", ["outputs"], repo=repo, scope="shared", to_workspace="ws2")
 
 
 if __name__ == "__main__":

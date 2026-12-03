@@ -113,7 +113,7 @@ def run_local(
             completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
     else:
         lease()
-        deadline = time.monotonic() + timeout
+        deadline = None if timeout is None else (time.monotonic() + timeout)
         with subprocess.Popen(
             argv, cwd=cwd, env=env, text=text_mode,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -122,15 +122,19 @@ def run_local(
             try:
                 while True:
                     lease()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(argv, timeout)
+                    step_timeout = 0.2
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        step_timeout = min(remaining, 0.2)
                     try:
-                        out, errors = proc.communicate(input=stdin, timeout=min(remaining, 0.2))
+                        out, errors = proc.communicate(input=stdin, timeout=step_timeout)
                         break
                     except BrokenPipeError:
                         stdin = None
-                        out, errors = proc.communicate(timeout=max(0.1, deadline - time.monotonic()))
+                        rem = None if deadline is None else max(0.1, deadline - time.monotonic())
+                        out, errors = proc.communicate(timeout=rem)
                         break
                     except subprocess.TimeoutExpired:
                         stdin = None
@@ -171,7 +175,7 @@ def control_command(host: dict, action: str, data: dict, *, allow_control_create
     }
     boot = (
         "import json,sys;"
-        "p=json.loads(sys.stdin.readline());"
+        "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
         "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
     )
     # Use isolated Python (-I -B) on remote host so remote user site/PYTHONPATH cannot hijack bootstrap.
@@ -193,8 +197,18 @@ def ssh_call(
 
 
 @contextmanager
-def workspace_lease(host: dict, workdir: str):
-    argv, payload = control_command(host, "workspace_lease", {"workdir": workdir})
+def workspace_lease(
+    host: dict,
+    workdir: str,
+    *,
+    lease_target: str = "workspace",
+    project_id: str = "",
+):
+    data = {"workdir": workdir}
+    if lease_target != "workspace":
+        data["lease_target"] = lease_target
+        data["project_id"] = project_id
+    argv, payload = control_command(host, "workspace_lease", data)
     with tempfile.TemporaryFile() as stderr, subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
     ) as process:

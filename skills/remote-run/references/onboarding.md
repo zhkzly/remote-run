@@ -18,6 +18,7 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
    - Inspect `system` (`user`, `os`, `is_wsl2`, `cpu_count`, `ram_gib`), `filesystems` (prefer a large non-DrvFs disk like `/data` over a small `/`, avoid WSL2 `/mnt/*` for workspaces), `gpus` (model + VRAM), and `wsl_nvidia_smi_hint` (if set on WSL2, include `/usr/lib/wsl/lib` in host `path`). Default `root` (`~/.local/share/remote-run-v2`) follows XDG so `$HOME` stays tidy; if the user prefers a visible directory or dedicated big disk, propose e.g. `~/remote-run` or `/data/<user>/remote-run-v2` in the Approval Card.
    - **Shared / borrowed host or shared account**: When connecting to another person's machine or sharing a Linux account, always propose a **dedicated `root` subdirectory** (e.g. `~/<myname>-remote-run-v2` or `/data/<myname>/remote-run-v2`) and dedicated cache dirs (`HF_HOME`, etc.) so you never mix into or overwrite another user's files, and mark the host as shared in `note` (e.g. `"shared host, check doctor VRAM before GPU runs"`).
    - **Validate non-default `root` before Approval Card**: Whenever proposing a non-default `root` (e.g. under `/data`), call `remote_host_probe(target=<ssh-target>, root=<candidate>)` first and verify `root_state != "invalid"` (`root_error == ""`). `remote-run` rejects roots with non-writable parents, multi-user writable ancestors (non-sticky `777` or group-writable), another user's parent directory, or symlinks in the path — if rejected, use `realpath` for symlinks, fall back to `$HOME`, or ask the host owner to `mkdir` + `chown` + `chmod 700` a dedicated directory.
+   - **Layer 1 vs Layer 3 hygiene**: Keep non-secret **machine-wide** caches and hardware/runtime defaults in Layer 1 `[hosts.<H>.env]` (e.g. `HF_HOME`, `UV_LINK_MODE=hardlink`, or an offline host's global setting like `USE_HUB_KERNELS=0`), rather than duplicating them in every project binding. Keep `host.note` strictly for **machine hardware specs and host-wide limits** (CPU, RAM, Swap, GPU VRAM, main disks, shared-host flag), and do **not** repeat CPU/RAM/Swap/GPU hardware specs in Layer 3 `binding.note` (avoids drift when RAM/Swap changes).
 3. **Present Host Approval Card and STOP**:
    ```text
    Host Probe: <target> (<os>, WSL2=<yes/no>, <cpu> CPU, <ram> GiB RAM, <gpus or CPU-only>)
@@ -29,8 +30,8 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
    - root: <chosen root path>
    - gpus: <indices or CPU-only>
    - path: <[...] if needed, e.g. ~/.local/bin or /usr/lib/wsl/lib>
-   - env: <non-secret machine caches if any, e.g. HF_HOME=/data/hf_cache>
-   - note: "<concise hardware/role summary, e.g. 24GB RTX 4090 native Linux, /data NVMe>"
+   - env: <machine-wide caches / runtime defaults, e.g. HF_HOME=/data/hf_cache, UV_LINK_MODE=hardlink>
+   - note: "<hardware specs & host-wide limits only, e.g. 24GB RTX 4090, 32 GiB RAM, /data NVMe>"
    ```
 4. **Apply & Verify (only after sign-off)**:
    - Call `remote_host_upsert(...)` with the approved settings (preserves existing entries and merges safely).
@@ -47,11 +48,11 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
    - Run `remote_sync(repo=<abs_path>, host=<H>, dry_run=true)` if helpful to preview tracked/untracked upload size against the `256 MiB` untracked budget.
 2. **Separate Layer 2 vs Layer 3 cleanly**:
    - **Layer 2 (`<repo>/.remote-run.toml`, optional, committable, machine-agnostic)**: `project`, workspace-relative `path` (e.g. `.venv/bin`, `build/bin`), `[workspace].shared` (cross-worktree dirs), `[sync].preserve` (remote-owned build/output/venv trees), `[sync].exclude` / `max_untracked_mib`, `[pull].max_file_mib` / `exclude`. Omit `.remote-run.toml` if defaults suffice.
-   - **Layer 3 (Private XDG binding, per-host slot)**: `scope="repo"` (inherited by all Git worktrees) or `scope="checkout"` (single worktree + optional `workspace` pin), `host`, `gpus` (or CPU default), host-specific `paths`/`add_paths` (e.g. `/data/envs/proj/bin`), non-secret `env_vars` (e.g. `DATA_ROOT`, `HF_HOME`), and a concise `note` summarizing the prebuilt env and key non-secret data paths (since `remote_config` redacts all `env` values). Keep machine-wide tool bins (`~/.local/bin`) in Layer 1 `hosts.<H>.path` instead of duplicating them in every project's `repo_binding`, and place reusable cross-worktree project envs and datasets outside `<host.root>` in tidy subdirectories (e.g. `~/envs/<project>` and `~/data/<project>`, or `/data/<user>/envs/<project>` on big-disk hosts) rather than scattering top-level folders in `$HOME`.
-   - Adding a second host to the same repo keeps existing host slots intact and keeps the current `default_host` unless `default: true` is approved.
+   - **Layer 3 (Private XDG binding, per-host slot)**: `scope="repo"` (inherited by all Git worktrees) or `scope="checkout"` (single worktree + optional `workspace` pin), `host`, `gpus` (or CPU default), host-specific `paths`/`add_paths` (e.g. `/data/envs/proj/bin`), non-secret `env_vars` (e.g. `DATA_ROOT`), and a concise **project-only** `note` summarizing the prebuilt project venv, key project data paths, and project role (since `remote_config` redacts all `env` values). Do **not** repeat host CPU/RAM/Swap/GPU hardware specs in `binding.note` (those belong in Layer 1 `host.note`), keep machine-wide caches/workarounds in Layer 1 `[hosts.<H>.env]` and machine-wide tool bins (`~/.local/bin`) in Layer 1 `hosts.<H>.path`, and place reusable cross-worktree project envs and datasets outside `<host.root>` in tidy subdirectories (e.g. `~/envs/<project>` and `~/data/<project>`, or `/data/<user>/envs/<project>` on big-disk hosts) rather than scattering top-level folders in `$HOME`.
+   - Adding a second host to the same repo keeps existing host slots intact and keeps the current `default_host` unless `default: true` is approved. In all user-facing proposals and Approval Cards, refer to the target as `<repo-name> @ <host>` (never print raw 64-char binding SHA filenames).
 3. **Present Project Approval Card and STOP**:
    ```text
-   Project Onboarding: <repo> -> host <H> (keeps existing bound hosts: <list or none>)
+   Project Onboarding: <repo-name> @ <host> (keeps existing bound hosts: <list or none>)
    Local repo: <language/manifest>, <sync preview>, gitignored data dirs: <list>
 
    1) .remote-run.toml (optional, committable — create/skip):
@@ -60,11 +61,11 @@ Use this playbook when adding a **new compute host**, onboarding a **new project
       - [workspace] shared = [...]
       - [pull] max_file_mib = <N>
 
-   2) Private XDG binding (scope=repo, host=<H>, default_host: keep <old> / switch to <H>):
+   2) Private XDG binding for <repo-name> @ <host> (scope=repo, default_host: keep <old> / switch to <host>):
       - gpus: <[0]> or CPU default
-      - path: <[remote venv/toolchain bin]>
-      - env (non-secret): <KEY=VALUE list>
-      - note: "<prebuilt env + key data/cache paths + role, e.g. heavy 24GB runs>"
+      - path: <[project venv/toolchain bin]>
+      - env (non-secret project vars): <KEY=VALUE list>
+      - note: "<project prebuilt env + key project data/cache paths + project role>"
 
    3) Optional one-time remote bootstrap (if no venv exists yet): <exact command or none>
    ```

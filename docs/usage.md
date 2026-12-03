@@ -45,17 +45,19 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 ### Unified Precedence
 - **Host**: `--host` > checkout binding > repo binding > `default_host` > sole configured host.
 - **PATH** (leftmost = highest priority): `invocation --path` > `checkout binding` > `repo binding` > `project path` > `host path` > `remote noninteractive SSH PATH`.
-- **Env** (later wins, literal strings only): `SSH baseline` < `host env` < `project env` < `repo binding env` < `checkout binding env` < `saved session deltas` < `invocation --env` < `tool-owned` (`PATH`, `REMOTE_RUN_ID`, `REMOTE_RUN_HOST`, `REMOTE_RUN_WORKSPACE`, `REMOTE_RUN_ARTIFACTS`, and `CUDA_VISIBLE_DEVICES` on GPU hosts).
+- **Env** (later wins, literal strings only): `SSH baseline` < `host env` < `project env` < `repo binding env` < `checkout binding env` < `saved session deltas` < `invocation --env` < `tool-owned` (`PATH`, `REMOTE_RUN_ID`, `REMOTE_RUN_HOST`, `REMOTE_RUN_WORKSPACE`, `REMOTE_RUN_ARTIFACTS`, `REMOTE_RUN_SHARED` for managed projects, and `CUDA_VISIBLE_DEVICES` on GPU hosts).
 - **GPUs**: `--no-gpu` / `--gpus` > `checkout binding` > `repo binding` > `[]` (CPU default).
 
 ---
 
-## 2. Sync & Pull Guarantees
+## 2. Sync, Push, Transfer & Pull Guarantees
 
 - **Zero language-specific `BUILTIN_IGNORE` or `BUILTIN_PRESERVE`**: Tracked files in `results/`, `outputs/`, etc. are synced normally unless explicitly excluded.
 - **Hard exclusions only**: `.git`, `.ssh`, `.aws`, `.env`, `.env.local`, `.env.*.local`, `.remote-run.toml`, control markers, and any in-repo XDG config/bindings directories.
-- **Single sender manifest**: Git checkouts use `git ls-files` (tracked + non-ignored untracked + initialized submodules) and send exact NUL-delimited paths to `rsync` without `-r` or `--delete`.
-- **Ghost cleanup**: Previously uploaded files/symlinks are removed only when absent locally and still matching their recorded remote snapshot; newly excluded or newly gitignored files still present locally are never deleted remotely.
+- **Single sender manifest (`sync`)**: Git checkouts use `git ls-files` (tracked + non-ignored untracked + initialized submodules) and send exact NUL-delimited paths to `rsync` without `-r` or `--delete`.
+- **Controlled `push` (`push` / `remote_push`)**: Pushes an explicit local file or directory (including gitignored/external datasets or tool bundles) into managed project `shared/` (default) or a synced `workspace`. Enforces full-ancestor credential checks (blocks `.ssh`/`.aws`/`.gnupg`/`.env*`/XDG config/`/`/`$HOME`/system trees), rejects symlinks, refuses overwriting `.remote-run-synced.json` code or `[workspace].shared` mounts, skips unchanged files via SHA-256, and requires `--overwrite` to replace differing files (blocked while active runs exist).
+- **Cross-host `transfer` (`transfer` / `remote_transfer`)**: Streams explicit project paths between two configured hosts through a local memory relay (`ForwardAgent=no`, SHA-256 verified frames, atomic per-file stage publish, no `.remote-run-synced.json` overwrites). Under `--scope workspace`, `--overwrite=false` uses atomic non-replacing linking so safe non-colliding sibling transfers can run alongside active jobs, while `[workspace].shared` paths are routed cleanly via `--scope shared`.
+- **Ghost cleanup (`sync`)**: Previously uploaded files/symlinks are removed only when absent locally and still matching their recorded remote snapshot; newly excluded or newly gitignored files still present locally are never deleted remotely.
 - **Type-neutral atomic `pull`**: No `.pt`/`.ckpt` suffix blacklist. `[pull].max_file_mib` and `[pull].exclude` filter auto-pulled `artifacts/` only; `--artifact REL` fetches an exact artifact bypassing filters; `--path REL` recursively fetches workspace or registered shared-dir paths (without artifact size/exclude filtering and without `rsync -k` symlink traversal); publication is atomic.
 - **Active-run workspace guard**: `sync` refuses to overwrite a remote workspace with live running/queued jobs; wait, pass `--no-sync` (`no_sync=true`) when code is unchanged, or isolate modified code via `--workspace <name>` or a separate Git worktree (still sharing project `shared/` dirs).
 
@@ -72,10 +74,12 @@ Managed via `remote-run bind` / `remote-run unbind` (zero modifications to the t
 | `remote-run bind --scope repo\|checkout ...` | `remote_bind` | Create/merge a per-host slot in private XDG binding (`--host`, `--default`, `--add-path`/`--remove-path`, `--replace`) |
 | `remote-run unbind --scope repo\|checkout [--host H]` | `remote_unbind` | Remove entire private XDG binding or only a single `--host` slot |
 | `remote-run config` | `remote_config` | Inspect merged workspace, `host.note`, `bound_hosts` summary, PATH layers, env origins, note, GPUs, sync/pull policies |
-| `remote-run doctor [--all] [--check-cmd ...]` | `remote_doctor` | Strictly read-only check of SSH, tools, compact PATH layers, commands, caller `project_id`, live `resources`, bounded `active_run_details` (with `same_project` and `blocked_by_runs`), and GPU telemetry (`configured_devices`, `locked_by_runs`); `--all` compares all configured hosts concurrently |
+| `remote-run doctor [--all] [--check-cmd ...]` | `remote_doctor` | Strictly read-only check of SSH, tools, compact PATH layers, commands, caller `project_id`, live `resources` (`cpu_count`, `loadavg`, `ram_*`, `swap_total_gib`/`swap_used_gib`, disk, `active_runs`), bounded `active_run_details` (`same_project`, `child_procs`, `blocked_by_runs`), and GPU telemetry (`configured_devices`, `locked_by_runs`); `--all` compares all configured hosts concurrently |
 | `remote-run sync [--dry-run]` | `remote_sync` | Manifest sync with untracked budget guard and ghost cleanup |
+| `remote-run push SRC [DEST]` | `remote_push` | Controlled upload of gitignored or external files/dirs into managed project `shared/` (default) or `workspace` |
+| `remote-run transfer --from-host A --to-host B --path REL` | `remote_transfer` | SHA-256 verified host-to-host transfer via local relay across configured aliases (`--scope workspace\|shared`) |
 | `remote-run exec [-- CMD \| --shell STR]` | `remote_exec` | Sync (optional) and run `argv` xor `shell` (CPU default; `--gpus` opt-in; `--no-gpu` for pure CPU jobs on GPU-bound repos; `--workspace <name>` to isolate modified code while another run is active; ad-hoc uses `--no-project --no-sync` in CLI or omits `repo` + `no_sync=true` in MCP) |
-| `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice (CLI `--until-done` waits in 60s chunks with transient SSH retry; pass `--host` from receipt or `--repo`) |
+| `remote-run status [RUN_ID]` | `remote_status` | List recent runs or inspect status + UTF-8-aligned log slice + verified `child_procs` when running (CLI `--until-done` waits in 60s chunks with transient SSH retry; pass `--host` from receipt or `--repo`) |
 | `remote-run cancel RUN_ID` | `remote_cancel` | Cancel running/queued job and wait for process group termination (pass `--host` from receipt or `--repo`) |
 | `remote-run pull RUN_ID DEST` | `remote_pull` | Atomically pull logs, eligible artifacts, `--artifact`, or `--path` (pass `--host` from receipt or `--repo`) |
 | `remote-run session list\|reset` | `remote_session` | Inspect or reset opt-in persistent shell sessions |

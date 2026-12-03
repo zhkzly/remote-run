@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,22 @@ ROOT_MARKER = ".remote-run-root.json"
 WORKSPACE_MARKER = ".remote-run-workspace.json"
 SYNCED_MANIFEST = ".remote-run-synced.json"
 RUN_MARKER = ".remote-run-job.json"
+PULL_STAGE_MARKER = ".remote-run-pull-stage.json"
+TRANSFER_STAGE_MARKER = ".remote-run-transfer-stage.json"
 CONTROL_ROOT_FILES = {ROOT_MARKER, WORKSPACE_MARKER, SYNCED_MANIFEST, RUN_MARKER}
+
+STREAM_SENTINEL_PREFIX = b"__REMOTE_RUN_STREAM_V2__:"
+FRAME_FILE_START = 1
+FRAME_DATA = 2
+FRAME_FILE_END = 3
+FRAME_STREAM_END = 4
+FRAME_ABORT = 5
+MAX_STREAM_CHUNK = 262144
+MAX_META_FRAME = 1048576
+
+HARD_EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".env", ".env.local"}
+ENV_LOCAL_RE = re.compile(r"^\.env\.[^/]+\.local$")
+_PRIVATE_BINDING_FILE_RE = re.compile(r"^(?:repo|checkout)-[0-9a-f]{64}\.toml(?:\.lock)?$")
 
 TERMINAL = {"completed", "failed", "interrupted", "cancelled"}
 POSIX_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -70,6 +86,41 @@ def posix_env_name(value: object, label: str = "environment variable") -> str:
     if not isinstance(value, str) or not POSIX_ENV_RE.fullmatch(value):
         raise ValueError(f"Invalid {label} name {value!r}; must match [A-Za-z_][A-Za-z0-9_]*")
     return value
+
+
+def is_hard_excluded(
+    rel: str,
+    *,
+    extra_blocked: set[str] = frozenset(),
+    extra_blocked_prefixes: tuple[str, ...] = (),
+) -> bool:
+    norm = rel.strip("/")
+    if not norm:
+        return True
+    if norm in extra_blocked or norm in CONTROL_ROOT_FILES:
+        return True
+    if any(norm == p or norm.startswith(p + "/") for p in extra_blocked_prefixes):
+        return True
+    parts = norm.split("/")
+    if parts[0].startswith(".remote-run-gc-"):
+        return True
+    if norm == ".remote-run.toml":
+        return True
+    for part in parts:
+        if part in HARD_EXCLUDED_COMPONENTS or ENV_LOCAL_RE.fullmatch(part):
+            return True
+    return False
+
+
+def _is_private_remote_run_state(rel: str) -> bool:
+    """Catch private remote-run XDG binding/catalog files anywhere in a repo across XDG contexts."""
+    parts = rel.strip("/").split("/")
+    for i, part in enumerate(parts):
+        if _PRIVATE_BINDING_FILE_RE.fullmatch(part) or (part.startswith(".") and _PRIVATE_BINDING_FILE_RE.fullmatch(part[1:])):
+            return True
+        if part == "remote-run" and i + 1 < len(parts) and parts[i + 1] in ("hosts.toml", "bindings"):
+            return True
+    return False
 
 
 def check_env_map(
@@ -616,7 +667,7 @@ def validate_remote_workdir(root: Path, wdir: Path) -> Path:
             f"Refusing remote workdir {w}: cannot equal or contain remote root {r}. "
             "For ad-hoc host probes, omit remote_dir (runs in <root>/adhoc) and pass absolute paths to your command."
         )
-    for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages"):
+    for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages"):
         if w.is_relative_to(r / reserved) or w.is_relative_to((r / reserved).resolve()):
             raise ValueError(f"Refusing remote workdir {w}: inside reserved control dir {r / reserved}")
     proj_base = r / "projects"
@@ -632,6 +683,28 @@ def validate_remote_workdir(root: Path, wdir: Path) -> Path:
     return w
 
 
+def validate_remote_shared_dir(root: Path, sdir: Path, project_id: str) -> Path:
+    r = validate_remote_root(root)
+    pid = identifier(project_id, "project_id")
+    check_directory_chain(sdir, "Project shared directory", trusted=True)
+    expected = (r / "projects" / pid / "shared").resolve()
+    resolved = sdir.resolve()
+    if resolved != expected:
+        raise ValueError(f"Refusing invalid project shared dir {sdir}: expected {expected}")
+    if sdir.exists() or sdir.is_symlink():
+        try:
+            fd = os.open(sdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise ValueError(f"Unsafe project shared directory {sdir}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != os.geteuid():
+                raise ValueError(f"Project shared directory {sdir} is not owned by current user")
+        finally:
+            os.close(fd)
+    return resolved
+
+
 def validate_locks_dir(root: Path, locks_dir: Path, workdir: Path | None = None) -> None:
     if locks_dir == root / "locks":
         check_directory_chain(locks_dir, "GPU locks directory", trusted=True)
@@ -640,7 +713,7 @@ def validate_locks_dir(root: Path, locks_dir: Path, workdir: Path | None = None)
     path = locks_dir.resolve()
     reserved = (
         root / name
-        for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "adhoc")
+        for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages", "adhoc")
     )
     if root.resolve().is_relative_to(path) or any(path.is_relative_to(d.resolve()) for d in reserved):
         raise ValueError(f"GPU locks directory overlaps remote state: {locks_dir}")
@@ -899,10 +972,12 @@ def query_nvidia_gpus(trusted_path: str, *, include_metrics: bool = False) -> li
     return gpus
 
 
-def _read_meminfo_gib() -> tuple[float | None, float | None]:
-    """Read (ram_total_gib, ram_available_gib) from /proc/meminfo in a single pass."""
+def _read_meminfo_gib() -> tuple[float | None, float | None, float | None, float | None]:
+    """Read (ram_total_gib, ram_available_gib, swap_total_gib, swap_used_gib) from /proc/meminfo."""
     total_gib: float | None = None
     avail_gib: float | None = None
+    swap_total_kb: int | None = None
+    swap_free_kb: int | None = None
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("MemTotal:"):
@@ -913,11 +988,27 @@ def _read_meminfo_gib() -> tuple[float | None, float | None]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     avail_gib = round(int(parts[1]) / (1024 * 1024), 1)
-            if total_gib is not None and avail_gib is not None:
-                break
+            elif line.startswith("SwapTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    swap_total_kb = int(parts[1])
+            elif line.startswith("SwapFree:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    swap_free_kb = int(parts[1])
     except OSError:
         pass
-    return total_gib, avail_gib
+    swap_total_gib: float | None = None
+    swap_used_gib: float | None = None
+    if swap_total_kb is not None:
+        if swap_total_kb == 0:
+            swap_total_gib = 0.0
+            swap_used_gib = 0.0
+        else:
+            swap_total_gib = round(swap_total_kb / (1024 * 1024), 1)
+            if swap_free_kb is not None:
+                swap_used_gib = round(max(0, swap_total_kb - swap_free_kb) / (1024 * 1024), 1)
+    return total_gib, avail_gib, swap_total_gib, swap_used_gib
 
 
 def probe_host_system(root: Path, trusted_path: str) -> dict:
@@ -941,7 +1032,7 @@ def probe_host_system(root: Path, trusted_path: str) -> dict:
     except OSError:
         pass
 
-    ram_gib, _ = _read_meminfo_gib()
+    ram_gib, _, _, _ = _read_meminfo_gib()
 
     pseudo_fs = {
         "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "overlay", "squashfs",
@@ -1105,6 +1196,780 @@ def file_snapshot(directory: int, name: str) -> dict:
     return {"version": version, "sha256": digest}
 
 
+def _open_or_create_dir_nofollow(base: Path, rel_parent: str) -> int:
+    """Open base[/rel_parent] step-by-step with O_NOFOLLOW, creating missing subdirs safely."""
+    cur_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not rel_parent or rel_parent == ".":
+            return cur_fd
+        norm = rel_path(rel_parent, "parent directory")
+        for part in norm.split("/"):
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"Refusing symlink or non-directory component {part!r} under {base}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _check_existing_path_containment(base: Path, rel: str, *, label: str) -> dict | None:
+    """Verify no symlink or type conflict along existing prefix of base/rel; return snapshot if regular file exists."""
+    cur = base
+    parts = PurePosixPath(rel).parts
+    for part in parts[:-1]:
+        cur = cur / part
+        try:
+            st_p = cur.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(st_p.st_mode):
+            raise ValueError(f"Refusing {label}: remote parent path {cur} is a symlink or non-directory")
+    leaf = cur / parts[-1]
+    try:
+        st_l = leaf.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"Refusing {label}: remote target {leaf} is a symlink, directory, or special file")
+    with workspace_file(base, rel) as (d_fd, name):
+        snap = file_snapshot(d_fd, name)
+    return {"size": st_l.st_size, "sha256": snap["sha256"]}
+
+
+def push_prepare(
+    root: Path,
+    payload: dict,
+    *,
+    trusted_path: str,
+) -> dict:
+    target = payload.get("target")
+    if target not in ("shared", "workspace"):
+        raise ValueError(f"Push target must be 'shared' or 'workspace', got {target!r}")
+    dry_run = bool(payload.get("dry_run", False))
+    overwrite = bool(payload.get("overwrite", False))
+    ws_info = payload["workspace"]
+    dest = rel_path(payload["dest"], "dest")
+    shared_dirs = list(payload.get("shared_dirs") or ())
+    create_parents = [rel_path(p, "parent dir") for p in (payload.get("create_parents") or ())]
+    raw_files = [rel_path(r, "push file") for r in (payload.get("files") or ())]
+
+    ensure_root_owned(root, dry_run=dry_run)
+    project_id = ws_info.get("project_id", "")
+    if not project_id:
+        raise ValueError("Controlled push requires a managed project")
+
+    synced_owned: set[str] = set()
+    shared_prefixes: list[str] = []
+    if target == "shared":
+        if not ws_info.get("shared_dir"):
+            raise ValueError("Missing managed shared_dir for push target='shared'")
+        base = validate_remote_shared_dir(
+            root, Path(expand_remote_path(ws_info["shared_dir"], "shared_dir")), project_id,
+        )
+        active_warning = active_runs_for_project(root, project_id, trusted_path)
+        if overwrite and not dry_run and active_warning:
+            raise ValueError(
+                f"Cannot overwrite project shared files while active runs exist: {', '.join(active_warning)}"
+            )
+    else:
+        if not ws_info.get("workdir") or not ws_info.get("workspace_id"):
+            raise ValueError("Missing managed workdir/workspace_id for push target='workspace'")
+        wdir = Path(expand_remote_path(ws_info["workdir"], "workdir"))
+        validate_remote_workdir(root, wdir)
+        check_directory_chain(wdir, "Remote workdir", trusted=True)
+        found = _read_workspace_marker(wdir)
+        if found is None:
+            raise ValueError(f"Managed workspace {wdir} does not exist or is missing ownership marker; sync it first")
+        _validate_workspace_owner(wdir, found, {
+            "project_id": project_id,
+            "workspace_id": ws_info["workspace_id"],
+            "root_commit": ws_info.get("root_commit", ""),
+            "managed": bool(ws_info.get("managed", True)),
+        })
+        if found.get("sync_completed") is not True:
+            raise ValueError(
+                f"Managed workspace {wdir} has not completed a sync (sync_completed=false); run `remote-run sync` first"
+            )
+        active_warning = active_runs_for_workdir(root, str(wdir), trusted_path)
+        if not dry_run and active_warning:
+            raise ValueError(
+                f"Cannot push into workspace used by active runs: {', '.join(active_warning)}. "
+                "Push to shared (`--target shared`) or use an isolated `--workspace`."
+            )
+        synced_owned = set(read_synced_manifest(wdir))
+        reg_shares = _validated_registered_shares(found.get("shared_links", {}), ws_info.get("shared_dir", ""))
+        shared_prefixes = sorted({rel_path(s, "workspace.shared") for s in shared_dirs} | set(reg_shares))
+        base = wdir
+
+    for p in create_parents:
+        if p != dest and not p.startswith(dest + "/") and not dest.startswith(p + "/"):
+            raise ValueError(f"Push parent {p!r} is unrelated to dest {dest!r}")
+        if is_hard_excluded(p) or _is_private_remote_run_state(p):
+            raise ValueError(f"Refusing security-excluded push parent: {p!r}")
+        if target == "workspace":
+            for sp in shared_prefixes:
+                if p == sp or p.startswith(sp + "/") or sp.startswith(p + "/"):
+                    raise ValueError(
+                        f"Refusing push parent inside [workspace].shared mount path {p!r}; use --target shared (target='shared')"
+                    )
+
+    existing_files: dict[str, dict] = {}
+    for rel in raw_files:
+        if rel != dest and not rel.startswith(dest + "/"):
+            raise ValueError(f"Push path {rel!r} escapes dest {dest!r}")
+        if is_hard_excluded(rel) or _is_private_remote_run_state(rel):
+            raise ValueError(f"Refusing security-excluded push path: {rel!r}")
+        if target == "workspace":
+            for sp in shared_prefixes:
+                if rel == sp or rel.startswith(sp + "/") or sp.startswith(rel + "/"):
+                    raise ValueError(
+                        f"Refusing push into [workspace].shared mount path {rel!r}; use --target shared (target='shared')"
+                    )
+            if rel in synced_owned:
+                raise ValueError(
+                    f"Refusing to overwrite synced code file {rel!r}; edit locally and use `remote-run sync`"
+                )
+        if base.is_dir():
+            snap = _check_existing_path_containment(base, rel, label="push")
+            if snap is not None:
+                existing_files[rel] = snap
+
+    create_now = (not dry_run) and (overwrite or not existing_files or not raw_files)
+    if create_now:
+        if target == "shared":
+            base.mkdir(parents=True, exist_ok=True)
+            validate_remote_shared_dir(root, base, project_id)
+        else:
+            validate_remote_workdir(root, base)
+        for p in create_parents:
+            fd = _open_or_create_dir_nofollow(base, p)
+            os.close(fd)
+
+    return {
+        "target": target,
+        "target_dir": str(base),
+        "existing_files": existing_files,
+        "parents_created": create_now,
+        "rsync": remote_rsync_info(trusted_path),
+        "active_runs_warning": active_warning,
+    }
+
+
+def _write_stream_frame(stream, ftype: int, data: bytes) -> None:
+    stream.write(struct.pack("!BI", ftype, len(data)))
+    if data:
+        stream.write(data)
+
+
+def _read_exact(stream, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise ValueError("Unexpected EOF while reading transfer stream frame")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_stream_frame(stream) -> tuple[int, bytes]:
+    header = stream.read(5)
+    if not header:
+        raise ValueError("Unexpected EOF in transfer stream (missing STREAM_END)")
+    if len(header) < 5:
+        header += _read_exact(stream, 5 - len(header))
+    ftype, length = struct.unpack("!BI", header)
+    limit = MAX_STREAM_CHUNK if ftype == FRAME_DATA else MAX_META_FRAME
+    if length > limit:
+        raise ValueError(f"Transfer frame {ftype} size {length} exceeds safety limit {limit}")
+    data = _read_exact(stream, length) if length else b""
+    return ftype, data
+
+
+def _resolve_transfer_base(
+    root: Path,
+    scope: str,
+    ws_info: dict,
+    *,
+    require_existing_workspace: bool,
+    require_synced: bool,
+    create_shared: bool,
+) -> tuple[Path, dict | None, dict[str, str]]:
+    if scope not in ("workspace", "shared"):
+        raise ValueError(f"Transfer scope must be 'workspace' or 'shared', got {scope!r}")
+    project_id = ws_info.get("project_id", "")
+    if not project_id:
+        raise ValueError("Cross-host transfer requires a managed project")
+    if scope == "shared":
+        if not ws_info.get("shared_dir"):
+            raise ValueError("Missing managed shared_dir for scope='shared'")
+        base = validate_remote_shared_dir(
+            root, Path(expand_remote_path(ws_info["shared_dir"], "shared_dir")), project_id,
+        )
+        if create_shared:
+            base.mkdir(parents=True, exist_ok=True)
+        return base, None, {}
+    if not ws_info.get("workdir") or not ws_info.get("workspace_id"):
+        raise ValueError("Missing managed workdir/workspace_id for scope='workspace'")
+    wdir = Path(expand_remote_path(ws_info["workdir"], "workdir"))
+    validate_remote_workdir(root, wdir)
+    if require_existing_workspace or wdir.exists() or wdir.is_symlink():
+        check_directory_chain(wdir, "Remote workdir", trusted=True)
+        found = _read_workspace_marker(wdir)
+        if found is None:
+            raise ValueError(f"Managed workspace {wdir} does not exist or is missing ownership marker; sync it first")
+        _validate_workspace_owner(wdir, found, {
+            "project_id": project_id,
+            "workspace_id": ws_info["workspace_id"],
+            "root_commit": ws_info.get("root_commit", ""),
+            "managed": bool(ws_info.get("managed", True)),
+        })
+        if require_synced and found.get("sync_completed") is not True:
+            raise ValueError(
+                f"Managed workspace {wdir} has not completed a sync (sync_completed=false); run `remote-run sync` first"
+            )
+        reg_shares = _validated_registered_shares(found.get("shared_links", {}), ws_info.get("shared_dir", ""))
+        return wdir, found, reg_shares
+    return wdir, None, {}
+
+
+def _shared_overlap_reason(rel: str, shared_prefixes: list[str]) -> str:
+    for sp in shared_prefixes:
+        if rel == sp or rel.startswith(sp + "/"):
+            return f"Path {rel!r} is under [workspace].shared ({sp!r}); use --scope shared (scope='shared')"
+        if sp.startswith(rel + "/"):
+            return f"Directory {rel!r} contains [workspace].shared mount ({sp!r}); select subpaths or use --scope shared"
+    return ""
+
+
+def _stat_transfer_leaf(base: Path, rel: str, *, include_version: bool = True) -> dict:
+    with workspace_file(base, rel) as (parent_fd, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Transfer path is not a regular file: {rel!r}")
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            ver = file_version(st)
+            if ver != file_version(os.fstat(fd)):
+                raise ValueError(f"File changed while reading transfer metadata: {rel!r}")
+    out = {
+        "rel": rel,
+        "size": st.st_size,
+        "sha256": digest,
+        "mode": stat.S_IMODE(st.st_mode) & 0o755,
+        "mtime_ns": st.st_mtime_ns,
+    }
+    if include_version:
+        out["version"] = ver
+    return out
+
+
+def transfer_inspect(root: Path, payload: dict, *, trusted_path: str) -> dict:
+    scope = payload["scope"]
+    ws_info = payload["workspace"]
+    raw_paths = payload.get("paths") or ()
+    if not raw_paths:
+        raise ValueError("Transfer requires at least one relative path")
+    req_paths = [rel_path(p, "transfer path") for p in raw_paths]
+    shared_dirs = [rel_path(s, "workspace.shared") for s in (payload.get("shared_dirs") or ())]
+
+    ensure_root_owned(root, dry_run=True)
+    base, _, reg_shares = _resolve_transfer_base(
+        root, scope, ws_info, require_existing_workspace=(scope == "workspace"), require_synced=False, create_shared=False,
+    )
+    if not base.is_dir():
+        raise ValueError(f"Source {scope} directory does not exist on host: {base}")
+
+    shared_prefixes = sorted(set(shared_dirs) | set(reg_shares)) if scope == "workspace" else []
+    active_warning = (
+        active_runs_for_workdir(root, str(base), trusted_path)
+        if scope == "workspace"
+        else active_runs_for_project(root, ws_info["project_id"], trusted_path)
+    )
+
+    seen: set[str] = set()
+    files: list[dict] = []
+    for req_rel in req_paths:
+        overlap = _shared_overlap_reason(req_rel, shared_prefixes)
+        if overlap:
+            raise ValueError(overlap)
+        if is_hard_excluded(req_rel) or _is_private_remote_run_state(req_rel):
+            raise ValueError(f"Refusing security-excluded transfer path: {req_rel!r}")
+
+        # Walk req_rel cleanly without following any symlinks.
+        cur_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parts = PurePosixPath(req_rel).parts
+            for part in parts[:-1]:
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                except FileNotFoundError as exc:
+                    raise ValueError(f"Transfer source path does not exist on host: {req_rel!r}") from exc
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"Refusing symlink or non-directory along source path {req_rel!r}") from exc
+                    raise
+                os.close(cur_fd)
+                cur_fd = nxt
+            leaf_name = parts[-1]
+            try:
+                lst = os.stat(leaf_name, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise ValueError(f"Transfer source path does not exist on host: {req_rel!r}") from exc
+            if stat.S_ISLNK(lst.st_mode):
+                raise ValueError(f"Refusing symlink transfer source path: {req_rel!r}")
+            if stat.S_ISREG(lst.st_mode):
+                if req_rel not in seen:
+                    seen.add(req_rel)
+                    files.append(_stat_transfer_leaf(base, req_rel, include_version=True))
+                continue
+            if not stat.S_ISDIR(lst.st_mode):
+                raise ValueError(f"Transfer source path is not a regular file or directory: {req_rel!r}")
+
+            start_fd = os.open(leaf_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        finally:
+            os.close(cur_fd)
+
+        dir_stack: list[tuple[int, str]] = [(start_fd, req_rel)]
+        try:
+            while dir_stack:
+                dfd, drel = dir_stack.pop()
+                sub_dirs: list[tuple[int, str]] = []
+                try:
+                    entries = sorted(os.listdir(dfd))
+                    for entry in entries:
+                        crel = f"{drel}/{entry}"
+                        ov = _shared_overlap_reason(crel, shared_prefixes)
+                        if ov:
+                            raise ValueError(ov)
+                        if is_hard_excluded(crel) or _is_private_remote_run_state(crel):
+                            continue
+                        est = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+                        if stat.S_ISLNK(est.st_mode):
+                            raise ValueError(f"Refusing symlink inside transfer directory: {crel!r}")
+                        if stat.S_ISDIR(est.st_mode):
+                            sfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                            sub_dirs.append((sfd, crel))
+                        elif stat.S_ISREG(est.st_mode) and crel not in seen:
+                            seen.add(crel)
+                            files.append(_stat_transfer_leaf(base, crel, include_version=True))
+                    for item in reversed(sub_dirs):
+                        dir_stack.append(item)
+                except BaseException:
+                    for sfd, _ in sub_dirs:
+                        with suppress(OSError):
+                            os.close(sfd)
+                    raise
+                finally:
+                    os.close(dfd)
+        except BaseException:
+            for rem_fd, _ in dir_stack:
+                with suppress(OSError):
+                    os.close(rem_fd)
+            raise
+
+    if not files:
+        raise ValueError(f"No transferable regular files found under {req_paths!r}")
+    return {
+        "base": str(base),
+        "files": files,
+        "active_runs_warning": active_warning,
+    }
+
+
+def _statvfs_free_bytes(path: Path) -> int | None:
+    check = path if path.exists() else next((p for p in path.parents if p.exists()), None)
+    if check is None:
+        return None
+    try:
+        sv = os.statvfs(check)
+        return sv.f_bavail * sv.f_frsize
+    except OSError:
+        return None
+
+
+def transfer_plan(root: Path, payload: dict, *, trusted_path: str) -> dict:
+    scope = payload["scope"]
+    ws_info = payload["workspace"]
+    overwrite = bool(payload.get("overwrite", False))
+    dry_run = bool(payload.get("dry_run", False))
+    shared_dirs = [rel_path(s, "workspace.shared") for s in (payload.get("shared_dirs") or ())]
+    incoming = list(payload.get("files") or ())
+
+    ensure_root_owned(root, dry_run=dry_run)
+    base, _, reg_shares = _resolve_transfer_base(
+        root, scope, ws_info, require_existing_workspace=(scope == "workspace"), require_synced=(scope == "workspace"),
+        create_shared=(scope == "shared" and not dry_run),
+    )
+
+    active_warning = (
+        active_runs_for_workdir(root, str(base), trusted_path)
+        if scope == "workspace"
+        else active_runs_for_project(root, ws_info["project_id"], trusted_path)
+    )
+    if overwrite and not dry_run and active_warning:
+        raise ValueError(
+            f"Cannot overwrite destination {scope} files while active runs exist: {', '.join(active_warning)}"
+        )
+
+    synced_owned = set(read_synced_manifest(base)) if scope == "workspace" else set()
+    shared_prefixes = sorted(set(shared_dirs) | set(reg_shares)) if scope == "workspace" else []
+
+    needed: list[dict] = []
+    skipped_unchanged: list[str] = []
+    conflicts: list[str] = []
+    hard_blocked: list[dict] = []
+
+    for item in incoming:
+        rel = rel_path(item["rel"], "transfer file")
+        size = int(item["size"])
+        sha = str(item["sha256"])
+        mode = int(item.get("mode", 0o644)) & 0o755
+        mtime_ns = int(item.get("mtime_ns", 0))
+        if is_hard_excluded(rel) or _is_private_remote_run_state(rel) or rel in CONTROL_ROOT_FILES:
+            hard_blocked.append({"rel": rel, "reason": "security_excluded_or_control_file"})
+            continue
+        if scope == "workspace":
+            ov = _shared_overlap_reason(rel, shared_prefixes)
+            if ov:
+                hard_blocked.append({"rel": rel, "reason": ov})
+                continue
+            if rel in synced_owned:
+                hard_blocked.append({"rel": rel, "reason": "synced_code_file"})
+                continue
+
+        if base.is_dir():
+            try:
+                cur = base
+                parts = PurePosixPath(rel).parts
+                existing_snap = None
+                for part in parts[:-1]:
+                    cur = cur / part
+                    try:
+                        stp = cur.lstat()
+                    except FileNotFoundError:
+                        cur = None
+                        break
+                    if not stat.S_ISDIR(stp.st_mode):
+                        raise ValueError("symlink_or_nondir_parent")
+                if cur is not None:
+                    leaf = cur / parts[-1]
+                    try:
+                        stl = leaf.lstat()
+                        if not stat.S_ISREG(stl.st_mode):
+                            raise ValueError("symlink_or_nondir_target")
+                        if stl.st_size == size:
+                            with workspace_file(base, rel) as (d_fd, nm):
+                                snap = file_snapshot(d_fd, nm)
+                            existing_snap = {"size": stl.st_size, "sha256": snap["sha256"]}
+                        else:
+                            existing_snap = {"size": stl.st_size, "sha256": ""}
+                    except FileNotFoundError:
+                        existing_snap = None
+            except ValueError as exc:
+                hard_blocked.append({"rel": rel, "reason": str(exc)})
+                continue
+        else:
+            existing_snap = None
+
+        if existing_snap is not None:
+            if existing_snap["size"] == size and existing_snap["sha256"] == sha:
+                skipped_unchanged.append(rel)
+                continue
+            if not overwrite:
+                conflicts.append(rel)
+                continue
+        needed.append({
+            "rel": rel,
+            "size": size,
+            "sha256": sha,
+            "mode": mode,
+            "mtime_ns": mtime_ns,
+            **({"version": item["version"]} if "version" in item else {}),
+        })
+
+    total_needed_bytes = sum(int(x["size"]) for x in needed)
+    if needed and not hard_blocked and (overwrite or not conflicts):
+        free_bytes = _statvfs_free_bytes(base)
+        if free_bytes is not None and total_needed_bytes > free_bytes:
+            raise ValueError(
+                f"Insufficient disk space on destination host: need {total_needed_bytes} bytes, only {free_bytes} bytes free"
+            )
+    if not dry_run:
+        _cleanup_stale_transfer_stages(root)
+
+    return {
+        "base": str(base),
+        "needed": needed,
+        "skipped_unchanged": skipped_unchanged,
+        "conflicts": conflicts,
+        "hard_blocked": hard_blocked,
+        "total_needed_bytes": total_needed_bytes,
+        "active_runs_warning": active_warning,
+    }
+
+
+def transfer_stream(root: Path, payload: dict) -> None:
+    scope = payload["scope"]
+    ws_info = payload["workspace"]
+    token = identifier(payload["token"], "token")
+    needed = list(payload.get("needed") or ())
+    ensure_root_owned(root, dry_run=True)
+    base, _, _ = _resolve_transfer_base(
+        root, scope, ws_info, require_existing_workspace=(scope == "workspace"), require_synced=False, create_shared=False,
+    )
+
+    out = sys.stdout.buffer
+    out.write(STREAM_SENTINEL_PREFIX + token.encode("ascii") + b"\n")
+    out.flush()
+    files_sent = 0
+    total_bytes = 0
+    try:
+        for item in needed:
+            rel = rel_path(item["rel"], "transfer file")
+            if is_hard_excluded(rel) or _is_private_remote_run_state(rel):
+                raise ValueError(f"Refusing security-excluded transfer file: {rel!r}")
+            expected_size = int(item["size"])
+            expected_sha = str(item["sha256"])
+            expected_ver = item.get("version")
+            mode = int(item.get("mode", 0o644)) & 0o755
+            mtime_ns = int(item.get("mtime_ns", 0))
+
+            with workspace_file(base, rel) as (parent_fd, name):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as fobj:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Transfer file is not a regular file: {rel!r}")
+                    if st.st_size != expected_size:
+                        raise ValueError(f"Source file {rel!r} size changed before streaming")
+                    if expected_ver is not None and file_version(st) != expected_ver:
+                        raise ValueError(f"Source file {rel!r} changed before streaming")
+
+                    start_meta = json.dumps({
+                        "rel": rel, "size": expected_size, "mode": mode,
+                        "mtime_ns": mtime_ns, "sha256": expected_sha,
+                    }, allow_nan=False).encode("utf-8")
+                    _write_stream_frame(out, FRAME_FILE_START, start_meta)
+
+                    hasher = hashlib.sha256()
+                    sent = 0
+                    while True:
+                        chunk = fobj.read(MAX_STREAM_CHUNK)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        sent += len(chunk)
+                        _write_stream_frame(out, FRAME_DATA, chunk)
+
+                    if sent != expected_size or hasher.hexdigest() != expected_sha or (
+                        expected_ver is not None and file_version(os.fstat(fd)) != expected_ver
+                    ):
+                        raise ValueError(f"Source file {rel!r} mutated mid-stream")
+
+                    end_meta = json.dumps({
+                        "rel": rel, "bytes_sent": sent, "sha256": expected_sha,
+                    }, allow_nan=False).encode("utf-8")
+                    _write_stream_frame(out, FRAME_FILE_END, end_meta)
+                    files_sent += 1
+                    total_bytes += sent
+
+        stream_end = json.dumps({
+            "token": token, "files_sent": files_sent, "total_bytes": total_bytes,
+        }, allow_nan=False).encode("utf-8")
+        _write_stream_frame(out, FRAME_STREAM_END, stream_end)
+        out.flush()
+    except Exception as exc:
+        with suppress(OSError):
+            _write_stream_frame(out, FRAME_ABORT, json.dumps({"error": str(exc)}, allow_nan=False).encode("utf-8"))
+            out.flush()
+        raise
+
+
+def transfer_receive(root: Path, payload: dict, *, trusted_path: str) -> dict:
+    scope = payload["scope"]
+    ws_info = payload["workspace"]
+    token = identifier(payload["token"], "token")
+    overwrite = bool(payload.get("overwrite", False))
+    shared_dirs = [rel_path(s, "workspace.shared") for s in (payload.get("shared_dirs") or ())]
+    needed = list(payload.get("needed") or ())
+    needed_map: dict[str, dict] = {}
+    for item in needed:
+        rel = rel_path(item["rel"], "transfer file")
+        needed_map[rel] = {
+            "size": int(item["size"]),
+            "sha256": str(item["sha256"]),
+            "mode": int(item.get("mode", 0o644)) & 0o755,
+            "mtime_ns": int(item.get("mtime_ns", 0)),
+        }
+
+    ensure_root_owned(root, dry_run=False)
+    base, _, reg_shares = _resolve_transfer_base(
+        root, scope, ws_info, require_existing_workspace=(scope == "workspace"), require_synced=(scope == "workspace"),
+        create_shared=(scope == "shared"),
+    )
+    active_warning = (
+        active_runs_for_workdir(root, str(base), trusted_path)
+        if scope == "workspace"
+        else active_runs_for_project(root, ws_info["project_id"], trusted_path)
+    )
+    if overwrite and active_warning:
+        raise ValueError(
+            f"Cannot overwrite destination {scope} files while active runs exist: {', '.join(active_warning)}"
+        )
+
+    synced_owned = set(read_synced_manifest(base)) if scope == "workspace" else set()
+    shared_prefixes = sorted(set(shared_dirs) | set(reg_shares)) if scope == "workspace" else []
+    for rel in needed_map:
+        if is_hard_excluded(rel) or _is_private_remote_run_state(rel) or rel in CONTROL_ROOT_FILES:
+            raise ValueError(f"Refusing security-excluded transfer target: {rel!r}")
+        if scope == "workspace":
+            ov = _shared_overlap_reason(rel, shared_prefixes)
+            if ov:
+                raise ValueError(ov)
+            if rel in synced_owned:
+                raise ValueError(f"Refusing overwrite of synced code file: {rel!r}")
+
+    stage_root = root / "transfer-stages"
+    private_directory(stage_root)
+    _cleanup_stale_transfer_stages(root)
+    xfer_id = f"xfer-{uuid4().hex[:12]}"
+    stage_dir = stage_root / xfer_id
+    stage_dir.mkdir(mode=0o700)
+    write_json(stage_dir / TRANSFER_STAGE_MARKER, {"schema_version": SCHEMA_VERSION, "transfer_id": xfer_id})
+
+    inp = sys.stdin.buffer
+    expected_sentinel = STREAM_SENTINEL_PREFIX + token.encode("ascii") + b"\n"
+    line = inp.readline(len(expected_sentinel) + 128)
+    if line != expected_sentinel:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise ValueError(f"Transfer stream sentinel mismatch on receiver (got {line[:80]!r})")
+
+    if os.lstat(stage_dir).st_dev != os.lstat(base).st_dev:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise ValueError(f"Destination {base} is not on same filesystem as {stage_dir}; cannot publish atomically")
+
+    seen_done: set[str] = set()
+    total_bytes = 0
+    stage_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while True:
+            ftype, data = _read_stream_frame(inp)
+            if ftype == FRAME_ABORT:
+                msg = json.loads(data.decode("utf-8")).get("error", "aborted") if data else "aborted"
+                raise RuntimeError(f"Remote sender aborted transfer: {msg}")
+            if ftype == FRAME_STREAM_END:
+                end_info = json.loads(data.decode("utf-8"))
+                if end_info.get("token") != token:
+                    raise ValueError("Transfer stream token mismatch on STREAM_END")
+                break
+            if ftype != FRAME_FILE_START:
+                raise ValueError(f"Unexpected transfer frame type {ftype}; expected FILE_START")
+
+            fmeta = json.loads(data.decode("utf-8"))
+            rel = rel_path(fmeta.get("rel"), "transfer file")
+            if rel not in needed_map:
+                raise ValueError(f"Unauthorized transfer file path received: {rel!r}")
+            if rel in seen_done:
+                raise ValueError(f"Duplicate transfer file received: {rel!r}")
+            exp = needed_map[rel]
+            if int(fmeta.get("size", -1)) != exp["size"] or str(fmeta.get("sha256", "")) != exp["sha256"]:
+                raise ValueError(f"Metadata mismatch on FILE_START for {rel!r}")
+
+            part_name = "part.tmp"
+            hasher = hashlib.sha256()
+            received = 0
+            wfd = os.open(part_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode=0o600, dir_fd=stage_fd)
+            try:
+                with os.fdopen(wfd, "wb") as wstream:
+                    while True:
+                        df_type, df_data = _read_stream_frame(inp)
+                        if df_type == FRAME_ABORT:
+                            msg = json.loads(df_data.decode("utf-8")).get("error", "aborted") if df_data else "aborted"
+                            raise RuntimeError(f"Remote sender aborted transfer mid-file ({rel}): {msg}")
+                        if df_type == FRAME_FILE_END:
+                            end_meta = json.loads(df_data.decode("utf-8"))
+                            if end_meta.get("rel") != rel:
+                                raise ValueError(f"Mismatched FILE_END for {rel!r}")
+                            break
+                        if df_type != FRAME_DATA:
+                            raise ValueError(f"Unexpected frame {df_type} inside file stream for {rel!r}")
+                        received += len(df_data)
+                        if received > exp["size"]:
+                            raise ValueError(f"Received bytes exceed planned size for {rel!r}")
+                        hasher.update(df_data)
+                        wstream.write(df_data)
+            except BaseException:
+                with suppress(OSError):
+                    os.unlink(part_name, dir_fd=stage_fd)
+                raise
+
+            if received != exp["size"] or hasher.hexdigest() != exp["sha256"]:
+                with suppress(OSError):
+                    os.unlink(part_name, dir_fd=stage_fd)
+                raise ValueError(f"Transfer verification failed for {rel!r} (size/sha256 mismatch)")
+
+            part_path = stage_dir / part_name
+            with suppress(OSError):
+                os.chmod(part_path, exp["mode"])
+                if exp["mtime_ns"] > 0:
+                    os.utime(part_path, ns=(exp["mtime_ns"], exp["mtime_ns"]))
+
+            posix_rel = PurePosixPath(rel)
+            parent_rel = posix_rel.parent.as_posix()
+            parent_rel = "" if parent_rel == "." else parent_rel
+            leaf = posix_rel.name
+            parent_fd = _open_or_create_dir_nofollow(base, parent_rel)
+            try:
+                if not overwrite:
+                    try:
+                        os.link(part_name, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                    except FileExistsError as exc:
+                        raise ValueError(
+                            f"Refusing overwrite of concurrently created file {rel!r} while overwrite=False"
+                        ) from exc
+                    os.unlink(part_name, dir_fd=stage_fd)
+                else:
+                    try:
+                        lst = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(lst.st_mode):
+                            raise ValueError(f"Refusing overwrite of symlink or non-regular target {rel!r}")
+                    except FileNotFoundError:
+                        pass
+                    os.replace(part_name, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+
+            seen_done.add(rel)
+            total_bytes += received
+
+        if len(seen_done) != len(needed_map):
+            missing = sorted(set(needed_map) - seen_done)[:5]
+            raise ValueError(f"Incomplete transfer stream; missing file(s): {', '.join(missing)}")
+    finally:
+        with suppress(OSError):
+            os.close(stage_fd)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return {
+        "base": str(base),
+        "transferred_files": sorted(seen_done),
+        "transferred_bytes": total_bytes,
+    }
+
+
 def remove_verified_file(directory: int, name: str, expected: dict, path: Path) -> bool:
     holding = ".remote-run-gc-" + uuid4().hex
     os.mkdir(holding, mode=0o700, dir_fd=directory)
@@ -1155,6 +2020,36 @@ def active_runs_for_workdir(root: Path, workdir: str, trusted_path: str) -> list
             continue
         other = Path(st["workdir"]).resolve()
         if st["status"] not in TERMINAL and (other.is_relative_to(target) or target.is_relative_to(other)):
+            active.append(st["run_id"])
+    return active
+
+
+def active_runs_for_project(root: Path, project_id: str, trusted_path: str) -> list[str]:
+    if not project_id:
+        return []
+    runs_dir = root / "runs"
+    if not private_directory(runs_dir, create=False):
+        return []
+    active: list[str] = []
+    for child in runs_dir.iterdir():
+        if child.name.startswith(".pending-") or child.is_symlink() or not child.is_dir():
+            continue
+        st_p = child / "state.json"
+        req_p = child / "request.json"
+        if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
+            continue
+        try:
+            raw_st = read_json(st_p)
+            raw_status = raw_st.get("status") if isinstance(raw_st, dict) else None
+            if not isinstance(raw_status, str) or raw_status in TERMINAL:
+                continue
+            raw_req = read_json(req_p)
+            if not isinstance(raw_req, dict) or raw_req.get("project_id") != project_id:
+                continue
+            st = state_of(child, root, trusted_path, include_blockers=False)
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+        if st["status"] not in TERMINAL:
             active.append(st["run_id"])
     return active
 
@@ -1324,11 +2219,14 @@ def prepare_remote_workspace(
                     )
 
     desired_shares: dict[str, str] = {}
+    if sdir_raw and managed:
+        validate_remote_shared_dir(root, Path(sdir_raw), ws_info["project_id"])
+        if for_sync and not dry_run:
+            Path(sdir_raw).mkdir(parents=True, exist_ok=True)
     if shared_dirs:
         if not sdir_raw:
             raise ValueError("Cannot mount project shared directories without a managed shared_dir")
-        sdir = Path(sdir_raw)
-        check_directory_chain(sdir, "Project shared directory", trusted=True)
+        sdir = validate_remote_shared_dir(root, Path(sdir_raw), ws_info["project_id"]) if managed else Path(sdir_raw)
         # Validate all shared_dirs upfront before any mutation (prevents partial mounts).
         planned: list[tuple[str, Path, Path]] = []
         for name in shared_dirs:
@@ -1589,6 +2487,67 @@ def _next_unheld_lock_key(req: dict, state: dict | None = None) -> str | None:
     return None
 
 
+def _is_proc_entry_live(entry: Path, fields: list[str]) -> bool:
+    """Return True if process entry is non-zombie or has a live sibling thread in /proc/<pid>/task."""
+    if fields[0] not in ("Z", "X", "x"):
+        return True
+    task_dir = entry / "task"
+    if task_dir.is_dir():
+        for tid_entry in task_dir.iterdir():
+            if not tid_entry.name.isdigit():
+                continue
+            try:
+                t_fields = _read_proc_stat_fields(tid_entry / "stat")
+                if t_fields and t_fields[0] not in ("Z", "X", "x"):
+                    return True
+            except (OSError, IndexError, UnicodeError):
+                continue
+    return False
+
+
+def _count_pgid_procs(pgids: set[int]) -> dict[int, int]:
+    """Single /proc pass counting live non-zombie processes for verified PGIDs."""
+    if not pgids:
+        return {}
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return {}
+    targets = {str(pg): pg for pg in pgids if type(pg) is int and pg > 0}
+    if not targets:
+        return {}
+    counts: dict[int, int] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = _read_proc_stat_fields(entry / "stat")
+            if len(fields) < 3:
+                continue
+            pg = targets.get(fields[2])
+            if pg is None:
+                continue
+            if _is_proc_entry_live(entry, fields):
+                counts[pg] = counts.get(pg, 0) + 1
+        except (OSError, IndexError, UnicodeError):
+            continue
+    return counts
+
+
+def _verified_running_pgid(state: dict) -> int | None:
+    if state.get("status") != "running":
+        return None
+    pgid = state.get("child_pgid")
+    if type(pgid) is not int or pgid <= 0:
+        return None
+    if owns_process(pgid, state.get("child_identity"), group=True):
+        return pgid
+    return None
+
+
 def _project_run_summary_row(
     *,
     run_id: str,
@@ -1735,6 +2694,7 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
             "gpu_intent": bool(held_locks or waiting or gpus or req_lock_keys),
             "locks_dir": run_locks_dir,
             "next_key": next_key,
+            "pgid": _verified_running_pgid(st),
             "sub_sort": (sub_dt is None, sub_dt.timestamp() if sub_dt is not None else 0.0),
         })
 
@@ -1756,11 +2716,21 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
             rec["run_id"],
         )
     )
+    top_records = records[:limit]
+    target_pgids = {rec["pgid"] for rec in top_records if rec["pgid"] is not None}
+    if target_pgids:
+        pgid_counts = _count_pgid_procs(target_pgids)
+        for rec in top_records:
+            pg = rec["pgid"]
+            if pg is not None:
+                cnt = pgid_counts.get(pg, 0)
+                if cnt > 0:
+                    rec["row"]["child_procs"] = cnt
     return {
         "active_runs": active_runs,
         "by_lock": by_lock,
         "active_gpu_runs": active_gpu_runs,
-        "active_run_details": [rec["row"] for rec in records[:limit]],
+        "active_run_details": [rec["row"] for rec in top_records],
         "active_runs_truncated": len(records) > limit,
     }
 
@@ -1771,14 +2741,14 @@ def count_active_runs(root: Path) -> int:
 
 
 def probe_live_resources(root: Path, *, active_runs: int | None = None) -> dict:
-    """Pure read-only live CPU, RAM, root disk, and active-run snapshot (<1ms, stdlib only)."""
+    """Pure read-only live CPU, RAM, swap, root disk, and active-run snapshot (<1ms, stdlib only)."""
     loadavg: list[float] | None = None
     try:
         loadavg = [round(x, 2) for x in os.getloadavg()]
     except (OSError, AttributeError):
         pass
 
-    ram_total_gib, ram_available_gib = _read_meminfo_gib()
+    ram_total_gib, ram_available_gib, swap_total_gib, swap_used_gib = _read_meminfo_gib()
 
     disk_total_gib: float | None = None
     disk_free_gib: float | None = None
@@ -1799,6 +2769,8 @@ def probe_live_resources(root: Path, *, active_runs: int | None = None) -> dict:
         "loadavg": loadavg,
         "ram_total_gib": ram_total_gib,
         "ram_available_gib": ram_available_gib,
+        "swap_total_gib": swap_total_gib,
+        "swap_used_gib": swap_used_gib,
         "root_disk_total_gib": disk_total_gib,
         "root_disk_free_gib": disk_free_gib,
         "active_runs": count_active_runs(root) if active_runs is None else active_runs,
@@ -1911,7 +2883,14 @@ def _attach_blocker_info(root: Path, job: Path, req: dict, out: dict) -> None:
                 out["blocked_by_details"] = details
 
 
-def state_of(job: Path, root: Path, trusted_path: str, *, include_blockers: bool = True) -> dict:
+def state_of(
+    job: Path,
+    root: Path,
+    trusted_path: str,
+    *,
+    include_blockers: bool = True,
+    include_child_procs: bool = False,
+) -> dict:
     state_path = job / "state.json"
     request_path = job / "request.json"
     if job.is_symlink() or state_path.is_symlink() or request_path.is_symlink():
@@ -1973,6 +2952,12 @@ def state_of(job: Path, root: Path, trusted_path: str, *, include_blockers: bool
         out["queued_sec"] = queued_sec
     if include_blockers:
         _attach_blocker_info(root, job, req, out)
+    if include_child_procs:
+        pgid = _verified_running_pgid(out)
+        if pgid is not None:
+            cnt = _count_pgid_procs({pgid}).get(pgid, 0)
+            if cnt > 0:
+                out["child_procs"] = cnt
     return out
 
 
@@ -1991,13 +2976,13 @@ def wait_job_terminal(
 ) -> dict:
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
-    state = state_of(job, root, trusted_path, include_blockers=False)
+    state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
     while state["status"] not in TERMINAL and time.monotonic() < deadline:
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
         interval = 0.15 if wake_on_output else 0.5
         time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
-        state = state_of(job, root, trusted_path, include_blockers=False)
+        state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
     if state.get("status") == "queued" and state.get("waiting_for_lock"):
         req_p = job / "request.json"
         if not req_p.is_symlink() and req_p.is_file():
@@ -2007,6 +2992,12 @@ def wait_job_terminal(
                     _attach_blocker_info(root, job, raw_req, state)
             except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
                 pass
+    elif state.get("status") == "running":
+        pgid = _verified_running_pgid(state)
+        if pgid is not None:
+            cnt = _count_pgid_procs({pgid}).get(pgid, 0)
+            if cnt > 0:
+                state["child_procs"] = cnt
     if include_log:
         state["log"] = read_log_slice(
             log_path,
@@ -2126,6 +3117,11 @@ def remote_submit(
             raise ValueError(
                 f"Managed workspace {workdir} has not completed a sync (sync_completed=false); run `remote-run sync` first"
             )
+    if req_to_save.get("shared_dir") and req_to_save.get("project_id"):
+        sdir = validate_remote_shared_dir(
+            root, Path(remote_path(req_to_save["shared_dir"], "shared_dir")), req_to_save["project_id"],
+        )
+        sdir.mkdir(parents=True, exist_ok=True)
     if req_to_save["locks_dir"]:
         validate_locks_dir(root, Path(req_to_save["locks_dir"]), workdir)
 
@@ -2190,21 +3186,8 @@ def _has_other_pgid_members(pgid: int, exclude_pid: int) -> bool:
             # fields[0] is state ('Z' = zombie, 'X'/'x' = dead), fields[2] is pgrp
             if len(fields) < 3 or fields[2] != target:
                 continue
-            if fields[0] not in ("Z", "X", "x"):
+            if _is_proc_entry_live(entry, fields):
                 return True
-            # Multi-threaded process whose thread-group leader exited into zombie state while
-            # sibling threads in /proc/<pid>/task/* are still alive!
-            task_dir = entry / "task"
-            if task_dir.is_dir():
-                for tid_entry in task_dir.iterdir():
-                    if not tid_entry.name.isdigit():
-                        continue
-                    try:
-                        t_fields = _read_proc_stat_fields(tid_entry / "stat")
-                        if t_fields and t_fields[0] not in ("Z", "X", "x"):
-                            return True
-                    except (OSError, IndexError, UnicodeError):
-                        continue
         except (OSError, IndexError, UnicodeError):
             continue
     return False
@@ -2376,7 +3359,7 @@ def eligible_pull_files(
 
         remote_controls = [
             (remote_root / name).resolve()
-            for name in ("runs", "sessions", "locks", "retired-runs", "workspace-locks", "pull-stages", "submit.lock", ROOT_MARKER)
+            for name in ("runs", "sessions", "locks", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
         ] if remote_root else []
         if locks_dir is not None:
             remote_controls.append(locks_dir.resolve())
@@ -2769,6 +3752,13 @@ def worker(root: Path, job: Path) -> None:
             env["REMOTE_RUN_HOST"] = request["host"]
             env["REMOTE_RUN_WORKSPACE"] = str(workdir)
             env["REMOTE_RUN_ARTIFACTS"] = str(job / "artifacts")
+            if request.get("shared_dir") and request.get("project_id"):
+                sdir_w = validate_remote_shared_dir(
+                    root, Path(expand_remote_path(request["shared_dir"], "shared_dir")), request["project_id"],
+                )
+                sdir_w.mkdir(parents=True, exist_ok=True)
+                validate_remote_shared_dir(root, sdir_w, request["project_id"])
+                env["REMOTE_RUN_SHARED"] = str(sdir_w)
             if gpu_managed:
                 if request.get("gpu_uuids"):
                     env["CUDA_VISIBLE_DEVICES"] = ",".join(request["gpu_uuids"])
@@ -2959,36 +3949,48 @@ def _stage_pinned_regular_file(src_root: Path, rel: str, dst_root: Path, *, max_
                 os.utime(dst, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-PULL_STAGE_MARKER = ".remote-run-pull-stage.json"
-
-
-def _is_owned_pull_stage(child: Path) -> bool:
-    if not child.name.startswith("stage-"):
+def _is_owned_stage_dir(child: Path, *, prefix: str, marker_name: str, key: str) -> bool:
+    if not child.name.startswith(prefix):
         return False
     try:
         st = child.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
             return False
-        mp = child / PULL_STAGE_MARKER
+        mp = child / marker_name
         mst = mp.lstat()
         if not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.geteuid() or mst.st_mode & 0o022 or mst.st_nlink != 1:
             return False
-        return read_json(mp) == {"schema_version": SCHEMA_VERSION, "stage_id": child.name}
+        return read_json(mp) == {"schema_version": SCHEMA_VERSION, key: child.name}
     except (ValueError, OSError):
         return False
 
 
-def _cleanup_stale_pull_stages(root: Path, max_age_sec: float = 3600.0) -> None:
-    stage_root = root / "pull-stages"
+def _cleanup_stale_stages(stage_root: Path, *, prefix: str, marker_name: str, key: str, max_age_sec: float = 3600.0) -> None:
     if not stage_root.is_dir() or stage_root.is_symlink():
         return
     cutoff = time.time() - max_age_sec
     for child in list(stage_root.iterdir()):
-        if not _is_owned_pull_stage(child):
+        if not _is_owned_stage_dir(child, prefix=prefix, marker_name=marker_name, key=key):
             continue
         with suppress(OSError):
             if child.lstat().st_mtime < cutoff:
                 shutil.rmtree(child)
+
+
+def _is_owned_pull_stage(child: Path) -> bool:
+    return _is_owned_stage_dir(child, prefix="stage-", marker_name=PULL_STAGE_MARKER, key="stage_id")
+
+
+def _cleanup_stale_pull_stages(root: Path, max_age_sec: float = 3600.0) -> None:
+    _cleanup_stale_stages(
+        root / "pull-stages", prefix="stage-", marker_name=PULL_STAGE_MARKER, key="stage_id", max_age_sec=max_age_sec,
+    )
+
+
+def _cleanup_stale_transfer_stages(root: Path, max_age_sec: float = 3600.0) -> None:
+    _cleanup_stale_stages(
+        root / "transfer-stages", prefix="xfer-", marker_name=TRANSFER_STAGE_MARKER, key="transfer_id", max_age_sec=max_age_sec,
+    )
 
 
 def _create_pull_stage(
@@ -3062,8 +4064,16 @@ def control(payload: dict) -> dict | None:
 
     if action == "workspace_lease":
         ensure_root_owned(root)
-        wdir = Path(expand_remote_path(payload["workdir"], "workdir")).resolve()
-        validate_remote_workdir(root, wdir)
+        lease_target = payload.get("lease_target", "workspace")
+        if lease_target == "shared":
+            wdir = validate_remote_shared_dir(
+                root, Path(expand_remote_path(payload["workdir"], "shared_dir")), payload.get("project_id", ""),
+            )
+        elif lease_target == "workspace":
+            wdir = Path(expand_remote_path(payload["workdir"], "workdir")).resolve()
+            validate_remote_workdir(root, wdir)
+        else:
+            raise ValueError(f"Unsupported lease_target: {lease_target!r}")
         lock_dir = root / "workspace-locks"
         private_directory(lock_dir)
         with ExitStack() as held:
@@ -3076,10 +4086,10 @@ def control(payload: dict) -> dict | None:
                         fcntl.flock(lock, mode | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
-                        if select.select([sys.stdin], [], [], 0.1)[0]:
+                        if select.select([sys.stdin.buffer], [], [], 0.1)[0]:
                             return None
             print(reply_line({"locked": True}), flush=True)
-            sys.stdin.read(1)
+            sys.stdin.buffer.read(1)
         return None
 
     if action == "probe_init":
@@ -3248,10 +4258,26 @@ def control(payload: dict) -> dict | None:
             trusted_path, verbose=bool(payload.get("verbose", False)),
         )
 
-    read_only = action in ("status", "list") or (action == "session" and payload.get("subaction") == "list")
+    read_only = (
+        action in ("status", "list", "transfer_inspect", "transfer_stream")
+        or (action == "session" and payload.get("subaction") == "list")
+        or (action in ("push_prepare", "transfer_plan") and bool(payload.get("dry_run", False)))
+    )
     ensure_root_owned(root, dry_run=read_only)
-    for control_dir in ("runs", "locks", "sessions", "workspace-locks", "pull-stages"):
+    for control_dir in ("runs", "locks", "sessions", "workspace-locks", "pull-stages", "transfer-stages"):
         private_directory(root / control_dir, create=False)
+
+    if action == "push_prepare":
+        return push_prepare(root, payload, trusted_path=trusted_path)
+    if action == "transfer_inspect":
+        return transfer_inspect(root, payload, trusted_path=trusted_path)
+    if action == "transfer_plan":
+        return transfer_plan(root, payload, trusted_path=trusted_path)
+    if action == "transfer_stream":
+        transfer_stream(root, payload)
+        return None
+    if action == "transfer_receive":
+        return transfer_receive(root, payload, trusted_path=trusted_path)
 
     if action == "pull_cleanup":
         return _remove_pull_stage(root, payload["stage_id"])
@@ -3381,7 +4407,17 @@ def control(payload: dict) -> dict | None:
                     if len(items) >= limit:
                         break
             items.sort(key=lambda r: r.get("submitted_at", ""), reverse=True)
-            return {"runs": items[:limit]}
+            shown = items[:limit]
+            list_pgids = {pg for r in shown if (pg := _verified_running_pgid(r)) is not None}
+            if list_pgids:
+                pgid_counts = _count_pgid_procs(list_pgids)
+                for r in shown:
+                    pg = _verified_running_pgid(r)
+                    if pg is not None:
+                        cnt = pgid_counts.get(pg, 0)
+                        if cnt > 0:
+                            r["child_procs"] = cnt
+            return {"runs": shown}
 
         job = root / "runs" / identifier(payload["run_id"], "run_id")
         if action == "cancel":
@@ -3445,7 +4481,7 @@ def control(payload: dict) -> dict | None:
 if "PAYLOAD" in globals():
     try:
         response = control(PAYLOAD)
-        if PAYLOAD.get("action") != "workspace_lease":
+        if PAYLOAD.get("action") not in ("workspace_lease", "transfer_stream"):
             print(reply_line(response), flush=True)
     except (ValueError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired) as error:
         print(f"remote-run: {error}", file=sys.stderr)

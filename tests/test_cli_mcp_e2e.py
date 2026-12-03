@@ -33,6 +33,63 @@ def git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def install_fake_ssh_tmux(fake_bin: Path, remote_cwd: Path, tmux_state: Path) -> None:
+    remote_cwd.mkdir(parents=True, exist_ok=True)
+    tmux_state.mkdir(parents=True, exist_ok=True)
+    make_exec(
+        fake_bin / "ssh",
+        f"#!/usr/bin/env python3\n"
+        f"import os, subprocess, sys\n"
+        f"args = sys.argv[1:]\n"
+        f"i = 0\n"
+        f"while i < len(args):\n"
+        f"    a = args[i]\n"
+        f"    if a in ('-o', '-p', '-l', '-i'):\n"
+        f"        i += 2\n"
+        f"    elif a.startswith('-'):\n"
+        f"        i += 1\n"
+        f"    else:\n"
+        f"        break\n"
+        f"remote_cmd = ' '.join(args[i+1:])\n"
+        f"env = dict(os.environ)\n"
+        f"env.pop('PYTHONPATH', None)\n"
+        f"p = subprocess.run(['/bin/sh', '-c', remote_cmd], cwd={str(remote_cwd)!r}, env=env)\n"
+        f"sys.exit(p.returncode)\n",
+    )
+    make_exec(
+        fake_bin / "tmux",
+        f"#!/usr/bin/env python3\n"
+        f"import os, pathlib, subprocess, sys\n"
+        f"args = sys.argv[1:]\n"
+        f"state = pathlib.Path({str(tmux_state)!r})\n"
+        f"if args[:1] == ['new-session']:\n"
+        f"    sess = args[args.index('-s') + 1]\n"
+        f"    cwd = args[args.index('-c') + 1]\n"
+        f"    cmd = args[args.index('--') + 1:]\n"
+        f"    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+        f"    (state / sess).write_text(str(p.pid))\n"
+        f"    sys.exit(0)\n"
+        f"if args[:1] == ['has-session']:\n"
+        f"    sess = args[args.index('-t') + 1].lstrip('=')\n"
+        f"    pf = state / sess\n"
+        f"    if not pf.is_file(): sys.exit(1)\n"
+        f"    try:\n"
+        f"        os.kill(int(pf.read_text().strip()), 0)\n"
+        f"        sys.exit(0)\n"
+        f"    except OSError:\n"
+        f"        sys.exit(1)\n"
+        f"if args[:1] == ['list-sessions']:\n"
+        f"    for f in state.iterdir():\n"
+        f"        try:\n"
+        f"            os.kill(int(f.read_text().strip()), 0)\n"
+        f"            print(f.name)\n"
+        f"        except OSError:\n"
+        f"            pass\n"
+        f"    sys.exit(0)\n"
+        f"sys.exit(0)\n",
+    )
+
+
 class CliMcpAndE2ETests(unittest.TestCase):
     def test_bin_launchers_and_mcp_protocol_schemas(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +149,12 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertNotIn("check_imports", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertNotIn("check_cuda", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertIn("oneOf", tools["remote_exec"]["inputSchema"])
+            self.assertEqual(tools["remote_push"]["inputSchema"]["required"], ["repo", "source"])
+            self.assertFalse(tools["remote_push"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools["remote_push"]["annotations"]["destructiveHint"])
+            self.assertEqual(tools["remote_transfer"]["inputSchema"]["required"], ["repo", "from_host", "to_host", "paths"])
+            self.assertFalse(tools["remote_transfer"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools["remote_transfer"]["annotations"]["destructiveHint"])
 
             self.assertFalse(responses[3]["result"]["isError"])
             self.assertTrue(responses[3]["result"]["structuredContent"]["configured"])
@@ -138,66 +201,8 @@ class CliMcpAndE2ETests(unittest.TestCase):
             repo = t / "demo_repo"
             pull_dest = t / "pulled_out"
 
-            # Fake SSH shim: executes the remote command locally with an isolated clean working dir,
-            # proving ONLY the shipped remote_worker.py source is needed on the remote side!
-            remote_cwd = t / "remote_empty_cwd"
-            remote_cwd.mkdir()
-            make_exec(
-                fake_bin / "ssh",
-                f"#!/usr/bin/env python3\n"
-                f"import os, subprocess, sys\n"
-                f"args = sys.argv[1:]\n"
-                f"i = 0\n"
-                f"while i < len(args):\n"
-                f"    a = args[i]\n"
-                f"    if a in ('-o', '-p', '-l', '-i'):\n"
-                f"        i += 2\n"
-                f"    elif a.startswith('-'):\n"
-                f"        i += 1\n"
-                f"    else:\n"
-                f"        break\n"
-                f"# args[i] is host, args[i+1:] is remote command\n"
-                f"remote_cmd = ' '.join(args[i+1:])\n"
-                f"env = dict(os.environ)\n"
-                f"env.pop('PYTHONPATH', None)\n"
-                f"p = subprocess.run(['/bin/sh', '-c', remote_cmd], cwd={str(remote_cwd)!r}, env=env)\n"
-                f"sys.exit(p.returncode)\n",
-            )
-            # Fake tmux shim: runs detached command in background using setsid-like start_new_session.
-            tmux_state = t / "tmux_pids"
-            tmux_state.mkdir()
-            make_exec(
-                fake_bin / "tmux",
-                f"#!/usr/bin/env python3\n"
-                f"import os, pathlib, subprocess, sys\n"
-                f"args = sys.argv[1:]\n"
-                f"state = pathlib.Path({str(tmux_state)!r})\n"
-                f"if args[:1] == ['new-session']:\n"
-                f"    sess = args[args.index('-s') + 1]\n"
-                f"    cwd = args[args.index('-c') + 1]\n"
-                f"    cmd = args[args.index('--') + 1:]\n"
-                f"    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
-                f"    (state / sess).write_text(str(p.pid))\n"
-                f"    sys.exit(0)\n"
-                f"if args[:1] == ['has-session']:\n"
-                f"    sess = args[args.index('-t') + 1].lstrip('=')\n"
-                f"    pf = state / sess\n"
-                f"    if not pf.is_file(): sys.exit(1)\n"
-                f"    try:\n"
-                f"        os.kill(int(pf.read_text().strip()), 0)\n"
-                f"        sys.exit(0)\n"
-                f"    except OSError:\n"
-                f"        sys.exit(1)\n"
-                f"if args[:1] == ['list-sessions']:\n"
-                f"    for f in state.iterdir():\n"
-                f"        try:\n"
-                f"            os.kill(int(f.read_text().strip()), 0)\n"
-                f"            print(f.name)\n"
-                f"        except OSError:\n"
-                f"            pass\n"
-                f"    sys.exit(0)\n"
-                f"sys.exit(0)\n",
-            )
+            # Fake SSH + tmux shims execute remote_worker.py locally in isolated dirs.
+            install_fake_ssh_tmux(fake_bin, t / "remote_empty_cwd", t / "tmux_pids")
 
             # Configure hosts.toml
             cfg_file = xdg / "remote-run" / "hosts.toml"
@@ -350,6 +355,208 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 mcp.translate_tool("remote_exec", {"argv": ["true"], "no_sync": True, "gpus": []})
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 mcp.translate_tool("remote_bind", {"repo": str(repo), "gpus": []})
+
+    def test_e2e_push_remote_run_shared_and_cross_host_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            xdg = t / "xdg"
+            fake_bin = t / "fake_bin"
+            root_a = t / "root_a"
+            root_b = t / "root_b"
+            repo = t / "multi_repo"
+
+            install_fake_ssh_tmux(fake_bin, t / "remote_cwd", t / "tmux_pids")
+
+            cfg_file = xdg / "remote-run" / "hosts.toml"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(
+                f'schema_version = 2\n'
+                f'default_host = "host_a"\n'
+                f'[hosts.host_a]\n'
+                f'ssh = "sim-a"\n'
+                f'root = "{root_a}"\n'
+                f'path = ["{fake_bin}"]\n'
+                f'[hosts.host_b]\n'
+                f'ssh = "sim-b"\n'
+                f'root = "{root_b}"\n'
+                f'path = ["{fake_bin}"]\n'
+            )
+
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            (repo / ".gitignore").write_text("local_ignored.bin\nbundle/\n")
+            (repo / ".remote-run.toml").write_text(
+                'schema_version = 2\n'
+                'project = "xfer-e2e"\n'
+                '[workspace]\n'
+                'shared = ["shared-cache"]\n'
+            )
+            (repo / "app.txt").write_text("hello-repo\n")
+            git(repo, "add", ".gitignore", ".remote-run.toml", "app.txt")
+            git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init")
+
+            # Gitignored local payloads to push into $REMOTE_RUN_SHARED
+            (repo / "local_ignored.bin").write_bytes(b"payload-v1\n")
+            bundle = repo / "bundle"
+            (bundle / "sub").mkdir(parents=True)
+            (bundle / "sub" / "deep.txt").write_text("deep-data\n")
+            make_exec(bundle / "tool.sh", "#!/bin/sh\necho tool-ok\n")
+            (bundle / ".env.local").write_text("SECRET=must_not_upload\n")
+
+            env = {
+                **os.environ,
+                "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+                "XDG_CONFIG_HOME": str(xdg),
+                "REMOTE_RUN_SSH_CONTROL": "0",
+            }
+            cli = [str(ROOT / "bin" / "remote-run")]
+
+            # 1. Sync repo to both host_a and host_b
+            for h in ("host_a", "host_b"):
+                subprocess.run(
+                    [*cli, "sync", "--host", h, "--repo", str(repo)],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+
+            # 2. Push gitignored file (rename) and nested dir (skips embedded .env.local)
+            p1 = json.loads(subprocess.run(
+                [*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"],
+                cwd=repo, env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(p1["files_uploaded"], 1)
+
+            p2 = json.loads(subprocess.run(
+                [*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"],
+                cwd=repo, env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(p2["files_uploaded"], 2)
+            self.assertIn(".env.local", p2["skipped_excluded"])
+            shared_a = root_a / "projects" / "xfer-e2e" / "shared"
+            self.assertFalse((shared_a / "bundle_out" / ".env.local").exists())
+            self.assertNotEqual((shared_a / "bundle_out" / "tool.sh").stat().st_mode & 0o111, 0)
+
+            # Idempotent re-push skips unchanged
+            p2_again = json.loads(subprocess.run(
+                [*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"],
+                cwd=repo, env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(p2_again["files_uploaded"], 0)
+            self.assertEqual(sorted(p2_again["skipped_unchanged"]), ["bundle_out/sub/deep.txt", "bundle_out/tool.sh"])
+
+            # Modified local file refuses without --overwrite, succeeds with --overwrite
+            (repo / "local_ignored.bin").write_bytes(b"payload-v2\n")
+            conflict_res = subprocess.run(
+                [*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"],
+                cwd=repo, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(conflict_res.returncode, 1)
+            self.assertIn("already contains different", conflict_res.stderr)
+
+            p1_ov = json.loads(subprocess.run(
+                [*cli, "push", "--repo", str(repo), "--host", "host_a", "--overwrite", "local_ignored.bin", "renamed/data.bin"],
+                cwd=repo, env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(p1_ov["files_uploaded"], 1)
+
+            # 3. Managed exec reads pushed payloads via $REMOTE_RUN_SHARED; ad-hoc exec omits REMOTE_RUN_SHARED
+            ex_proj = json.loads(subprocess.run(
+                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15",
+                 "--shell", 'cat "$REMOTE_RUN_SHARED/renamed/data.bin" && cat "$REMOTE_RUN_SHARED/bundle_out/sub/deep.txt"'],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(ex_proj["status"], "completed")
+            self.assertIn("payload-v2", ex_proj["log"]["text"])
+            self.assertIn("deep-data", ex_proj["log"]["text"])
+
+            ex_adhoc = json.loads(subprocess.run(
+                [*cli, "exec", "--host", "host_a", "--no-project", "--no-sync", "--wait", "15",
+                 "--shell", 'test -z "${REMOTE_RUN_SHARED:-}" && echo NO_SHARED'],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(ex_adhoc["status"], "completed")
+            self.assertIn("NO_SHARED", ex_adhoc["log"]["text"])
+
+            # 4. Cross-host shared transfer host_a -> host_b via real binary relay
+            x1 = json.loads(subprocess.run(
+                [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                 "--scope", "shared", "--path", "renamed/data.bin", "--path", "bundle_out"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(
+                x1["transferred_files"],
+                ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"],
+            )
+            shared_b = root_b / "projects" / "xfer-e2e" / "shared"
+            self.assertEqual((shared_b / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
+            self.assertEqual((shared_b / "bundle_out" / "sub" / "deep.txt").read_text(), "deep-data\n")
+            self.assertNotEqual((shared_b / "bundle_out" / "tool.sh").stat().st_mode & 0o111, 0)
+            self.assertEqual(list((root_b / "transfer-stages").iterdir()) if (root_b / "transfer-stages").is_dir() else [], [])
+
+            # Second identical transfer skips all
+            x2 = json.loads(subprocess.run(
+                [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                 "--scope", "shared", "--path", "renamed/data.bin", "--path", "bundle_out"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(x2["transferred_files"], [])
+            self.assertEqual(
+                sorted(x2["skipped_unchanged"]),
+                ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"],
+            )
+
+            # 5. Workspace transfer alongside active run on host_b (overwrite=False allowed, overwrite=True refused)
+            ws_a = root_a / "projects" / "xfer-e2e" / "workspaces" / "default"
+            ws_b = root_b / "projects" / "xfer-e2e" / "workspaces" / "default"
+            (ws_a / "outputs" / "fold_0").mkdir(parents=True)
+            (ws_a / "outputs" / "fold_0" / "weights.bin").write_bytes(b"weights-v1")
+
+            run_b = json.loads(subprocess.run(
+                [*cli, "exec", "--repo", str(repo), "--host", "host_b", "--no-sync", "--wait", "0", "--", "sleep", "15"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            run_id_b = run_b["run_id"]
+            try:
+                xw = json.loads(subprocess.run(
+                    [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                     "--scope", "workspace", "--path", "outputs/fold_0"],
+                    env=env, capture_output=True, text=True, check=True,
+                ).stdout)
+                self.assertEqual(xw["transferred_files"], ["outputs/fold_0/weights.bin"])
+                self.assertIn(run_id_b, xw["to_active_runs_warning"])
+                self.assertEqual((ws_b / "outputs" / "fold_0" / "weights.bin").read_bytes(), b"weights-v1")
+
+                # Modify weights on host_a and attempt --overwrite while active run is live -> MUST fail
+                (ws_a / "outputs" / "fold_0" / "weights.bin").write_bytes(b"weights-v2")
+                xw_refused = subprocess.run(
+                    [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                     "--scope", "workspace", "--path", "outputs/fold_0", "--overwrite"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(xw_refused.returncode, 1)
+                self.assertIn("active runs", xw_refused.stderr)
+            finally:
+                subprocess.run(
+                    [*cli, "cancel", run_id_b, "--host", "host_b"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+
+            # After canceling active run, --overwrite succeeds cleanly
+            xw_ov = json.loads(subprocess.run(
+                [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                 "--scope", "workspace", "--path", "outputs/fold_0", "--overwrite"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(xw_ov["transferred_files"], ["outputs/fold_0/weights.bin"])
+            self.assertEqual((ws_b / "outputs" / "fold_0" / "weights.bin").read_bytes(), b"weights-v2")
+
+            # [workspace].shared under --scope workspace rejects with --scope shared hint
+            sh_refused = subprocess.run(
+                [*cli, "transfer", "--repo", str(repo), "--from-host", "host_a", "--to-host", "host_b",
+                 "--scope", "workspace", "--path", "shared-cache"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(sh_refused.returncode, 1)
+            self.assertIn("--scope shared", sh_refused.stderr)
 
 
 if __name__ == "__main__":

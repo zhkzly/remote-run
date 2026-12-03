@@ -181,6 +181,50 @@ TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
     },
     {
+        "name": "remote_push",
+        "description": "Push an explicit local regular file or directory (including gitignored/external data bundles) to remote managed project shared/ (default) or workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Absolute path to local project dir"},
+                "source": {"type": "string", "description": "Local source regular file or directory"},
+                "dest": {"type": "string", "description": "Remote relative path under target root (required when source is outside repo)"},
+                "host": {"type": "string", "description": "Optional host alias override"},
+                "target": {"type": "string", "enum": ["shared", "workspace"], "description": "Remote target root (default shared)"},
+                "workspace": {"type": "string", "description": "Optional workspace ID override when target=workspace"},
+                "overwrite": {"type": "boolean", "description": "Replace existing different remote files (default false)"},
+                "compress": {"type": "boolean", "description": "Enable rsync compression (default false)"},
+                "dry_run": {"type": "boolean", "description": "Preview uploads, skips, and conflicts without mutating"},
+                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+            },
+            "required": ["repo", "source"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    },
+    {
+        "name": "remote_transfer",
+        "description": "Stream explicit project files/dirs from one configured host to another via local relay (no agent forwarding, SHA-256 verified).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Absolute path to local project dir"},
+                "from_host": {"type": "string", "description": "Source host alias"},
+                "to_host": {"type": "string", "description": "Destination host alias"},
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Relative paths under target scope to transfer"},
+                "scope": {"type": "string", "enum": ["workspace", "shared"], "description": "Project root scope (default workspace)"},
+                "from_workspace": {"type": "string", "description": "Optional source workspace override when scope=workspace"},
+                "to_workspace": {"type": "string", "description": "Optional destination workspace override when scope=workspace"},
+                "overwrite": {"type": "boolean", "description": "Overwrite differing existing files on destination (default false; refused when destination has active runs)"},
+                "dry_run": {"type": "boolean", "description": "Preview delta, skips, conflicts, and blocks"},
+                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+            },
+            "required": ["repo", "from_host", "to_host", "paths"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    },
+    {
         "name": "remote_exec",
         "description": "Sync local code (unless no_sync=true) and execute either an argv array OR a bash shell string remotely; detaches cleanly if longer than wait.",
         "inputSchema": {
@@ -573,6 +617,37 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "max_untracked_mib": int_arg(args, "max_untracked_mib"),
             "config": str_arg(args, "config"),
         }, 300.0
+    if name == "remote_push":
+        return "push", {
+            "repo": str_arg(args, "repo", required=True),
+            "source": str_arg(args, "source", required=True),
+            "dest": str_arg(args, "dest") or "",
+            "host": str_arg(args, "host"),
+            "target": str_arg(args, "target") or "shared",
+            "workspace": str_arg(args, "workspace") or "",
+            "overwrite": bool_arg(args, "overwrite"),
+            "compress": bool_arg(args, "compress"),
+            "dry_run": bool_arg(args, "dry_run"),
+            "config": str_arg(args, "config"),
+            "emit_progress": False,
+        }, 600.0
+    if name == "remote_transfer":
+        paths = str_list_arg(args, "paths")
+        if not paths:
+            raise ValueError("remote_transfer requires non-empty 'paths'")
+        return "transfer", {
+            "from_host": str_arg(args, "from_host", required=True),
+            "to_host": str_arg(args, "to_host", required=True),
+            "paths": paths,
+            "repo": str_arg(args, "repo", required=True),
+            "scope": str_arg(args, "scope") or "workspace",
+            "from_workspace": str_arg(args, "from_workspace") or "",
+            "to_workspace": str_arg(args, "to_workspace") or "",
+            "overwrite": bool_arg(args, "overwrite"),
+            "dry_run": bool_arg(args, "dry_run"),
+            "config": str_arg(args, "config"),
+            "emit_progress": False,
+        }, 600.0
     if name == "remote_exec":
         repo = str_arg(args, "repo")
         no_sync = bool_arg(args, "no_sync")
