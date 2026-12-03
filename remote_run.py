@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--path", action="append", default=[], help="Extra PATH entry to include in probe (repeatable)")
     doc_p.add_argument("--check-cmd", action="append", default=[], help="Bare executable or literal path to verify (repeatable)")
     doc_p.add_argument("--session", default="", help="Include saved session cwd when checking relative commands")
+    doc_p.add_argument("--all", action="store_true", help="Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts")
 
     sync_p = sub.add_parser("sync", parents=[common], help="One-way manifest-tracked sync to remote workspace")
     sync_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
@@ -291,7 +292,8 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     if act == "doctor":
         return svc.op_doctor(
             repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,
-            paths=args.path, check_cmds=args.check_cmd, session=args.session, config=config_path,
+            paths=args.path, check_cmds=args.check_cmd, session=args.session, all_hosts=args.all,
+            config=config_path,
         ), pretty, False
     if act == "sync":
         return svc.op_sync(

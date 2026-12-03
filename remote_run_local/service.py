@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import fcntl
@@ -51,7 +52,24 @@ def resolve_config_path(explicit: str | Path | None = None) -> Path:
     return default_hosts_config_path()
 
 
-def continuation(host: dict, run_id: str, config_path: Path | None = None, *, state: dict | None = None) -> str:
+def _other_bound_hosts(resolved: dict | None, current_host: str) -> list[str]:
+    if resolved is None:
+        return []
+    bound_hosts = (resolved.get("bindings") or {}).get("bound_hosts") or {}
+    return sorted(
+        h for h, info in bound_hosts.items()
+        if h != current_host and info.get("in_catalog") and info.get("endpoint_ok")
+    )
+
+
+def continuation(
+    host: dict,
+    run_id: str,
+    config_path: Path | None = None,
+    *,
+    state: dict | None = None,
+    other_bound_hosts: list[str] | tuple[str, ...] = (),
+) -> str:
     prefix = ["remote-run"]
     if config_path is not None:
         prefix.extend(["--config", str(config_path.absolute())])
@@ -62,9 +80,14 @@ def continuation(host: dict, run_id: str, config_path: Path | None = None, *, st
     base = f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}`, or cancel with `{cancel_cmd}`"
     if isinstance(state, dict) and state.get("status") == "queued" and state.get("waiting_for_lock"):
         holders = state.get("blocked_by_runs") or []
+        alt = (
+            f" Other bound host(s) for this repo: {', '.join(other_bound_hosts)} "
+            "(check availability with remote_doctor all_hosts=true; cancel and re-submit there if idle and suitable)."
+            if other_bound_hosts else ""
+        )
         if holders:
-            return f"Queued waiting for GPU lock (held by {', '.join(holders)}); starts automatically once free. {base}"
-        return f"Queued waiting for GPU lock; starts automatically once free. {base}"
+            return f"Queued waiting for GPU lock (held by {', '.join(holders)}); starts automatically once free.{alt} {base}"
+        return f"Queued waiting for GPU lock; starts automatically once free.{alt} {base}"
     return base
 
 
@@ -541,6 +564,113 @@ def op_config(
     return redact_config_view(resolved)
 
 
+def _doctor_all_hosts(
+    cfg_path: Path,
+    *,
+    repo: str | Path | None = None,
+    workspace: str = "",
+    paths: list[str] = (),
+    check_cmds: list[str] = (),
+) -> dict:
+    default_host, hosts = load_hosts_config(cfg_path)
+    if not hosts:
+        raise ValueError(f"No hosts configured in {cfg_path}")
+    repo_path = Path(repo) if repo is not None else None
+    cli_paths = list(paths)
+    cli_cmds = list(check_cmds)
+
+    targets: list[tuple[str, dict, dict | None, dict]] = []
+    repo_root_str = ""
+    bound_hosts_view: dict[str, dict] = {}
+    for hname in hosts:
+        res_h = resolve_effective_config(
+            cfg_path,
+            repo_dir=repo_path,
+            cli_host=hname,
+            workspace_override=workspace,
+            cli_paths=cli_paths,
+            inspect_dirty=False,
+        )
+        if res_h["repo_ctx"] is not None:
+            repo_root_str = str(res_h["repo_ctx"]["repo_root"])
+        bound_hosts_view = res_h["bindings"]["bound_hosts"]
+        targets.append((hname, res_h["host"], res_h["workspace"], res_h))
+
+    effective_default = (
+        next((h for h, info in bound_hosts_view.items() if info.get("is_default")), "")
+        or default_host
+        or (next(iter(hosts)) if len(hosts) == 1 else "")
+    )
+
+    def _probe_one(item: tuple[str, dict, dict | None, dict]) -> dict:
+        hname, host_cfg, ws, res_h = item
+        binfo = res_h["bindings"]["bound_hosts"].get(hname)
+        bound = bool(binfo and binfo.get("in_catalog") and binfo.get("endpoint_ok"))
+        is_default = (hname == effective_default)
+        host_note = host_cfg.get("note", "")
+        binding_note = binfo.get("note", "") if binfo else ""
+        try:
+            doc = ssh_call(host_cfg, "doctor", {
+                "workdir": ws["workdir"] if ws else "",
+                "rel_subdir": ws["rel_subdir"] if ws else "",
+                "path_layers": res_h["path_layers"],
+                "check_cmds": cli_cmds,
+                "session": "",
+            }, timeout=25, read_only_transport=True)
+        except Exception as exc:
+            return {
+                "host": hname,
+                "status": "unreachable",
+                "bound": bound,
+                "is_default": is_default,
+                "host_note": host_note,
+                "binding_note": binding_note,
+                "error": str(exc),
+            }
+        entry: dict = {
+            "host": hname,
+            "status": doc.get("status", "unknown"),
+            "bound": bound,
+            "is_default": is_default,
+            "host_note": host_note,
+            "binding_note": binding_note,
+            "resources": doc.get("resources", {}),
+            "gpus": [
+                {
+                    "index": g.get("index"),
+                    "name": g.get("name"),
+                    "memory_free_mib": g.get("memory_free_mib"),
+                    "memory_used_mib": g.get("memory_used_mib"),
+                    "memory_mib": g.get("memory_mib"),
+                    "utilization_gpu_pct": g.get("utilization_gpu_pct"),
+                    "locked_by_runs": g.get("locked_by_runs", []),
+                }
+                for g in ((doc.get("gpu") or {}).get("observed") or [])
+            ],
+        }
+        if doc.get("missing_tools"):
+            entry["missing_tools"] = doc["missing_tools"]
+        if doc.get("failed_commands"):
+            entry["failed_commands"] = doc["failed_commands"]
+        if doc.get("gpu_error"):
+            entry["gpu_error"] = doc["gpu_error"]
+        return entry
+
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        summaries = list(pool.map(_probe_one, targets))
+
+    summaries.sort(key=lambda e: (not e["bound"], not e["is_default"], e["host"]))
+    out: dict = {
+        "all_hosts": True,
+        "repo_root": repo_root_str,
+        "default_host": effective_default,
+        "hosts": summaries,
+    }
+    if not any(e["status"] == "ready" for e in summaries):
+        out["_exec_failed"] = True
+    return out
+
+
 def op_doctor(
     *,
     repo: str | Path | None = None,
@@ -549,9 +679,16 @@ def op_doctor(
     paths: list[str] = (),
     check_cmds: list[str] = (),
     session: str = "",
+    all_hosts: bool = False,
     config: str | Path | None = None,
 ) -> dict:
     cfg_path = resolve_config_path(config)
+    if all_hosts:
+        if host:
+            raise ValueError("Cannot combine all_hosts (--all) with an explicit host")
+        if session:
+            raise ValueError("Cannot combine all_hosts (--all) with session")
+        return _doctor_all_hosts(cfg_path, repo=repo, workspace=workspace, paths=paths, check_cmds=check_cmds)
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=Path(repo) if repo is not None else None,
@@ -604,6 +741,7 @@ def wait_for_status(
     tail_bytes: int = 8192,
     raw_log: bool = False,
     config_path: Path | None = None,
+    other_bound_hosts: list[str] | tuple[str, ...] = (),
 ) -> dict:
     if not math.isfinite(wait_sec) or wait_sec < 0:
         raise ValueError("--wait must be a finite non-negative number of seconds")
@@ -622,7 +760,9 @@ def wait_for_status(
     )
     res["detached"] = res["status"] not in TERMINAL
     if res["detached"]:
-        res["next_action"] = continuation(host, run_id, config_path, state=res)
+        res["next_action"] = continuation(
+            host, run_id, config_path, state=res, other_bound_hosts=other_bound_hosts,
+        )
     return res
 
 
@@ -796,6 +936,7 @@ def op_exec(
         datetime.now(timezone.utc).strftime("rr-%Y%m%dT%H%M%S-") + uuid4().hex[:8]
     )
     sess_name = identifier(session, "session") if session else ""
+    other_hosts = _other_bound_hosts(resolved, host_cfg["name"])
     resume = continuation(host_cfg, chosen_run_id, cfg_path)
     submit_state = "before_submit"
     try:
@@ -857,7 +998,8 @@ def op_exec(
         elif wait > 0:
             try:
                 out = wait_for_status(
-                    host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
+                    host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log,
+                    config_path=cfg_path, other_bound_hosts=other_hosts,
                 )
             except (subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
                 out = {
@@ -865,7 +1007,9 @@ def op_exec(
                     **receipt,
                     "detached": True,
                     "wait_error": str(exc),
-                    "next_action": continuation(host_cfg, chosen_run_id, cfg_path, state=receipt),
+                    "next_action": continuation(
+                        host_cfg, chosen_run_id, cfg_path, state=receipt, other_bound_hosts=other_hosts,
+                    ),
                 }
         else:
             out = receipt
@@ -886,7 +1030,9 @@ def op_exec(
     out["reused"] = receipt.get("reused", False)
     out["detached"] = out["status"] not in TERMINAL
     if out["detached"]:
-        out["next_action"] = continuation(host_cfg, chosen_run_id, cfg_path, state=out)
+        out["next_action"] = continuation(
+            host_cfg, chosen_run_id, cfg_path, state=out, other_bound_hosts=other_hosts,
+        )
     if active_warning:
         out["active_runs_warning"] = active_warning
     if resolved["bindings"]["skipped"]:
@@ -946,7 +1092,8 @@ def op_status(
             raise ValueError("--follow cannot be combined with --wait, --offset or --tail-bytes")
         return follow_run(host_cfg, rid, raw_log=raw_log)
     return wait_for_status(
-        host_cfg, rid, wait, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
+        host_cfg, rid, wait, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log,
+        config_path=cfg_path, other_bound_hosts=_other_bound_hosts(resolved, host_cfg["name"]),
     )
 
 

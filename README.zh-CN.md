@@ -55,8 +55,9 @@ remote-run bind --scope repo --host builder \
 # 为同一仓库再挂一台孤立大卡机（按主机分槽保存，保留 builder 为默认主机；加 --default 才切换默认）
 # remote-run bind --scope repo --host gpu-box --gpus 0,1 --path /data/envs/proj/bin --note "2x24GB heavy runs"
 
-# 4. 查看最终合并配置（含 bound_hosts 摘要）与只读体检（实时 CPU/内存/磁盘 resources、显存与 GPU 持锁状态）
+# 4. 查看最终合并配置（含 bound_hosts 摘要）与只读体检（--all 可一键并发对比所有主机实时 CPU/内存/磁盘/显存与持锁状态）
 remote-run config --pretty
+remote-run doctor --all --pretty
 remote-run doctor --check-cmd cargo --check-cmd /opt/envs/proj/bin/python --pretty
 
 # 5. 直接执行任意语言命令（重任务可显式切 --host gpu-box）

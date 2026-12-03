@@ -512,6 +512,93 @@ class ConfigAndBindingsTests(unittest.TestCase):
             )
             mock_lease.assert_called_once_with(mock.ANY, "/tmp/existing")
 
+    def test_op_doctor_all_hosts_sorts_bound_and_isolates_unreachable(self):
+        svc.op_host_upsert("alpha", ssh="ssh-alpha", gpus=[0], note="Alpha 12GB", default=True, config=self.hosts_file)
+        svc.op_host_upsert("beta", ssh="ssh-beta", gpus=[0], note="Beta 32GB", config=self.hosts_file)
+        repo = self.tmp / "all-hosts-repo"
+        init_git_repo(repo)
+        svc.op_bind(repo, scope="repo", host="beta", default=True, note="Beta env", config=self.hosts_file)
+
+        with self.assertRaisesRegex(ValueError, "explicit host"):
+            svc.op_doctor(all_hosts=True, host="alpha", config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "session"):
+            svc.op_doctor(all_hosts=True, session="s1", config=self.hosts_file)
+
+        def fake_doctor(host_cfg, action, payload, **kwargs):
+            self.assertEqual(action, "doctor")
+            if host_cfg["name"] == "alpha":
+                raise RuntimeError("ssh exited 255")
+            return {
+                "status": "ready",
+                "resources": {
+                    "cpu_count": 8,
+                    "loadavg": [0.1, 0.2, 0.3],
+                    "ram_total_gib": 16.0,
+                    "ram_available_gib": 12.0,
+                    "root_disk_total_gib": 100.0,
+                    "root_disk_free_gib": 80.0,
+                    "active_runs": 1,
+                },
+                "gpu": {
+                    "observed": [{
+                        "index": 0,
+                        "name": "GPU Beta",
+                        "memory_free_mib": 24000,
+                        "memory_used_mib": 8000,
+                        "memory_mib": 32000,
+                        "utilization_gpu_pct": 10,
+                        "locked_by_runs": ["rr-1"],
+                    }],
+                },
+                "missing_tools": [],
+                "failed_commands": [],
+            }
+
+        with mock.patch.object(svc, "ssh_call", side_effect=fake_doctor):
+            out = svc.op_doctor(repo=repo, all_hosts=True, config=self.hosts_file)
+
+        self.assertTrue(out["all_hosts"])
+        self.assertEqual(out["default_host"], "beta")
+        self.assertNotIn("_exec_failed", out)
+        self.assertEqual([h["host"] for h in out["hosts"]], ["beta", "alpha"])
+
+        beta, alpha = out["hosts"]
+        self.assertEqual(beta["status"], "ready")
+        self.assertTrue(beta["bound"])
+        self.assertTrue(beta["is_default"])
+        self.assertEqual(beta["host_note"], "Beta 32GB")
+        self.assertEqual(beta["binding_note"], "Beta env")
+        self.assertEqual(beta["gpus"][0]["locked_by_runs"], ["rr-1"])
+        self.assertNotIn("missing_tools", beta)
+
+        self.assertEqual(alpha["status"], "unreachable")
+        self.assertFalse(alpha["bound"])
+        self.assertFalse(alpha["is_default"])
+        self.assertIn("ssh exited 255", alpha["error"])
+
+        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("offline")):
+            out_fail = svc.op_doctor(repo=repo, all_hosts=True, config=self.hosts_file)
+        self.assertTrue(out_fail["_exec_failed"])
+
+    def test_continuation_lists_other_bound_hosts_when_queued(self):
+        queued = svc.continuation(
+            {"name": "wsl5090"},
+            "rr-q1",
+            state={"status": "queued", "waiting_for_lock": True, "blocked_by_runs": ["rr-prev"]},
+            other_bound_hosts=["desktop"],
+        )
+        self.assertIn("Queued waiting for GPU lock (held by rr-prev)", queued)
+        self.assertIn("Other bound host(s) for this repo: desktop", queued)
+        self.assertIn("all_hosts=true", queued)
+
+        single = svc.continuation(
+            {"name": "wsl5090"},
+            "rr-q1",
+            state={"status": "queued", "waiting_for_lock": True, "blocked_by_runs": ["rr-prev"]},
+            other_bound_hosts=(),
+        )
+        self.assertNotIn("Other bound host", single)
+
 
 if __name__ == "__main__":
     unittest.main()

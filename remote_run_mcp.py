@@ -145,7 +145,7 @@ TOOLS = [
     },
     {
         "name": "remote_doctor",
-        "description": "Read-only check of SSH connectivity, remote bash/tmux/rsync, root/workspace readiness, configured PATH layers, commands, live CPU/RAM/disk/active-run resources, and optional NVIDIA GPUs.",
+        "description": "Read-only check of SSH connectivity, remote bash/tmux/rsync, root/workspace readiness, configured PATH layers, commands, live CPU/RAM/disk/active-run resources, and optional NVIDIA GPUs. Set all_hosts=true to concurrently compare live availability across all configured hosts.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -155,6 +155,7 @@ TOOLS = [
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATH entries to include in probe"},
                 "check_cmds": {"type": "array", "items": {"type": "string"}, "description": "Bare command names or literal paths (/..., ~/..., relative) to verify"},
                 "session": {"type": "string", "description": "Optional session name to match saved cwd for relative probes"},
+                "all_hosts": {"type": "boolean", "description": "Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts (mutually exclusive with host)"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
             },
             "additionalProperties": False,
@@ -560,6 +561,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "paths": str_list_arg(args, "paths") or [],
             "check_cmds": str_list_arg(args, "check_cmds") or [],
             "session": str_arg(args, "session") or "",
+            "all_hosts": bool_arg(args, "all_hosts"),
             "config": str_arg(args, "config"),
         }, 90.0
     if name == "remote_sync":

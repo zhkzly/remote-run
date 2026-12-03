@@ -115,10 +115,11 @@ remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
 remote-run bind --scope checkout --host builder --workspace exp-a
 ```
 
-Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/disk `resources` and GPU VRAM/lock status in `doctor`):
+Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/disk `resources` and GPU VRAM/lock status in `doctor`; add `--all` to compare all configured hosts at once):
 
 ```bash
 remote-run config --pretty
+remote-run doctor --all --pretty
 remote-run doctor --check-cmd cargo --check-cmd /opt/envs/proj/bin/python --pretty
 ```
 
