@@ -226,7 +226,7 @@ TOOLS = [
     },
     {
         "name": "remote_exec",
-        "description": "Sync local code (unless no_sync=true) and execute either an argv array OR a bash shell string remotely; detaches cleanly if longer than wait.",
+        "description": "Sync local code (unless no_sync=true) and execute argv OR bash shell remotely; detaches cleanly if longer than wait. Managed project runs inject $REMOTE_RUN_WORKSPACE, $REMOTE_RUN_ARTIFACTS, and $REMOTE_RUN_SHARED (cross-worktree shared/ dir).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -296,22 +296,23 @@ TOOLS = [
     },
     {
         "name": "remote_pull",
-        "description": "Pull terminal run logs, metadata, eligible artifacts (size + glob policy), explicit artifacts, or workspace paths atomically to a local directory.",
+        "description": "Pull terminal run logs/artifacts/workspace paths, or project $REMOTE_RUN_SHARED paths (with or without run_id), atomically to a local directory.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Terminal run ID to pull from"},
+                "run_id": {"type": "string", "description": "Terminal run ID to pull from (optional when repo + shared_paths are provided to pull directly from project shared/)"},
                 "destination": {"type": "string", "description": "Local destination directory (must not exist unless force=true)"},
                 "host": {"type": "string", "description": "Host alias from the submission receipt"},
                 "repo": {"type": "string", "description": "Optional repo to infer bound host"},
                 "max_file_mib": {"type": "integer", "minimum": 0, "description": "Override recorded artifact size cap (MiB, 0=unlimited)"},
                 "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Exact artifact relative paths to pull (bypasses size/exclude filters)"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative workspace paths pulled into <destination>/workspace/<path> (omit files already in $REMOTE_RUN_ARTIFACTS to avoid duplicate downloads)"},
-                "paths_only": {"type": "boolean", "description": "Pull only workspace paths"},
+                "shared_paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths inside project $REMOTE_RUN_SHARED pulled into <destination>/shared/<path> (works with or without run_id)"},
+                "paths_only": {"type": "boolean", "description": "Pull only workspace paths and/or shared_paths"},
                 "force": {"type": "boolean", "description": "Atomically merge into existing destination directory"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
             },
-            "required": ["run_id", "destination"],
+            "required": ["destination"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
@@ -712,14 +713,19 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "config": str_arg(args, "config"),
         }, 60.0
     if name == "remote_pull":
+        run_id = str_arg(args, "run_id")
+        shared_paths = str_list_arg(args, "shared_paths") or []
+        if not run_id and not shared_paths:
+            raise ValueError("remote_pull requires run_id (or repo + shared_paths)")
         return "pull", {
-            "run_id": str_arg(args, "run_id", required=True),
+            "run_id": run_id,
             "destination": str_arg(args, "destination", required=True),
             "host": str_arg(args, "host"),
             "repo": str_arg(args, "repo"),
             "max_file_mib": int_arg(args, "max_file_mib"),
             "artifacts": str_list_arg(args, "artifacts") or [],
             "paths": str_list_arg(args, "paths") or [],
+            "shared_paths": shared_paths,
             "paths_only": bool_arg(args, "paths_only"),
             "force": bool_arg(args, "force"),
             "config": str_arg(args, "config"),

@@ -97,7 +97,10 @@ def continuation(
     status_cmd = shlex.join([*prefix, "status", run_id, "--wait", "30"])
     until_done_cmd = shlex.join([*prefix, "status", run_id, "--until-done"])
     cancel_cmd = shlex.join([*prefix, "cancel", run_id])
-    base = f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}`, or cancel with `{cancel_cmd}`"
+    base = (
+        f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}` "
+        f"(omit --offset to return final tail; keep at most one watcher per run_id), or cancel with `{cancel_cmd}`"
+    )
     if isinstance(state, dict) and state.get("status") == "queued" and state.get("waiting_for_lock"):
         details = state.get("blocked_by_details")
         holders = state.get("blocked_by_runs") or []
@@ -1336,19 +1339,46 @@ def op_cancel(run_id: str, *, host: str | None = None, repo: str | Path | None =
 
 
 def op_pull(
-    run_id: str,
-    destination: str | Path,
+    run_id: str | None = None,
+    destination: str | Path = "",
     *,
     host: str | None = None,
     repo: str | Path | None = None,
     max_file_mib: int | None = None,
     artifacts: list[str] = (),
     paths: list[str] = (),
+    shared_paths: list[str] = (),
     paths_only: bool = False,
     force: bool = False,
     config: str | Path | None = None,
 ) -> dict:
+    if not destination:
+        raise ValueError("pull requires destination")
     cfg_path = resolve_config_path(config)
+    if run_id is None:
+        if not shared_paths:
+            raise ValueError("pull without run_id requires at least one --shared-path (shared_paths)")
+        if repo is None:
+            raise ValueError("Pulling shared_paths without run_id requires repo")
+        resolved = resolve_effective_config(
+            cfg_path,
+            repo_dir=Path(repo),
+            cli_host=host,
+            inspect_dirty=False,
+            inspect_git_refs=False,
+        )
+        return pull_run_files(
+            resolved["host"],
+            None,
+            Path(destination),
+            max_file_mib=max_file_mib,
+            artifacts=list(artifacts),
+            paths=list(paths),
+            shared_paths=list(shared_paths),
+            workspace=resolved["workspace"],
+            paths_only=paths_only,
+            force=force,
+        )
     host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
     return pull_run_files(
         host_cfg,
@@ -1357,6 +1387,7 @@ def op_pull(
         max_file_mib=max_file_mib,
         artifacts=list(artifacts),
         paths=list(paths),
+        shared_paths=list(shared_paths),
         paths_only=paths_only,
         force=force,
     )

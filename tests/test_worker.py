@@ -1710,6 +1710,114 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertFalse(owned_old.exists())
             self.assertTrue(unmanaged.exists())
 
+    def test_pull_shared_security_and_run_shared_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            trusted = os.environ.get("PATH", "/usr/bin:/bin")
+
+            # Uninitialized root: control("pull_shared") must fail cleanly without creating root or pull-stages.
+            ws_info = {
+                "project_id": "demo", "workspace_id": "default",
+                "workdir": str(root / "projects" / "demo" / "workspaces" / "default"),
+                "shared_dir": str(root / "projects" / "demo" / "shared"),
+            }
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "pull_shared",
+                    "host": {"name": "box", "root": str(root)},
+                    "workspace": ws_info,
+                    "shared_paths": ["report.json"],
+                })
+            self.assertFalse(root.exists())
+
+            rw.ensure_root_owned(root)
+            sdir = Path(ws_info["shared_dir"])
+            (sdir / "bundle" / "sub").mkdir(parents=True)
+            (sdir / "bundle" / "a.json").write_text('{"ok": true}\n')
+            (sdir / "bundle" / "sub" / "b.txt").write_text("nested\n")
+            (sdir / "bundle" / ".env.local").write_text("SECRET=skip\n")
+            (sdir / "empty_dir").mkdir()
+            (sdir / "sym_leaf").symlink_to(sdir / "bundle" / "a.json")
+            (sdir / "sym_parent").symlink_to(base)
+
+            # eligible_shared_pull_files validates files/dirs and rejects security/symlink/empty cases.
+            resolved_s, files = rw.eligible_shared_pull_files(root, str(sdir), "demo", ["bundle"])
+            self.assertEqual(resolved_s, sdir.resolve())
+            self.assertEqual(files, ["bundle/a.json", "bundle/sub/b.txt"])
+
+            with self.assertRaisesRegex(ValueError, "expected"):
+                rw.eligible_shared_pull_files(root, str(sdir), "other-proj", ["bundle"])
+            with self.assertRaisesRegex(ValueError, "security-excluded"):
+                rw.eligible_shared_pull_files(root, str(sdir), "demo", ["bundle/.env.local"])
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.eligible_shared_pull_files(root, str(sdir), "demo", ["sym_leaf"])
+            with self.assertRaisesRegex(ValueError, "Symlink"):
+                rw.eligible_shared_pull_files(root, str(sdir), "demo", ["sym_parent/anything"])
+            with self.assertRaisesRegex(ValueError, "missing"):
+                rw.eligible_shared_pull_files(root, str(sdir), "demo", ["does_not_exist"])
+            with self.assertRaisesRegex(ValueError, "No pullable regular files"):
+                rw.eligible_shared_pull_files(root, str(sdir), "demo", ["empty_dir"])
+
+            # Active project run populates active_runs_warning while still staging cleanly.
+            wdir = Path(ws_info["workdir"])
+            wdir.mkdir(parents=True)
+            active_run = root / "runs" / "run-active-sh"
+            active_run.mkdir(parents=True)
+            rw.write_json(active_run / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo", "workspace_id": "default",
+            })
+            rw.write_json(active_run / "state.json", {
+                "run_id": "run-active-sh", "status": "running",
+                "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+            })
+
+            ps = rw.control({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "pull_shared",
+                "host": {"name": "box", "root": str(root)},
+                "workspace": ws_info,
+                "shared_paths": ["bundle"],
+            })
+            self.assertEqual(ps["shared_files"], ["bundle/a.json", "bundle/sub/b.txt"])
+            self.assertEqual(ps["staged_files"], ["shared/bundle/a.json", "shared/bundle/sub/b.txt"])
+            self.assertEqual(ps["active_runs_warning"], ["run-active-sh"])
+            self.assertTrue((Path(ps["stage_dir"]) / "shared" / "bundle" / "sub" / "b.txt").is_file())
+            self.assertEqual(
+                rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "pull_cleanup",
+                    "host": {"name": "box", "root": str(root)},
+                    "stage_id": ps["stage_id"],
+                }),
+                {"cleaned": True},
+            )
+
+            # Terminal run pull with shared_paths + paths_only=True skips state/log/workdir and stages shared/.
+            done_run = root / "runs" / "run-done-sh"
+            done_run.mkdir(parents=True)
+            rw.write_json(done_run / "request.json", {
+                "host": "box", "workdir": str(wdir), "shared_dir": str(sdir),
+                "project_id": "demo", "workspace_id": "default", "pull_policy": {"max_file_mib": 10, "exclude": []},
+            })
+            rw.write_json(done_run / "state.json", {"run_id": "run-done-sh", "status": "completed"})
+            (done_run / "run.log").write_text("log\n")
+            pr = rw.control({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "pull",
+                "host": {"name": "box", "root": str(root)},
+                "run_id": "run-done-sh",
+                "shared_paths": ["bundle/a.json"],
+                "paths_only": True,
+            })
+            self.assertEqual(pr["job_files"], [])
+            self.assertEqual(pr["workdir_files"], [])
+            self.assertEqual(pr["shared_files"], ["bundle/a.json"])
+            self.assertEqual(pr["staged_files"], ["shared/bundle/a.json"])
+            self.assertTrue((Path(pr["stage_dir"]) / "shared" / "bundle" / "a.json").is_file())
+            rw._remove_pull_stage(root, pr["stage_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

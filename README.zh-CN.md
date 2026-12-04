@@ -11,7 +11,7 @@
 ## 核心架构（4 个正交组件 + 统一交互层）
 
 1. **组件 1 · 连接与通道（`remote_run_local/transport.py`）**：OpenSSH ControlMaster 复用、按需投递唯一独立 `remote_worker.py`（仅 stdlib）、帧式 RPC、SSH 255 缺失 `SSH_AUTH_SOCK` 客户端诊断。
-2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`<root>/projects/<project>/workspaces/<ws>` 与同级 `shared/` / `runs/<id>`）、无语言黑名单的单一 `sync` 清单、未跟踪体积预算、受控 `push`（本地非 Git/外部数据包上传到 `shared/` 或工作区）、经本机流式校验中转的跨主机 `transfer`（`ForwardAgent=no`）、归属校验幽灵清理与去后缀化的原子 `pull`。
+2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`<root>/projects/<project>/workspaces/<ws>` 与同级 `shared/` / `runs/<id>`）、无语言黑名单的单一 `sync` 清单、未跟踪体积预算、受控 `push`（本地非 Git/外部数据包上传到 `shared/` 或工作区）、经本机流式校验中转的跨主机 `transfer`（`ForwardAgent=no`）、归属校验幽灵清理与去后缀化的原子 `pull`（支持直拉 `$REMOTE_RUN_SHARED`）。
 3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env`（项目态自动注入 `$REMOTE_RUN_SHARED`）、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 流式 `--follow` + 可选 `--session`、UTF-8 码点对齐日志分页、只读机器探测（`host probe` 含登录用户与候选 `root` 可写性检查）与精简只读 `doctor`（过滤健康系统 `ssh_base`，返回 `resources` 实时 CPU/loadavg/可用内存/Swap/磁盘/活跃任务数、`child_procs` 子进程计数及兼容 WSL2 的显存/利用率/持锁信息）。
 4. **组件 4 · 可选资源切面**：主机不配 `[gpu]` 即纯 CPU 无锁并发；声明 `[gpu]` 时默认仍不占卡（清空 `CUDA_VISIBLE_DEVICES`），通过绑定或 `--gpus 0,1` 按 NVIDIA UUID 排序防死锁加锁并透明回报排队状态；配合按主机分槽的 XDG 绑定，同一项目可并存多台孤立主机（如 12GB 轻任务机与 24GB 重任务机）。
 
@@ -63,6 +63,7 @@ remote-run doctor --check-cmd cargo --check-cmd /opt/envs/proj/bin/python --pret
 # 5. 直接执行任意语言命令（重任务可显式切 --host gpu-box）
 remote-run exec --follow -- cargo test
 remote-run exec --follow -- python -u -m pytest
+remote-run pull ./shared-out --repo . --shared-path reports/metrics.json
 ```
 
 > **Codex MCP 注意**：Codex 启动 stdio MCP 默认过滤环境变量；如使用 `ssh-agent`，请在 `~/.codex/config.toml` 的 `[mcp_servers.remote-run]` 下增加 `env_vars = ["SSH_AUTH_SOCK"]`。

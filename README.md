@@ -154,6 +154,7 @@ remote-run exec --host gpu-workstation --gpus 0,1 --wait 15 -- python -u train.p
 remote-run exec --no-gpu -- pytest -q                                             # pure CPU on GPU-bound repo
 remote-run push ./dataset.tar.gz datasets/v1.tar.gz                               # push data to $REMOTE_RUN_SHARED
 remote-run transfer --from-host gpu-a --to-host gpu-b --path outputs/fold_0       # SHA-256 verified cross-host relay
+remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz            # pull directly from $REMOTE_RUN_SHARED
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 ```
 

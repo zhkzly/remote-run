@@ -463,6 +463,8 @@ class ConfigAndBindingsTests(unittest.TestCase):
         msg = svc.continuation({"name": "box"}, "rr-c1")
         self.assertIn("status rr-c1 --wait 30", msg)
         self.assertIn("status rr-c1 --until-done", msg)
+        self.assertIn("omit --offset", msg)
+        self.assertIn("one watcher", msg)
         self.assertIn("cancel rr-c1", msg)
         self.assertNotIn("--wait 30 --until-done", msg)
         self.assertNotIn("--until-done --wait", msg)
@@ -785,6 +787,22 @@ class ConfigAndBindingsTests(unittest.TestCase):
                     run_id="rr-refused-test", config=self.hosts_file,
                 )
         self.assertEqual(str(ctx2.exception), "ssh exited 1: remote-run: clean worker refusal")
+
+    def test_op_pull_shared_paths_validation(self):
+        self.hosts_file.write_text('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-host"\n')
+        repo = self.tmp / "repo_pull_sh"
+        repo.mkdir()
+        dest = self.tmp / "out_pull_sh"
+        with self.assertRaisesRegex(ValueError, "--shared-path"):
+            svc.op_pull(None, dest, repo=repo, config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "requires repo"):
+            svc.op_pull(None, dest, shared_paths=["metrics.json"], config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "require a run_id"):
+            svc.op_pull(None, dest, repo=repo, shared_paths=["metrics.json"], artifacts=["a.txt"], config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "require a run_id"):
+            svc.op_pull(None, dest, repo=repo, shared_paths=["metrics.json"], paths=["out.txt"], config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "require a run_id"):
+            svc.op_pull(None, dest, repo=repo, shared_paths=["metrics.json"], max_file_mib=5, config=self.hosts_file)
 
 
 if __name__ == "__main__":

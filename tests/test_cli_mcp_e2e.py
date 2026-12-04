@@ -149,6 +149,9 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertNotIn("check_imports", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertNotIn("check_cuda", tools["remote_doctor"]["inputSchema"]["properties"])
             self.assertIn("oneOf", tools["remote_exec"]["inputSchema"])
+            self.assertIn("REMOTE_RUN_SHARED", tools["remote_exec"]["description"])
+            self.assertIn("shared_paths", tools["remote_pull"]["inputSchema"]["properties"])
+            self.assertEqual(tools["remote_pull"]["inputSchema"]["required"], ["destination"])
             self.assertEqual(tools["remote_push"]["inputSchema"]["required"], ["repo", "source"])
             self.assertFalse(tools["remote_push"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools["remote_push"]["annotations"]["destructiveHint"])
@@ -557,6 +560,35 @@ class CliMcpAndE2ETests(unittest.TestCase):
             )
             self.assertEqual(sh_refused.returncode, 1)
             self.assertIn("--scope shared", sh_refused.stderr)
+
+            # 6. Direct pull from $REMOTE_RUN_SHARED without run_id AND run-scoped pull with --shared-path --paths-only
+            dest_shared = t / "pulled_shared_direct"
+            ps_direct = json.loads(subprocess.run(
+                [*cli, "pull", str(dest_shared), "--repo", str(repo), "--host", "host_a",
+                 "--shared-path", "renamed/data.bin", "--shared-path", "bundle_out"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(ps_direct["shared_destination"], str(dest_shared / "shared"))
+            self.assertEqual(
+                sorted(ps_direct["shared_files"]),
+                ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"],
+            )
+            self.assertEqual((dest_shared / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
+            self.assertEqual((dest_shared / "shared" / "bundle_out" / "sub" / "deep.txt").read_text(), "deep-data\n")
+            self.assertNotEqual((dest_shared / "shared" / "bundle_out" / "tool.sh").stat().st_mode & 0o111, 0)
+            self.assertFalse((dest_shared / "shared" / "bundle_out" / ".env.local").exists())
+            self.assertEqual(list((root_a / "pull-stages").iterdir()) if (root_a / "pull-stages").is_dir() else [], [])
+
+            dest_run_sh = t / "pulled_run_shared_only"
+            ps_run = json.loads(subprocess.run(
+                [*cli, "pull", ex_proj["run_id"], str(dest_run_sh), "--host", "host_a",
+                 "--shared-path", "renamed/data.bin", "--paths-only"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(ps_run["shared_files"], ["renamed/data.bin"])
+            self.assertEqual((dest_run_sh / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
+            self.assertFalse((dest_run_sh / "state.json").exists())
+            self.assertFalse((dest_run_sh / "run.log").exists())
 
 
 if __name__ == "__main__":

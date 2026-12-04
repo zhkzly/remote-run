@@ -213,7 +213,11 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--project", default="", help="Filter listed runs by project_id")
     st_p.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for terminal status (default 0)")
     st_p.add_argument("--follow", action="store_true", help="Stream live output until completion")
-    st_p.add_argument("--until-done", action="store_true", help="Wait in 60s chunks with transient SSH retry until terminal status and print final JSON")
+    st_p.add_argument(
+        "--until-done",
+        action="store_true",
+        help="Wait in 60s chunks with transient SSH retry until terminal status and print final JSON (omit --offset to return final tail; run only one watcher per run_id)",
+    )
     st_p.add_argument("--offset", type=int, default=None, help="Byte offset to read log from")
     st_p.add_argument("--tail-bytes", type=int, default=8192, help="Max log bytes to return (default 8192)")
     st_p.add_argument("--raw-log", action="store_true", help="Disable carriage-return folding")
@@ -224,14 +228,15 @@ def build_parser() -> argparse.ArgumentParser:
     ca_p.add_argument("run_id", type=identifier, help="Run ID to cancel")
     ca_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
 
-    pl_p = sub.add_parser("pull", parents=[common], help="Pull logs, metadata, eligible artifacts, or workspace paths")
-    pl_p.add_argument("run_id", type=identifier, help="Terminal run ID to pull from")
-    pl_p.add_argument("destination", type=Path, help="Local destination directory (must not exist unless --force)")
+    pl_p = sub.add_parser("pull", parents=[common], help="Pull logs, metadata, eligible artifacts, workspace paths, or shared/ paths")
+    pl_p.add_argument("target", help="Terminal RUN_ID to pull from (or local DEST when using --shared-path without RUN_ID)")
+    pl_p.add_argument("destination", nargs="?", type=Path, default=None, help="Local destination directory (must not exist unless --force)")
     pl_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
     pl_p.add_argument("--max-file-mib", type=int, default=None, help="Override recorded artifact max size (MiB, 0=unlimited)")
     pl_p.add_argument("--artifact", action="append", default=[], help="Exact artifact relative path to pull (bypasses filters)")
     pl_p.add_argument("--path", action="append", default=[], help="Relative workspace path to pull into DEST/workspace/")
-    pl_p.add_argument("--paths-only", action="store_true", help="Pull only --path workspace files")
+    pl_p.add_argument("--shared-path", action="append", default=[], help="Relative path inside project $REMOTE_RUN_SHARED to pull into DEST/shared/ (works with or without RUN_ID)")
+    pl_p.add_argument("--paths-only", action="store_true", help="Pull only --path and/or --shared-path files")
     pl_p.add_argument("--force", action="store_true", help="Atomically merge into existing destination directory")
 
     se_p = sub.add_parser("session", parents=[common], help="List or reset opt-in persistent shell sessions")
@@ -368,10 +373,21 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     if act == "cancel":
         return svc.op_cancel(args.run_id, host=cli_host, repo=args.repo, config=config_path), pretty, False
     if act == "pull":
+        if args.destination is not None:
+            rid = identifier(args.target, "run_id")
+            dest = args.destination
+            repo_arg = args.repo
+        else:
+            if not args.shared_path:
+                raise ValueError("pull requires RUN_ID and DESTINATION (or DESTINATION with --shared-path)")
+            rid = None
+            dest = Path(args.target)
+            repo_arg = args.repo if args.repo is not None else Path.cwd()
         return svc.op_pull(
-            args.run_id, args.destination, host=cli_host, repo=args.repo,
+            rid, dest, host=cli_host, repo=repo_arg,
             max_file_mib=args.max_file_mib, artifacts=args.artifact,
-            paths=args.path, paths_only=args.paths_only, force=args.force, config=config_path,
+            paths=args.path, shared_paths=args.shared_path,
+            paths_only=args.paths_only, force=args.force, config=config_path,
         ), pretty, False
     if act == "session":
         repo_arg = args.repo if args.repo is not None else (

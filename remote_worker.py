@@ -3288,14 +3288,15 @@ def eligible_pull_files(
     exclude_patterns: list[str] = (),
     explicit_artifacts: list[str] = (),
     extra_paths: list[str] = (),
+    has_shared_paths: bool = False,
     paths_only: bool = False,
     remote_root: Path | None = None,
     locks_dir: Path | None = None,
 ) -> tuple[list[str], list[str], list[dict]]:
     if isinstance(max_file_mib, bool) or not isinstance(max_file_mib, int) or max_file_mib < 0:
         raise ValueError("max_file_mib must be a non-negative integer")
-    if paths_only and not extra_paths:
-        raise ValueError("--paths-only requires at least one --path")
+    if paths_only and not (extra_paths or has_shared_paths):
+        raise ValueError("--paths-only requires at least one --path or --shared-path")
     if paths_only and explicit_artifacts:
         raise ValueError("--paths-only cannot be combined with --artifact")
     validated_excludes = [validate_pattern(p, "pull.exclude") for p in exclude_patterns]
@@ -3441,6 +3442,106 @@ def eligible_pull_files(
                 elif stat.S_ISREG(st_t.st_mode):
                     workdir_files.append(rel)
     return job_files, workdir_files, skipped
+
+
+def eligible_shared_pull_files(
+    root: Path,
+    shared_dir_raw: str,
+    project_id: str,
+    shared_paths: list[str],
+    *,
+    locks_dir: Path | None = None,
+) -> tuple[Path, list[str]]:
+    """Resolve and validate explicit regular files/dirs inside project shared/ without following symlinks."""
+    if not project_id or not shared_dir_raw:
+        raise ValueError("Pulling shared_paths requires a managed project with shared_dir")
+    sroot = validate_remote_shared_dir(
+        root, Path(expand_remote_path(shared_dir_raw, "shared_dir")), project_id,
+    )
+    if not sroot.is_dir():
+        raise ValueError(f"Project shared directory does not exist on host: {sroot}")
+    check_directory_chain(sroot, "Pull shared root", trusted=False)
+
+    remote_controls = [
+        (root / name).resolve()
+        for name in ("runs", "sessions", "locks", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
+    ]
+    if locks_dir is not None:
+        remote_controls.append(locks_dir.resolve())
+
+    def private_path(path: Path) -> bool:
+        return any(path.is_relative_to(control_path) for control_path in remote_controls)
+
+    files: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in shared_paths:
+        rel = rel_path(raw_rel, "shared pull path")
+        if is_hard_excluded(rel) or _is_private_remote_run_state(rel):
+            raise ValueError(f"Refusing security-excluded shared pull path: {raw_rel!r}")
+        try:
+            with workspace_file(sroot, rel) as (p_fd, leaf):
+                st_t = os.stat(leaf, dir_fd=p_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st_t.st_mode):
+                    raise ValueError(f"Requested shared path cannot be a symlink: {raw_rel!r}")
+                target = sroot / rel
+                resolved = target.resolve()
+                if private_path(resolved) or not resolved.is_relative_to(sroot):
+                    raise ValueError(f"Path escapes shared root: {raw_rel!r}")
+                if stat.S_ISREG(st_t.st_mode):
+                    if rel not in seen:
+                        seen.add(rel)
+                        files.append(rel)
+                    continue
+                if not stat.S_ISDIR(st_t.st_mode):
+                    raise ValueError(f"Requested shared path is not a regular file or directory: {raw_rel!r}")
+                start_fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=p_fd)
+        except FileNotFoundError as exc:
+            raise ValueError(f"Requested shared path missing: {raw_rel!r}") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"Symlink or non-directory parent in shared pull path: {raw_rel!r}") from exc
+
+        found_under_dir = 0
+        stack_dirs: list[tuple[int, str]] = [(start_fd, rel)]
+        try:
+            while stack_dirs:
+                cur_fd, cur_rel = stack_dirs.pop()
+                sub_dirs: list[tuple[int, str]] = []
+                try:
+                    for name in sorted(os.listdir(cur_fd)):
+                        child_rel = f"{cur_rel}/{name}"
+                        if is_hard_excluded(child_rel) or _is_private_remote_run_state(child_rel):
+                            continue
+                        st_ent = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st_ent.st_mode):
+                            continue
+                        if stat.S_ISDIR(st_ent.st_mode):
+                            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                            sub_dirs.append((sub_fd, child_rel))
+                        elif stat.S_ISREG(st_ent.st_mode):
+                            candidate_res = (sroot / child_rel).resolve()
+                            if not private_path(candidate_res) and candidate_res.is_relative_to(sroot):
+                                found_under_dir += 1
+                                if child_rel not in seen:
+                                    seen.add(child_rel)
+                                    files.append(child_rel)
+                    for pair in reversed(sub_dirs):
+                        stack_dirs.append(pair)
+                except BaseException:
+                    for sfd, _ in sub_dirs:
+                        with suppress(OSError):
+                            os.close(sfd)
+                    raise
+                finally:
+                    os.close(cur_fd)
+        except BaseException:
+            for rem_fd, _ in stack_dirs:
+                with suppress(OSError):
+                    os.close(rem_fd)
+            raise
+        if found_under_dir == 0:
+            raise ValueError(f"No pullable regular files found under shared path: {raw_rel!r}")
+
+    return sroot, files
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -3995,13 +4096,14 @@ def _cleanup_stale_transfer_stages(root: Path, max_age_sec: float = 3600.0) -> N
 
 def _create_pull_stage(
     root: Path,
-    job: Path,
+    job: Path | None,
     wroot: Path,
     sroot: Path | None,
     job_files: list[str],
     ws_regular_files: list[str],
     shared_files: list[str],
     *,
+    direct_shared_files: list[str] = (),
     artifact_max_bytes: int = 0,
     explicit_artifacts: bool = False,
 ) -> tuple[str, list[str]]:
@@ -4014,10 +4116,13 @@ def _create_pull_stage(
     try:
         os.chmod(stage_dir, 0o700)
         write_json(stage_dir / PULL_STAGE_MARKER, {"schema_version": SCHEMA_VERSION, "stage_id": stage_dir.name})
-        for rel in job_files:
-            cap = artifact_max_bytes if (rel.startswith("artifacts/") and not explicit_artifacts) else 0
-            _stage_pinned_regular_file(job, rel, stage_dir, max_bytes=cap)
-            staged_rels.append(rel)
+        if job_files:
+            if job is None:
+                raise ValueError("Missing job directory for staged job files")
+            for rel in job_files:
+                cap = artifact_max_bytes if (rel.startswith("artifacts/") and not explicit_artifacts) else 0
+                _stage_pinned_regular_file(job, rel, stage_dir, max_bytes=cap)
+                staged_rels.append(rel)
         ws_dst = stage_dir / "workspace"
         for rel in ws_regular_files:
             _stage_pinned_regular_file(wroot, rel, ws_dst)
@@ -4028,6 +4133,13 @@ def _create_pull_stage(
             for rel in shared_files:
                 _stage_pinned_regular_file(sroot, rel, ws_dst)
                 staged_rels.append(f"workspace/{rel}")
+        if direct_shared_files:
+            if sroot is None:
+                raise ValueError("Missing shared_dir for staged shared pull")
+            sh_dst = stage_dir / "shared"
+            for rel in direct_shared_files:
+                _stage_pinned_regular_file(sroot, rel, sh_dst)
+                staged_rels.append(f"shared/{rel}")
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
@@ -4258,6 +4370,40 @@ def control(payload: dict) -> dict | None:
             trusted_path, verbose=bool(payload.get("verbose", False)),
         )
 
+    if action == "pull_shared":
+        ensure_root_owned(root, dry_run=True)
+        ws_info = payload["workspace"]
+        raw_shared_paths = list(payload.get("shared_paths") or ())
+        if not raw_shared_paths:
+            raise ValueError("pull_shared requires at least one shared path")
+        sroot, direct_shared_files = eligible_shared_pull_files(
+            root, ws_info.get("shared_dir", ""), ws_info.get("project_id", ""), raw_shared_paths, locks_dir=locks_dir,
+        )
+        ensure_root_owned(root, dry_run=False)
+        private_directory(root / "pull-stages", create=False)
+        rsync_info = remote_rsync_info(trusted_path)
+        wroot_val = Path(ws_info["workdir"]) if ws_info.get("workdir") else sroot
+        stage_id, staged_files = _create_pull_stage(
+            root, None, wroot_val, sroot, [], [], [], direct_shared_files=direct_shared_files,
+        )
+        active_warning = active_runs_for_project(root, ws_info["project_id"], trusted_path)
+        out = {
+            "status": "completed",
+            "root": str(root),
+            "stage_id": stage_id,
+            "stage_dir": str(root / "pull-stages" / stage_id),
+            "staged_files": staged_files,
+            "job_files": [],
+            "workdir_files": [],
+            "shared_files": direct_shared_files,
+            "shared_dir": str(sroot),
+            "skipped_artifacts": [],
+            "rsync": rsync_info,
+        }
+        if active_warning:
+            out["active_runs_warning"] = active_warning
+        return out
+
     read_only = (
         action in ("status", "list", "transfer_inspect", "transfer_stream")
         or (action == "session" and payload.get("subaction") == "list")
@@ -4430,6 +4576,7 @@ def control(payload: dict) -> dict | None:
             pull_policy = req.get("pull_policy") or {}
             eff_max_mib = payload["max_file_mib"] if payload.get("max_file_mib") is not None else pull_policy.get("max_file_mib", 10)
             eff_excludes = list(pull_policy.get("exclude", []))
+            raw_shared_paths = list(payload.get("shared_paths") or ())
             job_files, workdir_files, skipped = eligible_pull_files(
                 job, state["workdir"],
                 shared_dir=state.get("shared_dir", ""),
@@ -4437,9 +4584,16 @@ def control(payload: dict) -> dict | None:
                 exclude_patterns=eff_excludes,
                 explicit_artifacts=list(payload.get("artifacts") or ()),
                 extra_paths=list(payload.get("paths") or ()),
+                has_shared_paths=bool(raw_shared_paths),
                 paths_only=bool(payload.get("paths_only", False)),
                 remote_root=root,
                 locks_dir=locks_dir,
+            )
+            direct_shared_files = (
+                eligible_shared_pull_files(
+                    root, state.get("shared_dir", ""), req.get("project_id", ""), raw_shared_paths, locks_dir=locks_dir,
+                )[1]
+                if raw_shared_paths else []
             )
             # Split workdir_files into pinned regular workspace files vs registered shared-dir files
             # so rsync NEVER needs -k (--copy-dirlinks) and cannot follow replacement symlinks!
@@ -4460,10 +4614,11 @@ def control(payload: dict) -> dict | None:
             stage_id, staged_files = _create_pull_stage(
                 root, job, wroot, Path(sroot_str) if sroot_str else None,
                 job_files, ws_regular_files, shared_files,
+                direct_shared_files=direct_shared_files,
                 artifact_max_bytes=eff_max_mib * 1024 * 1024 if eff_max_mib > 0 else 0,
                 explicit_artifacts=bool(explicit_arts),
             )
-            return {
+            out = {
                 "status": state["status"],
                 "root": str(root),
                 "stage_id": stage_id,
@@ -4475,6 +4630,9 @@ def control(payload: dict) -> dict | None:
                 "skipped_artifacts": skipped,
                 "rsync": rsync_info,
             }
+            if direct_shared_files:
+                out["shared_files"] = direct_shared_files
+            return out
         raise ValueError(f"Unknown action: {action}")
 
 

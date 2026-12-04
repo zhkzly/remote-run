@@ -546,12 +546,14 @@ def _atomic_rename(src: Path, dst: Path, *, exchange: bool = False) -> bool:
 
 def pull_run_files(
     host: dict,
-    run_id: str,
+    run_id: str | None,
     destination: Path,
     *,
     max_file_mib: int | None = None,
     artifacts: list[str] = (),
     paths: list[str] = (),
+    shared_paths: list[str] = (),
+    workspace: dict | None = None,
     paths_only: bool = False,
     force: bool = False,
 ) -> dict:
@@ -569,18 +571,31 @@ def pull_run_files(
         raise ValueError(f"Destination already exists (use a new directory or --force): {dest}")
     if max_file_mib is not None and (isinstance(max_file_mib, bool) or not isinstance(max_file_mib, int) or max_file_mib < 0):
         raise ValueError("max_file_mib must be a non-negative integer")
-    if paths_only and not paths:
-        raise ValueError("--paths-only requires at least one --path")
+    if paths_only and not (paths or shared_paths):
+        raise ValueError("--paths-only requires at least one --path or --shared-path")
     if paths_only and artifacts:
         raise ValueError("--paths-only cannot be combined with --artifact")
 
-    meta = ssh_call(host, "pull", {
-        "run_id": run_id,
-        "max_file_mib": max_file_mib,
-        "artifacts": list(artifacts),
-        "paths": list(paths),
-        "paths_only": paths_only,
-    })
+    if run_id is None:
+        if not shared_paths:
+            raise ValueError("pull without run_id requires at least one --shared-path (shared_paths)")
+        if artifacts or paths or max_file_mib is not None:
+            raise ValueError("--artifact, --path, and --max-file-mib require a run_id")
+        if not workspace or not workspace.get("project_id") or not workspace.get("shared_dir"):
+            raise ValueError("Pulling shared_paths without run_id requires a managed project repo")
+        meta = ssh_call(host, "pull_shared", {
+            "workspace": workspace,
+            "shared_paths": list(shared_paths),
+        })
+    else:
+        meta = ssh_call(host, "pull", {
+            "run_id": run_id,
+            "max_file_mib": max_file_mib,
+            "artifacts": list(artifacts),
+            "paths": list(paths),
+            "shared_paths": list(shared_paths),
+            "paths_only": paths_only,
+        })
     stage_id = meta.get("stage_id", "")
     stage_dir = meta.get("stage_dir", "")
     staged_files = list(meta.get("staged_files") or ())
@@ -643,9 +658,12 @@ def pull_run_files(
                 ssh_call(host, "pull_cleanup", {"stage_id": stage_id}, timeout=30)
 
     clean_meta = {k: v for k, v in meta.items() if k not in ("stage_id", "stage_dir", "staged_files")}
-    result = {"run_id": run_id, "destination": str(dest), **clean_meta}
+    base_info = {"run_id": run_id} if run_id is not None else {"host": host["name"]}
+    result = {**base_info, "destination": str(dest), **clean_meta}
     if meta.get("workdir_files"):
         result["workdir_destination"] = str(dest / "workspace")
+    if meta.get("shared_files"):
+        result["shared_destination"] = str(dest / "shared")
     return result
 
 
