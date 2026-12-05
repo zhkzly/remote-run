@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -2070,8 +2071,10 @@ class RemoteWorkerTests(unittest.TestCase):
             root = base / "remote_root"
             bin_dir = base / "bin"
             bin_dir.mkdir(parents=True)
-            for tool in ("bash", "tmux", "rsync"):
+            for tool in ("tmux", "rsync"):
                 make_exec(bin_dir / tool)
+            real_bash = shutil.which("bash") or "/bin/bash"
+            (bin_dir / "bash").symlink_to(real_bash)
             make_exec(
                 bin_dir / "nvidia-smi",
                 "#!/bin/sh\n"
@@ -2143,8 +2146,24 @@ class RemoteWorkerTests(unittest.TestCase):
                 f"import fcntl,os,time; fd=os.open({str(ext_lock)!r},os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(20)",
             ], stdout=subprocess.PIPE, text=True)
             try:
-                assert ext_proc.stdout is not None and ext_proc.stdout.readline().strip() == "locked"
+                self.assertIsNotNone(ext_proc.stdout)
+                self.assertEqual(ext_proc.stdout.readline().strip(), "locked")
                 self.assertTrue(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+                # Concurrent LOCK_SH holder must NOT cause _probe_gpu_lock_held to report busy.
+                sh_lock = locks_dir / "gpu-GPU-SH.lock"
+                sh_proc = subprocess.Popen([
+                    sys.executable, "-c",
+                    f"import fcntl,os,time; fd=os.open({str(sh_lock)!r},os.O_RDONLY|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_SH); print('sh_locked',flush=True); time.sleep(20)",
+                ], stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertIsNotNone(sh_proc.stdout)
+                    self.assertEqual(sh_proc.stdout.readline().strip(), "sh_locked")
+                    self.assertFalse(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-SH"))
+                finally:
+                    if sh_proc.stdout is not None:
+                        sh_proc.stdout.close()
+                    sh_proc.kill()
+                    sh_proc.wait(timeout=5)
                 doc_ext = rw.control({
                     "protocol_version": rw.PROTOCOL_VERSION,
                     "action": "doctor",
@@ -2220,7 +2239,7 @@ class RemoteWorkerTests(unittest.TestCase):
                         time.sleep(0.05)
                     self.assertTrue(rw.read_json(j_gpu_sess / "state.json").get("waiting_for_lock"))
 
-                    # CPU job using SAME session s1 finishes immediately!
+                    # CPU job using SAME session s1 finishes immediately and gets oom_score_adj >= 500 ONLY while GPU lock is held!
                     j_cpu_sess = root / "runs" / "run-cpu-sess"
                     (j_cpu_sess / "artifacts").mkdir(parents=True)
                     rw.write_json(j_cpu_sess / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_cpu_sess.name})
@@ -2231,19 +2250,27 @@ class RemoteWorkerTests(unittest.TestCase):
                         "session_key": rw.session_key_for(str(wdir), "s1"),
                         "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
                         "effective_path": trusted, "trusted_path": trusted,
-                        "argv": [sys.executable, "-c", "print(open('/proc/self/oom_score_adj').read().strip())"],
+                        "argv": [
+                            sys.executable, "-c",
+                            "import os; open(os.path.join(os.environ['REMOTE_RUN_ARTIFACTS'], 'oom.txt'), 'w')"
+                            ".write(open('/proc/self/oom_score_adj').read().strip())",
+                        ],
                         "shell": "",
                     })
                     rw.write_json(j_cpu_sess / "state.json", {
                         "run_id": j_cpu_sess.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
                     })
+                    parent_oom_before = int(Path("/proc/self/oom_score_adj").read_text().strip()) if sys.platform.startswith("linux") else 0
                     rw.worker(root, j_cpu_sess)
                     st_cpu = rw.state_of(j_cpu_sess, root, trusted)
                     self.assertEqual(st_cpu["status"], "completed")
-                    # On Linux, CPU child on GPU-managed host has oom_score_adj >= 500 while parent stays lower.
-                    if sys.platform.startswith("linux") and (j_cpu_sess / "run.log").exists():
-                        oom_child = int((j_cpu_sess / "run.log").read_text().strip().splitlines()[-1])
-                        self.assertGreaterEqual(oom_child, 500)
+                    if sys.platform.startswith("linux"):
+                        parent_oom_after = int(Path("/proc/self/oom_score_adj").read_text().strip())
+                        child_oom = int((j_cpu_sess / "artifacts" / "oom.txt").read_text().strip())
+                        self.assertEqual(parent_oom_after, parent_oom_before)
+                        self.assertGreaterEqual(child_oom, 500)
+                        if parent_oom_before < 500:
+                            self.assertGreater(child_oom, parent_oom_before)
                 finally:
                     rw.write_json(j_gpu_sess / "cancel.request", {"requested_at": rw.now()})
                     gpu_worker_proc.terminate()
@@ -2254,27 +2281,234 @@ class RemoteWorkerTests(unittest.TestCase):
                 ext_proc.kill()
                 ext_proc.wait(timeout=5)
 
-            # 5. worker(timeout_sec=0.25) enforces timeout cleanly and releases GPU lock.
+            # 4b. With zero active GPU locks on GPU-managed host, CPU child & GPU child keep baseline oom_score_adj.
+            if sys.platform.startswith("linux"):
+                parent_oom = int(Path("/proc/self/oom_score_adj").read_text().strip())
+                for run_name, lgpus, luuids, lkeys in (
+                    ("run-cpu-idle", [], [], []),
+                    ("run-gpu-oom", [0], ["GPU-0"], ["gpu-GPU-0"]),
+                ):
+                    jr = root / "runs" / run_name
+                    (jr / "artifacts").mkdir(parents=True)
+                    rw.write_json(jr / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": jr.name})
+                    rw.write_json(jr / "request.json", {
+                        "host": "box", "gpu_managed": True, "gpus": lgpus, "gpu_uuids": luuids, "gpu_lock_keys": lkeys,
+                        "locks_dir": str(locks_dir), "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                        "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                        "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                        "effective_path": trusted, "trusted_path": trusted,
+                        "argv": [
+                            sys.executable, "-c",
+                            "import os; open(os.path.join(os.environ['REMOTE_RUN_ARTIFACTS'], 'oom.txt'), 'w')"
+                            ".write(open('/proc/self/oom_score_adj').read().strip())",
+                        ],
+                        "shell": "",
+                    })
+                    rw.write_json(jr / "state.json", {
+                        "run_id": jr.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+                    })
+                    rw.worker(root, jr)
+                    self.assertEqual(rw.state_of(jr, root, trusted)["status"], "completed")
+                    child_oom = int((jr / "artifacts" / "oom.txt").read_text().strip())
+                    self.assertEqual(child_oom, parent_oom)
+
+            # 4c. After acquiring GPU locks, waiting on session_lock MUST clear waiting_for_lock=False.
+            sess_wait_dir = root / "sessions"
+            rw.private_directory(sess_wait_dir)
+            sess_wait_key = rw.session_key_for(str(wdir), "sess-wait")
+            sess_wait_lock = sess_wait_dir / f"{sess_wait_key}.lock"
+            sess_holder = subprocess.Popen([
+                sys.executable, "-c",
+                f"import fcntl,os,time; fd=os.open({str(sess_wait_lock)!r},os.O_RDWR|os.O_CREAT,0o600); "
+                "fcntl.flock(fd,fcntl.LOCK_EX); print('held',flush=True); time.sleep(20)",
+            ], stdout=subprocess.PIPE, text=True)
+            j_sess_wait = root / "runs" / "run-gpu-sess-wait"
+            (j_sess_wait / "artifacts").mkdir(parents=True)
+            rw.write_json(j_sess_wait / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_sess_wait.name})
+            rw.write_json(j_sess_wait / "request.json", {
+                "host": "box", "gpu_managed": True, "gpus": [0], "gpu_uuids": ["GPU-0"],
+                "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir),
+                "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "sess-wait",
+                "session_key": sess_wait_key,
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted, "argv": ["true"], "shell": "",
+            })
+            rw.write_json(j_sess_wait / "state.json", {
+                "run_id": j_sess_wait.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            sess_worker = None
+            try:
+                self.assertIsNotNone(sess_holder.stdout)
+                self.assertEqual(sess_holder.stdout.readline().strip(), "held")
+                sess_worker = subprocess.Popen(
+                    [sys.executable, "-B", rw.__file__, "_worker", str(root), str(j_sess_wait)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                w_end = time.monotonic() + 5.0
+                observed_state = {}
+                while time.monotonic() < w_end:
+                    observed_state = rw.read_json(j_sess_wait / "state.json")
+                    if observed_state.get("held_gpu_locks") == ["gpu-GPU-0"] and not observed_state.get("waiting_for_lock"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(observed_state.get("status"), "queued")
+                self.assertEqual(observed_state.get("held_gpu_locks"), ["gpu-GPU-0"])
+                self.assertFalse(observed_state.get("waiting_for_lock"))
+            finally:
+                if sess_holder.stdout is not None:
+                    sess_holder.stdout.close()
+                sess_holder.kill()
+                sess_holder.wait(timeout=5)
+                if sess_worker is not None:
+                    try:
+                        sess_worker.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        sess_worker.kill()
+                        sess_worker.wait(timeout=5)
+            self.assertEqual(rw.state_of(j_sess_wait, root, trusted)["status"], "completed")
+
+            # 5. worker(timeout_sec=...) escalates SIGTERM-ignoring leader + grandchild cleanly (without redundant delay or empty boot_id hang).
+            pids_file = base / "timeout_pids.json"
             j_to = root / "runs" / "run-timeout-1"
             (j_to / "artifacts").mkdir(parents=True)
             rw.write_json(j_to / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_to.name})
             rw.write_json(j_to / "request.json", {
                 "host": "box", "gpu_managed": True, "gpus": [0], "gpu_uuids": ["GPU-0"],
-                "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir), "timeout_sec": 0.25,
+                "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir), "timeout_sec": 0.6,
+                "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted,
+                "argv": [
+                    sys.executable, "-c",
+                    "import json, os, signal, subprocess, sys, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+                    f"open({str(pids_file)!r}, 'w').write(json.dumps({{'leader': os.getpid(), 'grandchild': gc.pid}}))\n"
+                    "time.sleep(30)\n",
+                ],
+                "shell": "",
+            })
+            rw.write_json(j_to / "state.json", {
+                "run_id": j_to.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            t_to0 = time.monotonic()
+            rw.worker(root, j_to)
+            to_elapsed = time.monotonic() - t_to0
+            st_to = rw.state_of(j_to, root, trusted)
+            self.assertEqual(st_to["status"], "timed_out")
+            self.assertEqual(st_to["exit_code"], -signal.SIGKILL)
+            self.assertIn("timed out", st_to["error"])
+            self.assertLess(to_elapsed, 8.0)
+            self.assertFalse(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+            pids = json.loads(pids_file.read_text())
+            for pname in ("leader", "grandchild"):
+                reap_deadline = time.monotonic() + 0.5
+                while True:
+                    try:
+                        os.kill(pids[pname], 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() >= reap_deadline:
+                        self.fail(f"{pname} pid {pids[pname]} still alive after timeout kill")
+                    time.sleep(0.02)
+
+            # 5b. Empty boot_identity() must NOT prevent timeout kill; concurrent cancel stops timeout cleanly.
+            j_to_nb = root / "runs" / "run-timeout-noboot"
+            (j_to_nb / "artifacts").mkdir(parents=True)
+            rw.write_json(j_to_nb / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_to_nb.name})
+            rw.write_json(j_to_nb / "request.json", {
+                "host": "box", "gpu_managed": False, "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [],
+                "locks_dir": "", "timeout_sec": 0.2,
                 "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
                 "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
                 "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
                 "effective_path": trusted, "trusted_path": trusted,
                 "argv": [sys.executable, "-c", "import time; time.sleep(20)"], "shell": "",
             })
-            rw.write_json(j_to / "state.json", {
-                "run_id": j_to.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            rw.write_json(j_to_nb / "state.json", {
+                "run_id": j_to_nb.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
             })
-            rw.worker(root, j_to)
-            st_to = rw.state_of(j_to, root, trusted)
-            self.assertEqual(st_to["status"], "timed_out")
-            self.assertIn("timed out", st_to["error"])
-            self.assertFalse(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+            t_nb0 = time.monotonic()
+            with mock.patch.object(rw, "boot_identity", return_value=""):
+                rw.worker(root, j_to_nb)
+            nb_elapsed = time.monotonic() - t_nb0
+            st_nb = rw.state_of(j_to_nb, root, trusted)
+            self.assertLess(nb_elapsed, 5.0)
+            self.assertEqual(st_nb["status"], "timed_out")
+            self.assertLess(st_nb["exit_code"], 0)
+
+            cancel_ready = base / "cancel_ready.flag"
+            j_to_cancel = root / "runs" / "run-timeout-cancel"
+            (j_to_cancel / "artifacts").mkdir(parents=True)
+            rw.write_json(j_to_cancel / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_to_cancel.name})
+            rw.write_json(j_to_cancel / "request.json", {
+                "host": "box", "gpu_managed": False, "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [],
+                "locks_dir": "", "timeout_sec": 0.5,
+                "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted,
+                "argv": [
+                    sys.executable, "-c",
+                    "import pathlib, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.6), sys.exit(143)))\n"
+                    f"pathlib.Path({str(cancel_ready)!r}).write_text('ready')\n"
+                    "time.sleep(20)\n",
+                ],
+                "shell": "",
+            })
+            rw.write_json(j_to_cancel / "state.json", {
+                "run_id": j_to_cancel.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            cancel_proc = subprocess.Popen(
+                [sys.executable, "-B", rw.__file__, "_worker", str(root), str(j_to_cancel)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                c_deadline = time.monotonic() + 5.0
+                c_state = {}
+                while time.monotonic() < c_deadline:
+                    c_state = rw.read_json(j_to_cancel / "state.json")
+                    if c_state.get("status") == "running" and cancel_ready.exists():
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(c_state.get("status"), "running")
+                self.assertTrue(cancel_ready.exists())
+                rw.remote_cancel(root, j_to_cancel, trusted, grace_sec=2.0)
+                cancel_proc.wait(timeout=5)
+            finally:
+                if cancel_proc.poll() is None:
+                    cancel_proc.kill()
+                    cancel_proc.wait(timeout=5)
+            self.assertEqual(rw.state_of(j_to_cancel, root, trusted)["status"], "cancelled")
+
+            # 5c. sync_manifest_sha256 persisted by reconcile_synced_manifest and validated/propagated by remote_submit & state_of.
+            digest_val = "a" * 64
+            rw.reconcile_synced_manifest(root, str(wdir), {}, [], [], sync_manifest_sha256="not-a-sha")
+            self.assertNotIn("sync_manifest_sha256", rw._read_workspace_marker(wdir))
+            rw.reconcile_synced_manifest(root, str(wdir), {}, [], [], sync_manifest_sha256=digest_val)
+            self.assertEqual(rw._read_workspace_marker(wdir)["sync_manifest_sha256"], digest_val)
+            j_sub_dig = root / "runs" / "run-submit-digest"
+            rec_dig = rw.remote_submit(
+                root,
+                j_sub_dig,
+                {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                {
+                    "host": "box", "gpus": [], "path_layers": [], "config_env": {}, "invocation_env": {},
+                    "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                    "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                    "argv": ["true"], "shell": "",
+                },
+                "# worker\n",
+                trusted,
+                {"PATH": trusted},
+            )
+            self.assertEqual(rec_dig["sync_manifest_sha256"], digest_val)
+            self.assertEqual(rw.state_of(j_sub_dig, root, trusted)["sync_manifest_sha256"], digest_val)
+            rw.write_json(j_sub_dig / "request.json", {**rw.read_json(j_sub_dig / "request.json"), "sync_manifest_sha256": "bad-digest"})
+            self.assertNotIn("sync_manifest_sha256", rw.state_of(j_sub_dig, root, trusted))
 
             # 6. Queued startup-grace run beyond 5s (<120s) stays visible in starting_runs via tmux has-session.
             j_boot = root / "runs" / "run-boot-slow"

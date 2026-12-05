@@ -62,35 +62,37 @@ def _run_service_rpc() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument(
+    common_no_host = argparse.ArgumentParser(add_help=False)
+    common_no_host.add_argument(
         "--config", type=Path, default=argparse.SUPPRESS,
         help=f"Host config path (default: $REMOTE_RUN_CONFIG or {default_hosts_config_path()})",
     )
+    common_no_host.add_argument(
+        "--pretty", action="store_true", default=argparse.SUPPRESS,
+        help="Pretty-print JSON output",
+    )
+
+    common = argparse.ArgumentParser(add_help=False, parents=[common_no_host])
     common.add_argument(
         "--host", default=argparse.SUPPRESS,
         help="Host alias from hosts.toml (default: binding or default_host)",
-    )
-    common.add_argument(
-        "--pretty", action="store_true", default=argparse.SUPPRESS,
-        help="Pretty-print JSON output",
     )
 
     parser = argparse.ArgumentParser(prog="remote-run", description=__doc__, parents=[common])
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="action", required=True)
 
-    sub.add_parser("hosts", parents=[common], help="List configured remote hosts")
+    sub.add_parser("hosts", parents=[common_no_host], help="List configured remote hosts")
 
-    host_p = sub.add_parser("host", parents=[common], help="Probe an SSH target or incrementally upsert a host in hosts.toml")
+    host_p = sub.add_parser("host", parents=[common_no_host], help="Probe an SSH target or incrementally upsert a host in hosts.toml")
     host_sub = host_p.add_subparsers(dest="host_action", required=True)
-    hp_p = host_sub.add_parser("probe", parents=[common], help="Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, tools)")
+    hp_p = host_sub.add_parser("probe", parents=[common_no_host], help="Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, tools)")
     hp_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
     hp_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
     hp_p.add_argument("--root", default="", help=f"Candidate remote state root to inspect (default: {DEFAULT_REMOTE_ROOT})")
     hp_p.add_argument("--path", action="append", default=[], help="Extra remote PATH entries for probing (repeatable)")
 
-    hu_p = host_sub.add_parser("upsert", parents=[common], help="Create or merge-update a host entry in hosts.toml")
+    hu_p = host_sub.add_parser("upsert", parents=[common_no_host], help="Create or merge-update a host entry in hosts.toml")
     hu_p.add_argument("name", help="Host alias in hosts.toml")
     hu_p.add_argument("--ssh", default="", help="SSH alias from ~/.ssh/config or user@host (required when creating)")
     hu_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
@@ -109,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     hu_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     hu_p.add_argument("--replace", action="store_true", help="Replace existing host entry instead of merging")
 
-    init_p = sub.add_parser("init", parents=[common], help="Probe an SSH target and add it to hosts.toml")
+    init_p = sub.add_parser("init", parents=[common_no_host], help="Probe an SSH target and add it to hosts.toml")
     init_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
     init_p.add_argument("--name", default="", help="Host alias in hosts.toml (default: derived from target)")
     init_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
@@ -155,18 +157,6 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--path", action="append", default=[], help="Extra PATH entry to include in probe (repeatable)")
     doc_p.add_argument("--check-cmd", action="append", default=[], help="Bare executable or literal path to verify (repeatable)")
     doc_p.add_argument("--check-path", action="append", default=[], help="Read-only remote path check (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)")
-    doc_p.add_argument("--min-vram-gib", type=float, default=None, help="Placement filter on --all: minimum per-GPU VRAM (GiB)")
-    doc_p.add_argument("--min-ram-gib", type=float, default=None, help="Placement filter on --all: minimum available host RAM (GiB)")
-    doc_p.add_argument("--min-cpus", type=int, default=None, help="Placement filter on --all: minimum CPU count")
-    doc_p.add_argument("--min-disk-gib", type=float, default=None, help="Placement filter on --all: minimum root disk free space (GiB)")
-    doc_p.add_argument("--exclude-wsl2", action="store_true", help="Placement filter on --all: exclude WSL2 hosts")
-    doc_p.add_argument("--allow-unbound", action="store_true", help="Placement option on --all: allow unbound hosts even if repo has bindings")
-    doc_p.add_argument("--no-gpu", action="store_true", help="Placement option on --all: rank for CPU-only execution")
-    doc_p.add_argument("--gpus", default="", help="Placement option on --all: GPU indices to evaluate")
-    doc_p.add_argument("--policy", choices=("fit", "fast"), default="fit", help="Placement ranking policy on --all: 'fit' (pack small) or 'fast' (fastest)")
-    doc_p.add_argument("--prefer-host", action="append", default=[], help="Soft host preference for --all placement (repeatable)")
-    doc_p.add_argument("--candidate-host", action="append", default=[], help="Restrict --all placement evaluation to listed host aliases (repeatable)")
-    doc_p.add_argument("--exclude-host", action="append", default=[], help="Exclude host alias from --all placement evaluation (repeatable)")
     doc_p.add_argument("--session", default="", help="Include saved session cwd when checking relative commands")
     doc_p.add_argument("--all", action="store_true", help="Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts")
 
@@ -186,9 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     pu_p.add_argument("--compress", action="store_true", help="Enable rsync wire compression (off by default for binary payloads)")
     pu_p.add_argument("--dry-run", action="store_true", help="Preview uploads, skips, and conflicts without mutating")
 
-    tr_p = sub.add_parser("transfer", help="Stream project files/dirs from one remote host to another via local relay")
-    tr_p.add_argument("--config", type=Path, default=None, help="Path to hosts.toml (default: $XDG_CONFIG_HOME/remote-run/hosts.toml)")
-    tr_p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+    tr_p = sub.add_parser("transfer", parents=[common_no_host], help="Stream project files/dirs from one remote host to another via local relay")
     tr_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     tr_p.add_argument("--from-host", required=True, type=identifier, help="Source host alias")
     tr_p.add_argument("--to-host", required=True, type=identifier, help="Destination host alias")
@@ -218,21 +206,8 @@ def build_parser() -> argparse.ArgumentParser:
     ex_p.add_argument("--raw-log", action="store_true", help="Disable carriage-return folding and include base64 bytes")
     ex_p.add_argument("--print-log", action="store_true", help="Print log text to stdout and metadata JSON to stderr")
     ex_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB)")
-    ex_p.add_argument("--if-busy", choices=("queue", "fail"), default=None, help="GPU lock contention policy: 'queue' (default for explicit --host) or 'fail' (default for --auto)")
+    ex_p.add_argument("--if-busy", choices=("queue", "fail"), default="queue", help="Contention policy: 'queue' (default) or 'fail' (return status=busy without queueing)")
     ex_p.add_argument("--timeout", type=float, default=None, help="Max remote child runtime in seconds after lock acquisition before SIGTERM->SIGKILL")
-    ex_p.add_argument("--auto", action="store_true", help="Opt-in stateless pool placement across admissible idle hosts (never falls back after unconfirmed submit)")
-    ex_p.add_argument("--policy", choices=("fit", "fast"), default="fit", help="Pool placement ranking with --auto: 'fit' (default) or 'fast'")
-    ex_p.add_argument("--prefer-host", action="append", default=[], help="Soft host preference order with --auto (repeatable)")
-    ex_p.add_argument("--min-vram-gib", type=float, default=None, help="With --auto: minimum per-GPU VRAM (GiB)")
-    ex_p.add_argument("--min-ram-gib", type=float, default=None, help="With --auto: minimum available host RAM (GiB)")
-    ex_p.add_argument("--min-cpus", type=int, default=None, help="With --auto: minimum CPU count")
-    ex_p.add_argument("--min-disk-gib", type=float, default=None, help="With --auto: minimum root disk free space (GiB)")
-    ex_p.add_argument("--require-path", action="append", default=[], help="With --auto: required remote path (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)")
-    ex_p.add_argument("--require-cmd", action="append", default=[], help="With --auto: required remote command on PATH (repeatable)")
-    ex_p.add_argument("--exclude-wsl2", action="store_true", help="With --auto: exclude WSL2 hosts")
-    ex_p.add_argument("--allow-unbound", action="store_true", help="With --auto: allow unbound hosts even if repo has bindings")
-    ex_p.add_argument("--candidate-host", action="append", default=[], help="With --auto: restrict candidate hosts (repeatable)")
-    ex_p.add_argument("--exclude-host", action="append", default=[], help="With --auto: exclude host alias (repeatable)")
     ex_p.add_argument("command", nargs=argparse.REMAINDER, help="Command argv after '--' (e.g. -- cargo test)")
 
     st_p = sub.add_parser("status", parents=[common], help="Inspect run status/log, or list recent runs")
@@ -299,37 +274,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_require_dict(args, *, paths_attr: str = "", cmds_attr: str = "") -> dict | None:
-    req: dict = {}
-    if getattr(args, "min_vram_gib", None) is not None:
-        req["min_vram_gib"] = args.min_vram_gib
-    if getattr(args, "min_ram_gib", None) is not None:
-        req["min_ram_gib"] = args.min_ram_gib
-    if getattr(args, "min_cpus", None) is not None:
-        req["min_cpus"] = args.min_cpus
-    if getattr(args, "min_disk_gib", None) is not None:
-        req["min_disk_gib"] = args.min_disk_gib
-    if paths_attr:
-        pvals = getattr(args, paths_attr, None) or []
-        if pvals:
-            req["paths"] = list(pvals)
-    if cmds_attr:
-        cvals = getattr(args, cmds_attr, None) or []
-        if cvals:
-            req["cmds"] = list(cvals)
-    cand_hosts = getattr(args, "candidate_host", None) or []
-    if cand_hosts:
-        req["hosts"] = list(cand_hosts)
-    excl_hosts = getattr(args, "exclude_host", None) or []
-    if excl_hosts:
-        req["exclude_hosts"] = list(excl_hosts)
-    if getattr(args, "exclude_wsl2", False):
-        req["exclude_wsl2"] = True
-    if getattr(args, "allow_unbound", False):
-        req["allow_unbound"] = True
-    return req or None
-
-
 def _default_repo(explicit: Path | None, no_project: bool) -> Path | None:
     if no_project:
         return None
@@ -345,6 +289,8 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     cli_host = getattr(args, "host", None)
     pretty = bool(getattr(args, "pretty", False))
     act = args.action
+    if cli_host is not None and act in ("hosts", "host", "init", "transfer"):
+        raise ValueError(f"--host is not supported with `{act}`")
 
     if act == "hosts":
         return svc.op_hosts(config=config_path), pretty, False
@@ -392,11 +338,6 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         return svc.op_doctor(
             repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,
             paths=args.path, check_cmds=args.check_cmd, check_paths=args.check_path,
-            require=_build_require_dict(args),
-            policy=args.policy,
-            prefer_hosts=args.prefer_host,
-            no_gpu=args.no_gpu,
-            gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
             session=args.session, all_hosts=args.all,
             config=config_path,
         ), pretty, False
@@ -433,10 +374,6 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             max_untracked_mib=args.max_untracked_mib,
             if_busy=args.if_busy,
             timeout_sec=args.timeout,
-            auto_host=args.auto,
-            require=_build_require_dict(args, paths_attr="require_path", cmds_attr="require_cmd"),
-            policy=args.policy,
-            prefer_hosts=args.prefer_host,
             config=config_path, emit_banner=True,
         )
         return out, pretty, bool(args.print_log or args.follow)

@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -27,11 +28,11 @@ from remote_worker import (
     open_lock,
     private_directory,
     remote_path,
+    validate_check_path_spec,
     validate_gpu_indices,
     validate_path_entry,
     write_private_text,
 )
-from remote_run_local import placement
 from remote_run_local.config import (
     default_hosts_config_path,
     delete_binding,
@@ -49,12 +50,20 @@ from remote_run_local.config import (
     select_host_from_catalog,
     ssh_target,
     update_binding_atomic,
+    xdg_config_root,
 )
 from remote_run_local.transfer import pull_run_files, push_data, sync_workspace, transfer_between_hosts
 from remote_run_local.transport import evict_ssh_control, local_cache_dir, ssh_call, workspace_lease
 
 
 _RUN_INDEX_LIMIT = 500
+
+
+def _canonical_config_str(cfg_path: Path) -> str:
+    try:
+        return str(cfg_path.expanduser().resolve())
+    except OSError:
+        return os.path.abspath(os.path.expanduser(str(cfg_path)))
 
 
 def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: str = "") -> None:
@@ -65,7 +74,7 @@ def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: st
         state_dir = local_cache_dir("state")
         private_directory(state_dir)
         index_path = state_dir / "run-index.jsonl"
-        cfg_str = str(cfg_path)
+        cfg_str = _canonical_config_str(cfg_path)
         entry = {
             "run_id": run_id,
             "host": host_name,
@@ -99,12 +108,32 @@ def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | No
     if not run_id or not valid_hosts:
         return None
     with suppress(OSError, ValueError):
-        index_path = local_cache_dir("state") / "run-index.jsonl"
-        if not index_path.exists() or index_path.is_symlink() or not index_path.is_file():
+        state_dir = local_cache_dir("state")
+        uid = os.geteuid()
+        parent_st = os.lstat(state_dir.parent)
+        state_st = os.lstat(state_dir)
+        if (
+            stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != uid or (parent_st.st_mode & 0o002)
+        ):
             return None
-        cfg_str = str(cfg_path)
-        fallback: str | None = None
-        lines = index_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if (
+            stat.S_ISLNK(state_st.st_mode) or not stat.S_ISDIR(state_st.st_mode)
+            or state_st.st_uid != uid or (state_st.st_mode & 0o022)
+        ):
+            return None
+        index_path = state_dir / "run-index.jsonl"
+        fd = os.open(index_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        try:
+            idx_st = os.fstat(fd)
+            if not stat.S_ISREG(idx_st.st_mode) or idx_st.st_uid != uid or (idx_st.st_mode & 0o022):
+                return None
+        except BaseException:
+            os.close(fd)
+            raise
+        cfg_str = _canonical_config_str(cfg_path)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
         for line in reversed(lines):
             if not line.strip():
                 continue
@@ -114,14 +143,11 @@ def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | No
                 continue
             if not isinstance(obj, dict) or obj.get("run_id") != run_id:
                 continue
-            hname = obj.get("host")
-            if not isinstance(hname, str) or hname not in valid_hosts:
+            if obj.get("config") != cfg_str:
                 continue
-            if obj.get("config") == cfg_str:
+            hname = obj.get("host")
+            if isinstance(hname, str) and hname in valid_hosts:
                 return hname
-            if fallback is None:
-                fallback = hname
-        return fallback
     return None
 
 
@@ -168,7 +194,9 @@ def continuation(
 ) -> str:
     prefix = ["remote-run"]
     if config_path is not None:
-        prefix.extend(["--config", str(config_path.absolute())])
+        cfg_abs = _canonical_config_str(config_path)
+        if cfg_abs != _canonical_config_str(xdg_config_root() / "hosts.toml"):
+            prefix.extend(["--config", cfg_abs])
     prefix.extend(["--host", host["name"]])
     status_cmd = shlex.join([*prefix, "status", run_id, "--wait", "30"])
     until_done_cmd = shlex.join([*prefix, "status", run_id, "--until-done"])
@@ -182,7 +210,7 @@ def continuation(
         holders = state.get("blocked_by_runs") or []
         alt = (
             f" Other bound host(s) for this repo: {', '.join(other_bound_hosts)} "
-            "(check availability with remote_doctor all_hosts=true; cancel and re-submit there if idle and suitable)."
+            "(check availability with doctor --all / remote_doctor(all_hosts=true); cancel and re-submit there if idle and suitable)."
             if other_bound_hosts else ""
         )
         formatted_holders: list[str] = []
@@ -760,7 +788,7 @@ def _doctor_ssh_call(host_cfg: dict, payload: dict, *, timeout: float = 25) -> d
 def _prepare_check_paths(specs: list[str] | tuple[str, ...], config_env: dict[str, str]) -> list[str | dict]:
     prepared: list[str | dict] = []
     for raw in specs:
-        spec = placement.validate_check_path_spec(raw)
+        spec = validate_check_path_spec(raw)
         if spec.startswith("env:"):
             body = spec[len("env:"):]
             var, _, sub = body.partition("/")
@@ -780,16 +808,6 @@ def _prepare_check_paths(specs: list[str] | tuple[str, ...], config_env: dict[st
     return prepared
 
 
-def _dedup_preserve(items: list[str] | tuple[str, ...]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for x in items:
-        if x not in seen:
-            seen.add(x)
-            out.append(x)
-    return out
-
-
 def _doctor_all_hosts(
     cfg_path: Path,
     *,
@@ -805,7 +823,7 @@ def _doctor_all_hosts(
     repo_path = Path(repo) if repo is not None else None
     cli_paths = list(paths)
     cli_cmds = list(check_cmds)
-    cli_check_paths = [placement.validate_check_path_spec(p) for p in check_paths]
+    cli_check_paths = [validate_check_path_spec(p) for p in check_paths]
 
     preloaded_repo = None
     repo_root_str = ""
@@ -1019,61 +1037,24 @@ def op_doctor(
     paths: list[str] = (),
     check_cmds: list[str] = (),
     check_paths: list[str] = (),
-    require: dict | None = None,
-    policy: str = "fit",
-    prefer_hosts: list[str] = (),
-    no_gpu: bool = False,
-    gpus: list[int] | None = None,
     session: str = "",
     all_hosts: bool = False,
     config: str | Path | None = None,
 ) -> dict:
     cfg_path = resolve_config_path(config)
-    if gpus is not None and no_gpu:
-        raise ValueError("Cannot combine gpus with no_gpu")
-    want_placement = (
-        require is not None
-        or policy != "fit"
-        or bool(prefer_hosts)
-        or no_gpu
-        or (gpus is not None)
-    )
     if all_hosts:
         if host:
             raise ValueError("Cannot combine all_hosts (--all) with an explicit host")
         if session:
             raise ValueError("Cannot combine all_hosts (--all) with session")
-        req_norm = placement.normalize_requirements(require) if want_placement else None
-        merged_cmds = _dedup_preserve([*check_cmds, *(req_norm["cmds"] if req_norm else ())])
-        merged_paths = _dedup_preserve([*check_paths, *(req_norm["paths"] if req_norm else ())])
-        fleet = _doctor_all_hosts(
+        return _doctor_all_hosts(
             cfg_path,
             repo=repo,
             workspace=workspace,
             paths=paths,
-            check_cmds=merged_cmds,
-            check_paths=merged_paths,
+            check_cmds=check_cmds,
+            check_paths=check_paths,
         )
-        if want_placement:
-            assert req_norm is not None
-            if no_gpu:
-                want_gpu = False
-            elif gpus or req_norm["min_vram_gib"] is not None:
-                want_gpu = True
-            else:
-                want_gpu = any(bool(h.get("bound_gpus")) for h in fleet["hosts"])
-            fleet["placement"] = placement.evaluate_fleet(
-                fleet,
-                require=req_norm,
-                want_gpu=want_gpu,
-                requested_gpus=gpus,
-                policy=policy,
-                prefer_hosts=prefer_hosts,
-                checking_sync=False,
-            )
-        return fleet
-    if want_placement:
-        raise ValueError("Placement evaluation flags (require/policy/prefer_hosts/no_gpu/gpus) require all_hosts (--all) on doctor")
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=Path(repo) if repo is not None else None,
@@ -1228,7 +1209,6 @@ def wait_for_status(
     config_path: Path | None = None,
     other_bound_hosts: list[str] | tuple[str, ...] = (),
     return_on_lock_wait_sec: float | None = None,
-    return_on_running: bool = False,
 ) -> dict:
     if not math.isfinite(wait_sec) or wait_sec < 0:
         raise ValueError("--wait must be a finite non-negative number of seconds")
@@ -1242,13 +1222,12 @@ def wait_for_status(
     }
     if return_on_lock_wait_sec is not None:
         status_payload["return_on_lock_wait_sec"] = return_on_lock_wait_sec
-    if return_on_running:
-        status_payload["return_on_running"] = True
     res = ssh_call(
         host,
         "status",
         status_payload,
         timeout=max(60, int(wait_sec) + 30),
+        read_only_transport=True,
     )
     res["detached"] = res["status"] not in TERMINAL
     if res["detached"]:
@@ -1331,6 +1310,7 @@ def follow_run(host: dict, run_id: str, *, raw_log: bool = False) -> dict:
                 "wake_on_output": True,
             },
             timeout=50,
+            read_only_transport=True,
         )
         log_obj = res.get("log", {})
         data = base64.b64decode(log_obj.get("data", ""))
@@ -1346,43 +1326,81 @@ def follow_run(host: dict, run_id: str, *, raw_log: bool = False) -> dict:
             return res
 
 
-def _exec_on_host(
-    cfg_path: Path,
+def op_exec(
     *,
-    repo: str | Path | None,
-    cli_host: str | None,
-    workspace: str,
-    remote_dir: str,
-    argv: list[str] | None,
-    shell: str,
-    no_sync: bool,
-    no_project: bool,
-    session: str,
-    wait: float,
-    follow: bool,
-    gpus: list[int] | None,
-    no_gpu: bool,
-    paths: list[str],
-    env_vars: dict[str, str],
-    run_id: str,
-    tail_bytes: int,
-    raw_log: bool,
-    max_untracked_mib: int | None,
-    emit_banner: bool,
-    effective_if_busy: str,
-    timeout_sec: float | None,
-    confirm_lock_fast: bool,
+    repo: str | Path | None = None,
+    host: str | None = None,
+    workspace: str = "",
+    remote_dir: str = "",
+    argv: list[str] | None = None,
+    shell: str = "",
+    no_sync: bool = False,
+    no_project: bool = False,
+    session: str = "",
+    wait: float = 15.0,
+    follow: bool = False,
+    gpus: list[int] | None = None,
+    no_gpu: bool = False,
+    paths: list[str] = (),
+    env_vars: dict[str, str] | None = None,
+    run_id: str = "",
+    tail_bytes: int = 8192,
+    raw_log: bool = False,
+    max_untracked_mib: int | None = None,
+    if_busy: str = "queue",
+    timeout_sec: float | None = None,
+    config: str | Path | None = None,
+    emit_banner: bool = False,
 ) -> dict:
+    # Strict mutual exclusion and element validation BEFORE any SSH/sync work.
+    if argv is not None and not isinstance(argv, list):
+        raise ValueError("argv must be a list of strings")
+    if not isinstance(shell, str):
+        raise ValueError("shell must be a string")
     has_shell = bool(shell)
+    has_argv = bool(argv)
+    if has_shell and has_argv:
+        raise ValueError("Provide either argv (after '--' / MCP 'argv') OR shell, never both")
+    if not has_shell and not has_argv:
+        raise ValueError("Provide either argv (after '--' / MCP 'argv') or shell")
+    if has_argv:
+        if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
+            raise ValueError("argv must be a list of strings without NUL bytes")
+        if not argv[0] or any(ord(c) < 32 for c in argv[0]):
+            raise ValueError(f"Invalid executable in argv[0]: {argv[0]!r}")
+    if has_shell and "\0" in shell:
+        raise ValueError("shell command cannot contain NUL bytes")
+    if not math.isfinite(wait) or wait < 0:
+        raise ValueError("wait must be a finite non-negative number of seconds")
+    if tail_bytes < 0:
+        raise ValueError("tail_bytes must be non-negative")
+    if follow and (wait != 15.0 or tail_bytes != 8192):
+        raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
+    if no_project and not no_sync:
+        raise ValueError("--no-project requires --no-sync")
+    if no_project and workspace:
+        raise ValueError("--workspace cannot be used with --no-project")
+    if remote_dir and not no_project:
+        raise ValueError("--remote-dir is only for ad-hoc execution with --no-project --no-sync")
+    if not no_project and repo is None:
+        raise ValueError("Project execution requires repo (or pass --no-project --no-sync for ad-hoc execution)")
+    effective_if_busy = "queue" if if_busy is None else if_busy
+    if effective_if_busy not in ("queue", "fail"):
+        raise ValueError(f"Invalid if_busy {if_busy!r}; expected 'queue' or 'fail'")
+    if timeout_sec is not None:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("timeout_sec must be a finite positive number of seconds")
+
+    cfg_path = resolve_config_path(config)
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=None if no_project else Path(repo),  # type: ignore[arg-type]
-        cli_host=cli_host,
+        cli_host=host,
         workspace_override="" if no_project else workspace,
         cli_gpus=gpus,
         cli_no_gpu=no_gpu,
         cli_paths=list(paths),
-        cli_env=env_vars,
+        cli_env=env_vars or {},
         max_untracked_mib=max_untracked_mib,
         inspect_dirty=not no_project,
     )
@@ -1413,7 +1431,7 @@ def _exec_on_host(
         datetime.now(timezone.utc).strftime("rr-%Y%m%dT%H%M%S-") + uuid4().hex[:8]
     )
 
-    if effective_if_busy == "fail" and resolved["gpus"]:
+    if effective_if_busy == "fail" and (resolved["gpus"] or (not no_sync and not no_project)):
         chk = ssh_call(
             host_cfg,
             "check_gpu_locks",
@@ -1445,18 +1463,20 @@ def _exec_on_host(
     other_hosts = _other_bound_hosts(resolved, host_cfg["name"])
     resume = continuation(host_cfg, chosen_run_id, cfg_path)
     submit_state = "before_submit"
+    active_warning: list[str] = []
     try:
         lease_ctx = nullcontext(None) if (no_project and not adhoc_existing) else workspace_lease(host_cfg, ws_info["workdir"])
         with lease_ctx as lease:
             rpc = {"lease": lease}
-            active_warning: list[str] = []
             workdir = ws_info["workdir"]
             shared_dir = ws_info["shared_dir"]
             skipped_for_existing_run = False
+            sync_manifest_sha = ""
             if not no_sync:
                 synced = sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, run_id=chosen_run_id, lease=lease)
                 workdir = synced.get("workdir", workdir)
                 skipped_for_existing_run = bool(synced.get("skipped_for_existing_run"))
+                sync_manifest_sha = str(synced.get("sync_manifest_sha256") or "")
             elif not no_project:
                 # Validate existing managed workspace ownership WITHOUT creating an unsynced empty workspace.
                 prep = ssh_call(host_cfg, "prepare_workspace", {
@@ -1495,6 +1515,8 @@ def _exec_on_host(
                 "shell": shell if has_shell else "",
                 "pull_policy": resolved["pull_policy"],
             }
+            if sync_manifest_sha:
+                request["sync_manifest_sha256"] = sync_manifest_sha
             if effective_if_busy == "fail":
                 request["if_busy"] = "fail"
             if timeout_sec is not None:
@@ -1515,18 +1537,14 @@ def _exec_on_host(
             submit_state = "submitted"
             if emit_banner:
                 print(f"remote-run: run {chosen_run_id} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)
-        fast_confirm = bool(confirm_lock_fast and wait == 0 and not follow and resolved["gpus"])
         if follow:
             out = follow_run(host_cfg, chosen_run_id, raw_log=raw_log)
-        elif wait > 0 or fast_confirm:
-            wait_win = 3.0 if fast_confirm else wait
-            lwc = 0.5 if fast_confirm else (3.0 if wait > 3.0 else None)
+        elif wait > 0:
             try:
                 out = wait_for_status(
-                    host_cfg, chosen_run_id, wait_win, tail_bytes=tail_bytes, raw_log=raw_log,
+                    host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log,
                     config_path=cfg_path, other_bound_hosts=other_hosts,
-                    return_on_lock_wait_sec=lwc,
-                    return_on_running=fast_confirm,
+                    return_on_lock_wait_sec=3.0 if wait > 3.0 else None,
                 )
             except (subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
                 out = {
@@ -1569,202 +1587,6 @@ def _exec_on_host(
     return out
 
 
-def op_exec(
-    *,
-    repo: str | Path | None = None,
-    host: str | None = None,
-    workspace: str = "",
-    remote_dir: str = "",
-    argv: list[str] | None = None,
-    shell: str = "",
-    no_sync: bool = False,
-    no_project: bool = False,
-    session: str = "",
-    wait: float = 15.0,
-    follow: bool = False,
-    gpus: list[int] | None = None,
-    no_gpu: bool = False,
-    paths: list[str] = (),
-    env_vars: dict[str, str] | None = None,
-    run_id: str = "",
-    tail_bytes: int = 8192,
-    raw_log: bool = False,
-    max_untracked_mib: int | None = None,
-    if_busy: str | None = None,
-    timeout_sec: float | None = None,
-    auto_host: bool = False,
-    require: dict | None = None,
-    policy: str = "fit",
-    prefer_hosts: list[str] = (),
-    config: str | Path | None = None,
-    emit_banner: bool = False,
-) -> dict:
-    # Strict mutual exclusion and element validation BEFORE any SSH/sync work.
-    if argv is not None and not isinstance(argv, list):
-        raise ValueError("argv must be a list of strings")
-    if not isinstance(shell, str):
-        raise ValueError("shell must be a string")
-    has_shell = bool(shell)
-    has_argv = bool(argv)
-    if has_shell and has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') OR shell, never both")
-    if not has_shell and not has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') or shell")
-    if has_argv:
-        if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
-            raise ValueError("argv must be a list of strings without NUL bytes")
-        if not argv[0] or any(ord(c) < 32 for c in argv[0]):
-            raise ValueError(f"Invalid executable in argv[0]: {argv[0]!r}")
-    if has_shell and "\0" in shell:
-        raise ValueError("shell command cannot contain NUL bytes")
-    if not math.isfinite(wait) or wait < 0:
-        raise ValueError("wait must be a finite non-negative number of seconds")
-    if tail_bytes < 0:
-        raise ValueError("tail_bytes must be non-negative")
-    if follow and (wait != 15.0 or tail_bytes != 8192):
-        raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
-    if no_project and not no_sync:
-        raise ValueError("--no-project requires --no-sync")
-    if no_project and workspace:
-        raise ValueError("--workspace cannot be used with --no-project")
-    if remote_dir and not no_project:
-        raise ValueError("--remote-dir is only for ad-hoc execution with --no-project --no-sync")
-    if not no_project and repo is None:
-        raise ValueError("Project execution requires repo (or pass --no-project --no-sync for ad-hoc execution)")
-    if if_busy is not None and if_busy not in ("queue", "fail"):
-        raise ValueError(f"Invalid if_busy {if_busy!r}; expected 'queue' or 'fail'")
-    if timeout_sec is not None:
-        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
-            raise ValueError("timeout_sec must be a finite positive number of seconds")
-    if policy not in ("fit", "fast"):
-        raise ValueError(f"Invalid placement policy {policy!r}; expected 'fit' or 'fast'")
-
-    cfg_path = resolve_config_path(config)
-    common_kwargs = {
-        "repo": repo,
-        "workspace": workspace,
-        "remote_dir": remote_dir,
-        "argv": argv,
-        "shell": shell,
-        "no_sync": no_sync,
-        "no_project": no_project,
-        "session": session,
-        "wait": wait,
-        "follow": follow,
-        "gpus": gpus,
-        "no_gpu": no_gpu,
-        "paths": list(paths),
-        "env_vars": env_vars or {},
-        "tail_bytes": tail_bytes,
-        "raw_log": raw_log,
-        "max_untracked_mib": max_untracked_mib,
-        "emit_banner": emit_banner,
-        "timeout_sec": float(timeout_sec) if timeout_sec is not None else None,
-    }
-
-    if not auto_host:
-        if require is not None or prefer_hosts or policy != "fit":
-            raise ValueError("Placement options (require/prefer_hosts/policy) require auto_host=True (--auto) or `doctor --all`")
-        effective_if_busy = if_busy or "queue"
-        return _exec_on_host(
-            cfg_path,
-            cli_host=host,
-            run_id=run_id,
-            effective_if_busy=effective_if_busy,
-            confirm_lock_fast=False,
-            **common_kwargs,
-        )
-
-    if host:
-        raise ValueError("Cannot combine auto_host (--auto) with explicit host")
-    if run_id:
-        raise ValueError("Cannot combine auto_host (--auto) with explicit run_id; pass explicit --host for idempotent retries")
-    if gpus is not None and no_gpu:
-        raise ValueError("Cannot combine gpus with no_gpu")
-
-    effective_if_busy = if_busy or "fail"
-    req_norm = placement.normalize_requirements(require)
-    fleet = _doctor_all_hosts(
-        cfg_path,
-        repo=None if no_project else repo,
-        workspace="" if no_project else workspace,
-        paths=list(paths),
-        check_cmds=req_norm["cmds"],
-        check_paths=req_norm["paths"],
-    )
-    if no_gpu:
-        want_gpu = False
-    elif gpus or req_norm["min_vram_gib"] is not None:
-        want_gpu = True
-    else:
-        want_gpu = any(bool(h.get("bound_gpus")) for h in fleet["hosts"])
-
-    plan = placement.evaluate_fleet(
-        fleet,
-        require=req_norm,
-        want_gpu=want_gpu,
-        requested_gpus=gpus,
-        policy=policy,
-        prefer_hosts=prefer_hosts,
-        checking_sync=(not no_sync and not no_project),
-        workspace_id=fleet.get("workspace_id", "") if not no_project else "",
-    )
-
-    attempted_busy: list[str] = []
-    for cand in plan["idle_candidates"]:
-        res = _exec_on_host(
-            cfg_path,
-            cli_host=cand,
-            run_id="",
-            effective_if_busy="fail",
-            confirm_lock_fast=(wait == 0 and not follow),
-            **common_kwargs,
-        )
-        if res.get("status") == "busy":
-            attempted_busy.append(cand)
-            continue
-        res["placement"] = {
-            "auto_host": True,
-            "selected_host": cand,
-            "policy": policy,
-            "attempted_busy": attempted_busy,
-            "rejected": plan["rejected"],
-            "warnings": plan["warnings"],
-        }
-        return res
-
-    if effective_if_busy == "queue" and plan["busy_candidates"]:
-        chosen = plan["busy_candidates"][0]["host"]
-        res = _exec_on_host(
-            cfg_path,
-            cli_host=chosen,
-            run_id="",
-            effective_if_busy="queue",
-            confirm_lock_fast=False,
-            **common_kwargs,
-        )
-        res["placement"] = {
-            "auto_host": True,
-            "selected_host": chosen,
-            "queued_on_busy": True,
-            "policy": policy,
-            "attempted_busy": attempted_busy,
-            "rejected": plan["rejected"],
-            "warnings": plan["warnings"],
-        }
-        return res
-
-    return {
-        "status": "busy",
-        "submitted": False,
-        "detached": False,
-        "reason": "no_idle_admissible_host",
-        "attempted_busy": attempted_busy,
-        "placement": plan,
-        "_exec_failed": True,
-    }
-
-
 def _select_host_for_run_op(
     config_path: Path,
     host: str | None,
@@ -1772,7 +1594,7 @@ def _select_host_for_run_op(
     *,
     run_id: str | None = None,
 ) -> tuple[dict, dict | None]:
-    if host is None and run_id:
+    if not host and run_id:
         _, catalog_hosts = load_hosts_config(config_path)
         inferred = _lookup_run_host(run_id, config_path, catalog_hosts)
         if inferred is not None:
@@ -1816,7 +1638,7 @@ def op_status(
         proj_filter = project
         if not proj_filter and resolved is not None and resolved["workspace"] is not None:
             proj_filter = resolved["workspace"]["project_id"]
-        return ssh_call(host_cfg, "list", {"limit": limit, "project_id": proj_filter})
+        return ssh_call(host_cfg, "list", {"limit": limit, "project_id": proj_filter}, read_only_transport=True)
 
     rid = identifier(run_id, "run_id")
     if project or limit != 20:
@@ -1950,7 +1772,7 @@ def op_session(
     payload: dict = {"subaction": action, "workdir": wdir}
     if action == "reset":
         payload["name"] = identifier(name, "session")
-    return ssh_call(host_cfg, "session", payload)
+    return ssh_call(host_cfg, "session", payload, read_only_transport=(action == "list"))
 
 
 def op_prune(
@@ -1966,7 +1788,7 @@ def op_prune(
         raise ValueError("days must be a non-negative finite number")
     cfg_path = resolve_config_path(config)
     host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
-    return ssh_call(host_cfg, "prune", {"days": days, "apply": apply, "verbose": verbose})
+    return ssh_call(host_cfg, "prune", {"days": days, "apply": apply, "verbose": verbose}, read_only_transport=(not apply))
 
 
 # === Typed Service Dispatch (for cancellable MCP subprocess invocations) ===

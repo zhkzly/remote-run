@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from remote_run_local import __version__, placement
+from remote_run_local import __version__
 
 CLI = str(Path(__file__).resolve().parent / "remote_run.py")
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
@@ -23,50 +23,28 @@ MAX_PENDING = 32
 MAX_REQUEST_BYTES = 1024 * 1024
 REQUEST = threading.local()
 
-_REQUIRE_SCHEMA = {
-    "type": "object",
-    "description": "Hard placement & readiness constraints evaluated across candidate hosts",
-    "properties": {
-        "min_vram_gib": {"type": "number", "minimum": 0, "description": "Minimum per-GPU VRAM (GiB)"},
-        "min_ram_gib": {"type": "number", "minimum": 0, "description": "Minimum available host RAM (GiB)"},
-        "min_cpus": {"type": "integer", "minimum": 1, "description": "Minimum CPU cores"},
-        "min_disk_gib": {"type": "number", "minimum": 0, "description": "Minimum root disk free space (GiB)"},
-        "paths": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Required non-empty remote paths (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)",
-        },
-        "cmds": {"type": "array", "items": {"type": "string"}, "description": "Required executables on remote PATH"},
-        "hosts": {"type": "array", "items": {"type": "string"}, "description": "Candidate host alias allowlist"},
-        "exclude_hosts": {"type": "array", "items": {"type": "string"}, "description": "Host aliases to exclude"},
-        "exclude_wsl2": {"type": "boolean", "description": "Exclude WSL2 hosts"},
-        "allow_unbound": {"type": "boolean", "description": "Allow unbound hosts even when repo already has bindings"},
-    },
-    "additionalProperties": False,
-}
-
 TOOLS = [
     {
         "name": "remote_hosts",
-        "description": "List configured remote Linux hosts, roots, notes, base PATH/env keys, and optional GPU devices. Returns configured=false if hosts.toml does not exist yet.",
+        "description": "List configured remote hosts (`configured=false` if no hosts.toml).",
         "inputSchema": {
             "type": "object",
-            "properties": {"config": {"type": "string", "description": "Optional path to hosts.toml"}},
+            "properties": {"config": {"type": "string", "description": "hosts.toml"}},
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "remote_host_probe",
-        "description": "Strictly read-only probe of an SSH target (OS/WSL2, CPU/RAM, mounted disks & free GiB, GPUs, bash/tmux/rsync) before adding or updating hosts.toml.",
+        "description": "Read-only SSH target probe (OS/WSL2, CPU/RAM, disks, GPUs, bash/tmux/rsync).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "SSH alias from ~/.ssh/config or user@host"},
-                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional SSH port"},
-                "root": {"type": "string", "description": "Candidate remote state root to inspect (default ~/.local/share/remote-run-v2)"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra remote PATH entries for probing"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "target": {"type": "string", "description": "SSH alias or user@host"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "SSH port"},
+                "root": {"type": "string", "description": "Candidate remote root"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["target"],
             "additionalProperties": False,
@@ -75,28 +53,28 @@ TOOLS = [
     },
     {
         "name": "remote_host_upsert",
-        "description": "Atomically create or merge-update a host entry in hosts.toml (ssh, port, root, gpus, paths/add_paths, env_vars, note, default) without clobbering unrelated fields. Always get user approval first.",
+        "description": "Create or merge-update host in hosts.toml (get approval first).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Host alias in hosts.toml"},
-                "ssh": {"type": "string", "description": "SSH alias from ~/.ssh/config or user@host (required when creating a new host)"},
-                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional SSH port"},
-                "clear_port": {"type": "boolean", "description": "Remove explicit port override"},
-                "root": {"type": "string", "description": "Remote state root (e.g. /data/user/remote-run-v2)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Declared NVIDIA GPU indices"},
-                "clear_gpus": {"type": "boolean", "description": "Remove [gpu] declaration (CPU-only host)"},
-                "locks_dir": {"type": "string", "description": "Optional custom GPU locks directory"},
-                "clear_locks_dir": {"type": "boolean", "description": "Reset GPU locks directory to <root>/locks"},
-                "note": {"type": "string", "description": "Short machine profile note (e.g. GPU VRAM, OS/WSL2, disk)"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace host-wide PATH entries (mutually exclusive with add_paths/remove_paths)"},
-                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append host-wide PATH entries"},
-                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove host-wide PATH entries"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret host-wide literal env vars (never pass raw tokens/passwords)"},
-                "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Host-wide env keys to remove"},
-                "default": {"type": "boolean", "description": "Set as default_host in hosts.toml"},
-                "replace": {"type": "boolean", "description": "Replace existing host entry instead of merging"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "name": {"type": "string", "description": "Host alias"},
+                "ssh": {"type": "string", "description": "SSH target (req on create)"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "clear_port": {"type": "boolean"},
+                "root": {"type": "string", "description": "Remote state root"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "GPU indices"},
+                "clear_gpus": {"type": "boolean"},
+                "locks_dir": {"type": "string", "description": "GPU locks dir"},
+                "clear_locks_dir": {"type": "boolean"},
+                "note": {"type": "string", "description": "Machine note"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH"},
+                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH"},
+                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret env"},
+                "unset_env": {"type": "array", "items": {"type": "string"}},
+                "default": {"type": "boolean"},
+                "replace": {"type": "boolean"},
+                "config": {"type": "string"},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -105,25 +83,25 @@ TOOLS = [
     },
     {
         "name": "remote_bind",
-        "description": "Bind a local repository (all worktrees) or checkout (single worktree) to one or more isolated remote hosts (per-host slots: GPU subset, note, PATH entries, env vars) in XDG bindings. Always get user approval first.",
+        "description": "Bind repo or worktree to isolated host XDG slots (get approval first).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to the local project directory"},
-                "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "'repo' (inherited by all worktrees) or 'checkout' (this checkout only)"},
-                "host": {"type": "string", "description": "Host alias from hosts.toml (each host keeps its own isolated slot)"},
-                "workspace": {"type": "string", "description": "Workspace ID pin (checkout scope only)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Default GPU indices for this host slot (use clear_gpus=true to reset to CPU)"},
-                "clear_gpus": {"type": "boolean", "description": "Clear bound GPUs back to CPU default"},
-                "note": {"type": "string", "description": "Short note describing remote preinstalled tools/data paths on this host"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH entries for this host slot (mutually exclusive with add_paths/remove_paths)"},
-                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH entries to this host slot"},
-                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH entries from this host slot"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret literal env vars for this project on the bound host"},
-                "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Env keys to remove from this host slot"},
-                "default": {"type": "boolean", "description": "Set this host as default_host for this binding scope (adding a second host preserves existing default unless true)"},
-                "replace": {"type": "boolean", "description": "Replace only the target host slot instead of merging"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Default 'checkout'"},
+                "host": {"type": "string"},
+                "workspace": {"type": "string", "description": "Workspace ID (checkout only)"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                "clear_gpus": {"type": "boolean"},
+                "note": {"type": "string", "description": "Project env/data note"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH"},
+                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH"},
+                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret env"},
+                "unset_env": {"type": "array", "items": {"type": "string"}},
+                "default": {"type": "boolean"},
+                "replace": {"type": "boolean"},
+                "config": {"type": "string"},
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -132,13 +110,13 @@ TOOLS = [
     },
     {
         "name": "remote_unbind",
-        "description": "Remove a private repo- or checkout-scoped XDG binding, or only a single host slot when 'host' is provided.",
+        "description": "Remove XDG binding or single host slot.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to the local project directory"},
-                "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Binding scope to remove"},
-                "host": {"type": "string", "description": "Optional host alias to remove only that host slot while keeping other bound hosts"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Default 'checkout'"},
+                "host": {"type": "string"},
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -147,19 +125,19 @@ TOOLS = [
     },
     {
         "name": "remote_config",
-        "description": "Validate hosts.toml, .remote-run.toml, and bindings and return the merged workspace, PATH layers, redacted env origins, GPU selection, sync and pull policies.",
+        "description": "Show merged workspace, host.note, bound_hosts, skipped_bindings, PATHs, env origins, GPUs, sync/pull policy.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to local project dir (omit for host-only view)"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Optional GPU index preview (use no_gpu=true for CPU preview)"},
-                "no_gpu": {"type": "boolean", "description": "Preview CPU-only execution"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATH entries to preview"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra env vars to preview"},
-                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Override untracked upload budget (MiB)"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "host": {"type": "string"},
+                "workspace": {"type": "string"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                "no_gpu": {"type": "boolean"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}},
+                "max_untracked_mib": {"type": "integer", "minimum": 0},
+                "config": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -167,24 +145,19 @@ TOOLS = [
     },
     {
         "name": "remote_doctor",
-        "description": "Read-only check of SSH connectivity, remote bash/tmux/rsync, root/workspace readiness, configured PATH layers, commands, live CPU/RAM/disk/active-run resources, and optional NVIDIA GPUs. Set all_hosts=true to concurrently compare live availability across all configured hosts.",
+        "description": "Read-only check of SSH, tools, PATHs, cmds, paths, CPU/RAM/disk/runs, GPUs (`all_hosts=true` probes fleet).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to local project dir (optional for host-only check)"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATH entries to include in probe"},
-                "check_cmds": {"type": "array", "items": {"type": "string"}, "description": "Bare command names or literal paths (/..., ~/..., relative) to verify"},
-                "check_paths": {"type": "array", "items": {"type": "string"}, "description": "Read-only remote path checks (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...; dirs must be non-empty)"},
-                "require": _REQUIRE_SCHEMA,
-                "policy": {"type": "string", "enum": ["fit", "fast"], "description": "Optional placement ranking policy when all_hosts=true ('fit' or 'fast')"},
-                "prefer_hosts": {"type": "array", "items": {"type": "string"}, "description": "Optional soft host preference order when all_hosts=true"},
-                "no_gpu": {"type": "boolean", "description": "Evaluate placement ranking for CPU-only execution when all_hosts=true"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Evaluate placement ranking for specific GPU indices when all_hosts=true"},
-                "session": {"type": "string", "description": "Optional session name to match saved cwd for relative probes"},
-                "all_hosts": {"type": "boolean", "description": "Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts (mutually exclusive with host)"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "host": {"type": "string", "description": "Host alias"},
+                "workspace": {"type": "string", "description": "Workspace ID"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
+                "check_cmds": {"type": "array", "items": {"type": "string"}, "description": "Cmds/paths to check"},
+                "check_paths": {"type": "array", "items": {"type": "string"}, "description": "shared:<rel>, workspace:<rel>, env:VAR[/<rel>], /..., ~/..."},
+                "session": {"type": "string", "description": "Session name (uses saved cwd)"},
+                "all_hosts": {"type": "boolean", "description": "Probe all hosts"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "additionalProperties": False,
         },
@@ -192,16 +165,16 @@ TOOLS = [
     },
     {
         "name": "remote_sync",
-        "description": "One-way manifest-tracked sync to a remote workspace with untracked size budget protection and verified ghost cleanup. Use dry_run=true to preview.",
+        "description": "Manifest sync to remote workspace with untracked budget and ghost cleanup.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to the local project directory"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override"},
-                "dry_run": {"type": "boolean", "description": "Preview files, budget, and ghost cleanup without modifying remote"},
-                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Override untracked upload budget (MiB, 0=unlimited)"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "host": {"type": "string", "description": "Host alias"},
+                "workspace": {"type": "string", "description": "Workspace ID"},
+                "dry_run": {"type": "boolean", "description": "Preview only"},
+                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Untracked MiB cap"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -210,20 +183,20 @@ TOOLS = [
     },
     {
         "name": "remote_push",
-        "description": "Push an explicit local regular file or directory (including gitignored/external data bundles) to remote managed project shared/ (default) or workspace.",
+        "description": "Push local file/dir (gitignored/external) to project shared/ or workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to local project dir"},
-                "source": {"type": "string", "description": "Local source regular file or directory"},
-                "dest": {"type": "string", "description": "Remote relative path under target root (required when source is outside repo)"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "target": {"type": "string", "enum": ["shared", "workspace"], "description": "Remote target root (default shared)"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override when target=workspace"},
-                "overwrite": {"type": "boolean", "description": "Replace existing different remote files (default false)"},
-                "compress": {"type": "boolean", "description": "Enable rsync compression (default false)"},
-                "dry_run": {"type": "boolean", "description": "Preview uploads, skips, and conflicts without mutating"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "source": {"type": "string", "description": "Local file/dir"},
+                "dest": {"type": "string", "description": "Remote rel path (req if external)"},
+                "host": {"type": "string", "description": "Host alias"},
+                "target": {"type": "string", "enum": ["shared", "workspace"], "description": "Default 'shared' (workspace blocked if active)"},
+                "workspace": {"type": "string", "description": "Workspace ID"},
+                "overwrite": {"type": "boolean", "description": "Replace existing (blocked if active)"},
+                "compress": {"type": "boolean", "description": "Rsync compression"},
+                "dry_run": {"type": "boolean", "description": "Preview only"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["repo", "source"],
             "additionalProperties": False,
@@ -232,20 +205,20 @@ TOOLS = [
     },
     {
         "name": "remote_transfer",
-        "description": "Stream explicit project files/dirs from one configured host to another via local relay (no agent forwarding, SHA-256 verified).",
+        "description": "Stream project paths host-to-host via local relay (SHA-256 verified).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to local project dir"},
-                "from_host": {"type": "string", "description": "Source host alias"},
-                "to_host": {"type": "string", "description": "Destination host alias"},
-                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Relative paths under target scope to transfer"},
-                "scope": {"type": "string", "enum": ["workspace", "shared"], "description": "Project root scope (default workspace)"},
-                "from_workspace": {"type": "string", "description": "Optional source workspace override when scope=workspace"},
-                "to_workspace": {"type": "string", "description": "Optional destination workspace override when scope=workspace"},
-                "overwrite": {"type": "boolean", "description": "Overwrite differing existing files on destination (default false; refused when destination has active runs)"},
-                "dry_run": {"type": "boolean", "description": "Preview delta, skips, conflicts, and blocks"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Local repo abs path"},
+                "from_host": {"type": "string", "description": "Source host"},
+                "to_host": {"type": "string", "description": "Dest host"},
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Relative paths"},
+                "scope": {"type": "string", "enum": ["workspace", "shared"], "description": "Default 'workspace'"},
+                "from_workspace": {"type": "string", "description": "Source workspace ID"},
+                "to_workspace": {"type": "string", "description": "Dest workspace ID"},
+                "overwrite": {"type": "boolean", "description": "Replace differing (blocked if active)"},
+                "dry_run": {"type": "boolean", "description": "Preview only"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["repo", "from_host", "to_host", "paths"],
             "additionalProperties": False,
@@ -254,34 +227,30 @@ TOOLS = [
     },
     {
         "name": "remote_exec",
-        "description": "Sync local code (unless no_sync=true) and execute argv OR bash shell remotely; detaches cleanly if longer than wait. Managed project runs inject $REMOTE_RUN_WORKSPACE, $REMOTE_RUN_ARTIFACTS, and $REMOTE_RUN_SHARED (cross-worktree shared/ dir).",
+        "description": "Sync (unless no_sync) and run argv xor shell (isError=true if terminal != completed). Injects $REMOTE_RUN_WORKSPACE, $REMOTE_RUN_ARTIFACTS, $REMOTE_RUN_SHARED.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Absolute path to local project dir (required for project runs; omit with no_sync=true for ad-hoc host runs)"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override (use a distinct name to isolate modified code while another run is active in the default workspace)"},
-                "remote_dir": {"type": "string", "description": "Existing remote dir (only for ad-hoc runs without repo + no_sync=true; omit to run in <root>/adhoc)"},
-                "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Executable + arguments array (mutually exclusive with shell)"},
-                "shell": {"type": "string", "minLength": 1, "description": "Explicit bash command string (mutually exclusive with argv)"},
-                "no_sync": {"type": "boolean", "description": "Skip manifest upload before executing"},
-                "session": {"type": "string", "description": "Opt-in persistent shell session name"},
-                "wait": {"type": "number", "minimum": 0, "description": "Seconds to wait before detaching (0=async, default 15)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Allocate NVIDIA GPU indices (use no_gpu=true for CPU)"},
-                "no_gpu": {"type": "boolean", "description": "Force CPU execution without GPU locks (always set true for pure CPU jobs on GPU-bound repos)"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Prepend remote or workspace-relative PATH directories"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra literal KEY=VALUE env vars"},
-                "run_id": {"type": "string", "description": "Optional run ID for idempotent retries"},
-                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Max trailing log bytes to return (default 8192)"},
-                "raw_log": {"type": "boolean", "description": "Disable carriage-return folding"},
-                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Override untracked upload budget (MiB)"},
-                "if_busy": {"type": "string", "enum": ["queue", "fail"], "description": "GPU lock contention policy: 'queue' (default for explicit host) or 'fail' (default for auto_host=true)"},
-                "timeout_sec": {"type": "number", "minimum": 0, "description": "Optional positive max remote child runtime in seconds after lock acquisition (SIGTERM -> SIGKILL)"},
-                "auto_host": {"type": "boolean", "description": "Opt-in stateless pool placement across idle admissible hosts (mutually exclusive with host and run_id; hard-stops on unconfirmed submit)"},
-                "require": _REQUIRE_SCHEMA,
-                "policy": {"type": "string", "enum": ["fit", "fast"], "description": "Pool placement ranking with auto_host=true ('fit' default or 'fast')"},
-                "prefer_hosts": {"type": "array", "items": {"type": "string"}, "description": "Soft host preference order with auto_host=true"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "repo": {"type": "string", "description": "Repo abs path (omit w/ no_sync=true for ad-hoc)"},
+                "host": {"type": "string", "description": "Host alias"},
+                "workspace": {"type": "string", "description": "Workspace ID"},
+                "remote_dir": {"type": "string", "description": "Remote dir (ad-hoc only)"},
+                "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Argv (xor shell)"},
+                "shell": {"type": "string", "minLength": 1, "description": "Bash cmd (xor argv)"},
+                "no_sync": {"type": "boolean", "description": "Skip sync"},
+                "session": {"type": "string", "description": "Session name"},
+                "wait": {"type": "number", "minimum": 0, "description": "Wait sec (0=async, def 15)"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "GPU indices"},
+                "no_gpu": {"type": "boolean", "description": "Force CPU"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Literal env vars"},
+                "run_id": {"type": "string", "description": "Retry run_id"},
+                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Tail log bytes (def 8192)"},
+                "raw_log": {"type": "boolean", "description": "Keep CR bytes"},
+                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Untracked MiB cap"},
+                "if_busy": {"type": "string", "enum": ["queue", "fail"], "description": "Busy policy: 'queue' (def) or 'fail'"},
+                "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "description": "Max run seconds after lock"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "oneOf": [
                 {"required": ["argv"], "not": {"required": ["shell"]}},
@@ -293,20 +262,20 @@ TOOLS = [
     },
     {
         "name": "remote_status",
-        "description": "Inspect a remote run status and UTF-8-aligned log slice by run_id, or list recent runs when run_id is omitted.",
+        "description": "Inspect run status/log (check status field for failures), or list runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Run ID to inspect (omit to list recent runs)"},
-                "host": {"type": "string", "description": "Host alias from the submission receipt"},
-                "repo": {"type": "string", "description": "Optional local project dir to infer host or filter listed runs"},
-                "project": {"type": "string", "description": "Optional project_id filter when listing runs"},
-                "wait": {"type": "number", "minimum": 0, "description": "Seconds to wait for terminal status (default 0; prefer <= 90s over MCP to avoid client call timeouts)"},
-                "offset": {"type": "integer", "minimum": 0, "description": "Byte offset to read log from"},
-                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Max log bytes to return (default 8192)"},
-                "raw_log": {"type": "boolean", "description": "Disable carriage-return folding"},
-                "limit": {"type": "integer", "minimum": 1, "description": "Max recent runs to list (default 20)"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "run_id": {"type": "string", "description": "Run ID (omit to list)"},
+                "host": {"type": "string", "description": "Host alias (inferred via run-index/repo/default)"},
+                "repo": {"type": "string", "description": "Repo for host/filter"},
+                "project": {"type": "string", "description": "project_id filter"},
+                "wait": {"type": "number", "minimum": 0, "description": "Wait sec (<=90 over MCP)"},
+                "offset": {"type": "integer", "minimum": 0, "description": "Log byte offset"},
+                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Max log bytes (def 8192)"},
+                "raw_log": {"type": "boolean", "description": "Keep CR bytes"},
+                "limit": {"type": "integer", "minimum": 1, "description": "Max listed (def 20)"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "additionalProperties": False,
         },
@@ -314,15 +283,15 @@ TOOLS = [
     },
     {
         "name": "remote_cancel",
-        "description": "Request cancellation of a running or queued remote job and return its last observed status.",
+        "description": "Cancel a running or queued remote job.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Run ID to cancel"},
-                "host": {"type": "string", "description": "Host alias from the submission receipt"},
-                "repo": {"type": "string", "description": "Optional repo to infer bound host"},
-                "grace_sec": {"type": "number", "minimum": 0, "maximum": 60, "description": "Seconds between SIGTERM and SIGKILL for graceful cleanup (default 1.5, max 60)"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "run_id": {"type": "string", "description": "Run ID"},
+                "host": {"type": "string", "description": "Host alias (inferred via run-index/repo/default)"},
+                "repo": {"type": "string", "description": "Repo for host lookup"},
+                "grace_sec": {"type": "number", "minimum": 0, "maximum": 60, "description": "TERM->KILL sec (def 1.5, max 60)"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["run_id"],
             "additionalProperties": False,
@@ -331,21 +300,21 @@ TOOLS = [
     },
     {
         "name": "remote_pull",
-        "description": "Pull terminal run logs/artifacts/workspace paths, or project $REMOTE_RUN_SHARED paths (with or without run_id), atomically to a local directory.",
+        "description": "Pull terminal run outputs or $REMOTE_RUN_SHARED paths atomically to local dir.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Terminal run ID to pull from (optional when repo + shared_paths are provided to pull directly from project shared/)"},
-                "destination": {"type": "string", "description": "Local destination directory (must not exist unless force=true)"},
-                "host": {"type": "string", "description": "Host alias from the submission receipt"},
-                "repo": {"type": "string", "description": "Optional repo to infer bound host"},
-                "max_file_mib": {"type": "integer", "minimum": 0, "description": "Override recorded artifact size cap (MiB, 0=unlimited)"},
-                "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Exact artifact relative paths to pull (bypasses size/exclude filters)"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative workspace paths pulled into <destination>/workspace/<path> (omit files already in $REMOTE_RUN_ARTIFACTS to avoid duplicate downloads)"},
-                "shared_paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths inside project $REMOTE_RUN_SHARED pulled into <destination>/shared/<path> (works with or without run_id)"},
-                "paths_only": {"type": "boolean", "description": "Pull only workspace paths and/or shared_paths"},
-                "force": {"type": "boolean", "description": "Atomically merge into existing destination directory"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "run_id": {"type": "string", "description": "Run ID (opt w/ repo+shared_paths)"},
+                "destination": {"type": "string", "description": "Local dest (must be new unless force)"},
+                "host": {"type": "string", "description": "Host alias (inferred via run-index/repo/default)"},
+                "repo": {"type": "string", "description": "Repo abs path (req without run_id)"},
+                "max_file_mib": {"type": "integer", "minimum": 0, "description": "Artifact MiB cap"},
+                "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Exact artifact paths"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace paths -> DEST/workspace/"},
+                "shared_paths": {"type": "array", "items": {"type": "string"}, "description": "shared/ paths -> DEST/shared/"},
+                "paths_only": {"type": "boolean", "description": "Skip logs/artifacts"},
+                "force": {"type": "boolean", "description": "Merge into existing dest"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["destination"],
             "additionalProperties": False,
@@ -354,17 +323,17 @@ TOOLS = [
     },
     {
         "name": "remote_session",
-        "description": "List or reset opt-in persistent shell sessions on a remote host.",
+        "description": "List or reset persistent shell sessions.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "reset"], "description": "Session operation"},
-                "name": {"type": "string", "description": "Session name (required for reset)"},
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "repo": {"type": "string", "description": "Optional local project dir"},
-                "workspace": {"type": "string", "description": "Optional workspace ID override"},
-                "remote_dir": {"type": "string", "description": "Optional explicit remote dir"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "action": {"type": "string", "enum": ["list", "reset"], "description": "Operation"},
+                "name": {"type": "string", "description": "Session name (req for reset)"},
+                "host": {"type": "string", "description": "Host alias"},
+                "repo": {"type": "string", "description": "Local repo"},
+                "workspace": {"type": "string", "description": "Workspace ID"},
+                "remote_dir": {"type": "string", "description": "Remote dir"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -373,16 +342,16 @@ TOOLS = [
     },
     {
         "name": "remote_prune",
-        "description": "Inspect (default dry-run) or remove old terminal run directories on a remote host, returning summary counts.",
+        "description": "Dry-run or delete old terminal run dirs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "host": {"type": "string", "description": "Optional host alias override"},
-                "repo": {"type": "string", "description": "Optional repo to infer bound host"},
-                "days": {"type": "number", "minimum": 0, "description": "Age threshold in days (default 14)"},
-                "apply": {"type": "boolean", "description": "Actually delete eligible runs (default false = dry-run)"},
-                "verbose": {"type": "boolean", "description": "Include full skipped_unmanaged list instead of 20-item sample"},
-                "config": {"type": "string", "description": "Optional path to hosts.toml"},
+                "host": {"type": "string", "description": "Host alias"},
+                "repo": {"type": "string", "description": "Local repo"},
+                "days": {"type": "number", "minimum": 0, "description": "Age days (def 14)"},
+                "apply": {"type": "boolean", "description": "Actually delete (def false)"},
+                "verbose": {"type": "boolean", "description": "Full skipped list"},
+                "config": {"type": "string", "description": "hosts.toml"},
             },
             "additionalProperties": False,
         },
@@ -536,10 +505,22 @@ def env_map_arg(args: dict, key: str) -> dict[str, str] | None:
     return dict(val)
 
 
-def require_arg(args: dict) -> dict | None:
-    if "require" not in args or args["require"] is None:
-        return None
-    return placement.normalize_requirements(args["require"])
+def enum_arg(
+    args: dict,
+    key: str,
+    allowed: tuple[str, ...],
+    default: str | None = None,
+    *,
+    required: bool = False,
+) -> str | None:
+    if key not in args or args[key] is None:
+        if required:
+            raise ValueError(f"{key} is required")
+        return default
+    val = args[key]
+    if not isinstance(val, str) or val not in allowed:
+        raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+    return val
 
 
 def run_service_subprocess(op: str, params: dict, timeout: float = 180) -> tuple[int, str, str]:
@@ -547,8 +528,13 @@ def run_service_subprocess(op: str, params: dict, timeout: float = 180) -> tuple
     if slot is not None and slot.cancelled.is_set():
         raise RequestCancelled("Request cancelled")
     payload = json.dumps({"op": op, "params": params}, ensure_ascii=False)
+    cmd = (
+        [sys.executable, "-B", CLI, "_service_rpc"]
+        if Path(CLI).is_file()
+        else [sys.executable, "-P", "-B", "-m", "remote_run", "_service_rpc"]
+    )
     proc = subprocess.Popen(
-        [sys.executable, "-B", CLI, "_service_rpc"],
+        cmd,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, start_new_session=True,
     )
@@ -606,7 +592,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
     if name == "remote_bind":
         return "bind", {
             "repo": str_arg(args, "repo", required=True),
-            "scope": str_arg(args, "scope") or "checkout",
+            "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
             "host": str_arg(args, "host") or "",
             "workspace": str_arg(args, "workspace") or "",
             "gpus": int_list_arg(args, "gpus", non_empty=True),
@@ -624,12 +610,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
     if name == "remote_unbind":
         return "unbind", {
             "repo": str_arg(args, "repo", required=True),
-            "scope": str_arg(args, "scope") or "checkout",
+            "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
             "host": str_arg(args, "host") or "",
         }, 30.0
     if name == "remote_config":
         return "config", {
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "host": str_arg(args, "host"),
             "workspace": str_arg(args, "workspace") or "",
             "gpus": int_list_arg(args, "gpus", non_empty=True),
@@ -641,17 +627,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
         }, 30.0
     if name == "remote_doctor":
         return "doctor", {
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "host": str_arg(args, "host"),
             "workspace": str_arg(args, "workspace") or "",
             "paths": str_list_arg(args, "paths") or [],
             "check_cmds": str_list_arg(args, "check_cmds") or [],
             "check_paths": str_list_arg(args, "check_paths") or [],
-            "require": require_arg(args),
-            "policy": str_arg(args, "policy") or "fit",
-            "prefer_hosts": str_list_arg(args, "prefer_hosts") or [],
-            "no_gpu": bool_arg(args, "no_gpu"),
-            "gpus": int_list_arg(args, "gpus", non_empty=True),
             "session": str_arg(args, "session") or "",
             "all_hosts": bool_arg(args, "all_hosts"),
             "config": str_arg(args, "config"),
@@ -671,7 +652,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "source": str_arg(args, "source", required=True),
             "dest": str_arg(args, "dest") or "",
             "host": str_arg(args, "host"),
-            "target": str_arg(args, "target") or "shared",
+            "target": enum_arg(args, "target", ("shared", "workspace"), default="shared"),
             "workspace": str_arg(args, "workspace") or "",
             "overwrite": bool_arg(args, "overwrite"),
             "compress": bool_arg(args, "compress"),
@@ -688,7 +669,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "to_host": str_arg(args, "to_host", required=True),
             "paths": paths,
             "repo": str_arg(args, "repo", required=True),
-            "scope": str_arg(args, "scope") or "workspace",
+            "scope": enum_arg(args, "scope", ("workspace", "shared"), default="workspace"),
             "from_workspace": str_arg(args, "from_workspace") or "",
             "to_workspace": str_arg(args, "to_workspace") or "",
             "overwrite": bool_arg(args, "overwrite"),
@@ -697,7 +678,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "emit_progress": False,
         }, 600.0
     if name == "remote_exec":
-        repo = str_arg(args, "repo")
+        repo = str_arg(args, "repo") or None
         no_sync = bool_arg(args, "no_sync")
         no_project = repo is None
         if no_project and not no_sync:
@@ -721,6 +702,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             timeout_sec = num_arg(args, "timeout_sec", 0.0)
             if timeout_sec <= 0:
                 raise ValueError("timeout_sec must be > 0")
+        raw_tail = int_arg(args, "tail_bytes")
         return "exec", {
             "repo": repo,
             "host": str_arg(args, "host"),
@@ -737,30 +719,28 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "paths": str_list_arg(args, "paths") or [],
             "env_vars": env_map_arg(args, "env_vars"),
             "run_id": str_arg(args, "run_id") or "",
-            "tail_bytes": int_arg(args, "tail_bytes") if "tail_bytes" in args else 8192,
+            "tail_bytes": 8192 if raw_tail is None else raw_tail,
             "raw_log": bool_arg(args, "raw_log"),
             "max_untracked_mib": int_arg(args, "max_untracked_mib"),
-            "if_busy": str_arg(args, "if_busy"),
+            "if_busy": enum_arg(args, "if_busy", ("queue", "fail"), default="queue"),
             "timeout_sec": timeout_sec,
-            "auto_host": bool_arg(args, "auto_host"),
-            "require": require_arg(args),
-            "policy": str_arg(args, "policy") or "fit",
-            "prefer_hosts": str_list_arg(args, "prefer_hosts") or [],
             "config": str_arg(args, "config"),
             "emit_banner": False,
         }, timeout
     if name == "remote_status":
         wait = num_arg(args, "wait", 0.0)
+        raw_tail = int_arg(args, "tail_bytes")
+        raw_limit = int_arg(args, "limit", minimum=1)
         return "status", {
-            "run_id": str_arg(args, "run_id"),
+            "run_id": str_arg(args, "run_id") or None,
             "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "project": str_arg(args, "project") or "",
             "wait": wait,
             "offset": int_arg(args, "offset"),
-            "tail_bytes": int_arg(args, "tail_bytes") if "tail_bytes" in args else 8192,
+            "tail_bytes": 8192 if raw_tail is None else raw_tail,
             "raw_log": bool_arg(args, "raw_log"),
-            "limit": int_arg(args, "limit", minimum=1) if "limit" in args else 20,
+            "limit": 20 if raw_limit is None else raw_limit,
             "config": str_arg(args, "config"),
         }, max(90.0, wait + 60.0)
     if name == "remote_cancel":
@@ -770,12 +750,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
         return "cancel", {
             "run_id": str_arg(args, "run_id", required=True),
             "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "grace_sec": grace_sec,
             "config": str_arg(args, "config"),
         }, max(60.0, grace_sec + 45.0)
     if name == "remote_pull":
-        run_id = str_arg(args, "run_id")
+        run_id = str_arg(args, "run_id") or None
         shared_paths = str_list_arg(args, "shared_paths") or []
         if not run_id and not shared_paths:
             raise ValueError("remote_pull requires run_id (or repo + shared_paths)")
@@ -783,7 +763,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "run_id": run_id,
             "destination": str_arg(args, "destination", required=True),
             "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "max_file_mib": int_arg(args, "max_file_mib"),
             "artifacts": str_list_arg(args, "artifacts") or [],
             "paths": str_list_arg(args, "paths") or [],
@@ -793,14 +773,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "config": str_arg(args, "config"),
         }, 600.0
     if name == "remote_session":
-        action = str_arg(args, "action", required=True)
-        if action not in ("list", "reset"):
-            raise ValueError("action must be 'list' or 'reset'")
+        action = enum_arg(args, "action", ("list", "reset"), required=True)
         return "session", {
             "action": action,
             "name": str_arg(args, "name", required=(action == "reset")) or "",
             "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "workspace": str_arg(args, "workspace") or "",
             "remote_dir": str_arg(args, "remote_dir") or "",
             "config": str_arg(args, "config"),
@@ -808,7 +786,7 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
     if name == "remote_prune":
         return "prune", {
             "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo"),
+            "repo": str_arg(args, "repo") or None,
             "days": num_arg(args, "days", 14.0),
             "apply": bool_arg(args, "apply"),
             "verbose": bool_arg(args, "verbose"),

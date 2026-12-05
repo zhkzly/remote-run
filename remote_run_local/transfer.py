@@ -183,6 +183,27 @@ def _in_repo_private_prefixes(repo_root: Path) -> tuple[str, ...]:
     return tuple(prefixes)
 
 
+def _compute_manifest_sha256(repo_root: Path, files_to_send: list[str]) -> str:
+    """Compute a content-deterministic SHA-256 digest of the outgoing sync manifest."""
+    hasher = hashlib.sha256()
+    for rel in sorted(files_to_send):
+        rel_b = rel.encode("utf-8", "surrogateescape")
+        with workspace_file(repo_root, rel) as (directory, name):
+            st_l = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(st_l.st_mode):
+                hasher.update(b"L\0" + rel_b + b"\0" + os.fsencode(os.readlink(name, dir_fd=directory)) + b"\0")
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as fh:
+                st_f = os.fstat(fd)
+                if not stat.S_ISREG(st_f.st_mode):
+                    raise ValueError(f"Expected regular file in sync manifest: {rel!r}")
+                fhex = hashlib.file_digest(fh, "sha256").hexdigest()
+            exec_flag = b"1" if (st_f.st_mode & 0o111) else b"0"
+            hasher.update(b"F\0" + rel_b + b"\0" + exec_flag + b"\0" + fhex.encode("ascii") + b"\0")
+    return hasher.hexdigest()
+
+
 def build_sync_manifest(
     repo_root: Path,
     *,
@@ -296,6 +317,7 @@ def build_sync_manifest(
     return {
         "files": files_to_send,
         "file_count": len(files_to_send),
+        "manifest_sha256": _compute_manifest_sha256(repo_root, files_to_send),
         "untracked_bytes": untracked_bytes,
         "max_untracked_mib": max_untracked_mib,
         "top_untracked_dirs": top_dirs,
@@ -386,7 +408,7 @@ def sync_workspace(
             "dry_run": dry_run,
             "for_sync": True,
             "manifest_parents": manifest_parents,
-        }, **rpc)
+        }, read_only_transport=dry_run, **rpc)
         if prep.get("run_exists"):
             return {
                 "host": host["name"],
@@ -428,7 +450,7 @@ def sync_workspace(
             if dry_run:
                 rsync_cmd.append("-n")
             rsync_cmd.extend([
-                "-e", shlex.join(build_ssh_argv(host)), *rsync_path_flag(peer),
+                "-e", shlex.join(build_ssh_argv(host, control_mode="reuse" if dry_run else "auto")), *rsync_path_flag(peer),
                 f"{repo_root}/", dest,
             ])
             out = run_local(rsync_cmd, stdin=file_list_bytes, timeout=120, trim=False, lease=lease)
@@ -449,6 +471,7 @@ def sync_workspace(
             "workspace_id": ws_info["workspace_id"],
             "dry_run": dry_run,
             "manifest_files": manifest["file_count"],
+            "sync_manifest_sha256": manifest["manifest_sha256"],
             "untracked_bytes": manifest["untracked_bytes"],
             "max_untracked_mib": manifest["max_untracked_mib"],
             "blocked_tracked": manifest["blocked_tracked"],
@@ -466,7 +489,7 @@ def sync_workspace(
                     "prune_candidates": prune_candidates,
                     "protected_prefixes": protected_prefixes,
                     "dry_run": True,
-                }).get("pruned_ghost_files", [])
+                }, read_only_transport=True).get("pruned_ghost_files", [])
                 if would_prune:
                     res["would_prune_ghost"] = sorted(would_prune)
             return res
@@ -496,6 +519,7 @@ def sync_workspace(
             "uploaded_symlinks": uploaded_symlinks,
             "prune_candidates": prune_candidates,
             "protected_prefixes": protected_prefixes,
+            "sync_manifest_sha256": manifest["manifest_sha256"],
         }, **rpc)
         if rec.get("pruned_ghost_files"):
             res["pruned_ghost_files"] = rec["pruned_ghost_files"]
@@ -844,7 +868,7 @@ def push_data(
             "overwrite": overwrite,
             "dry_run": dry_run,
             "create_parents": create_parents,
-        }, timeout=300, **rpc)
+        }, timeout=300, read_only_transport=dry_run, **rpc)
 
         existing = prep.get("existing_files") or {}
         skipped_unchanged: list[str] = []
@@ -1202,7 +1226,7 @@ def transfer_between_hosts(
             "shared_dirs": shared_dirs,
             "overwrite": overwrite,
             "dry_run": dry_run,
-        }, timeout=300, **rpc)
+        }, timeout=300, read_only_transport=dry_run, **rpc)
 
         hard_blocked = planned.get("hard_blocked") or []
         if hard_blocked and not dry_run:

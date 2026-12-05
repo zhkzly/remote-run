@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
+import base64
 import functools
 import hashlib
 import json
@@ -235,7 +236,35 @@ def worker_source() -> str:
 
 @functools.lru_cache(maxsize=1)
 def worker_digest() -> str:
-    return hashlib.sha256(worker_source().encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(worker_source().encode("utf-8")).hexdigest()
+
+
+_CACHE_BOOT_B64 = base64.b64encode(
+    (
+        "import hashlib,json,os,stat,sys\n"
+        "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'))\n"
+        "d=p['worker_digest']\n"
+        "r=os.path.expanduser(p['host'].get('root') or '')\n"
+        "c=os.path.join(r,'cache')\n"
+        "f=os.path.join(c,f'worker-{d[:16]}.py')\n"
+        "u=os.geteuid()\n"
+        "try:\n"
+        " if not r or os.path.islink(r) or os.path.islink(c):raise OSError\n"
+        " sr=os.lstat(r);sc=os.lstat(c)\n"
+        " if not(stat.S_ISDIR(sr.st_mode) and sr.st_uid==u and not(sr.st_mode&0o002)):raise OSError\n"
+        " if not(stat.S_ISDIR(sc.st_mode) and sc.st_uid==u and not(sc.st_mode&0o022)):raise OSError\n"
+        " fd=os.open(f,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+        " with os.fdopen(fd,'r',encoding='utf-8') as fh:\n"
+        "  st=os.fstat(fd)\n"
+        "  if not(stat.S_ISREG(st.st_mode) and st.st_uid==u and not(st.st_mode&0o022) and st.st_nlink==1):raise OSError\n"
+        "  t=fh.read()\n"
+        " if hashlib.sha256(t.encode('utf-8')).hexdigest()!=d:raise ValueError\n"
+        " p['script']=t\n"
+        "except Exception:\n"
+        " print(f'__REMOTE_RUN_CACHE_MISS__:{d}',flush=True);sys.exit(0)\n"
+        "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})\n"
+    ).encode("utf-8")
+).decode("ascii")
 
 
 def control_command(
@@ -274,28 +303,7 @@ def control_command(
             "host": host_wire,
             **data,
         }
-        boot = (
-            "import hashlib,json,os,stat,sys;"
-            "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
-            "d=p['worker_digest'];"
-            "r=os.path.expanduser(p['host'].get('root') or '');"
-            "c=os.path.join(r,'cache');"
-            "f=os.path.join(c,f'worker-{d}.py');"
-            "u=os.geteuid();"
-            "ok=lambda q:bool(q) and (not os.path.islink(q)) and (lambda s:stat.S_ISDIR(s.st_mode) and s.st_uid==u and not(s.st_mode&0o022))(os.lstat(q));\n"
-            "try:\n"
-            " if not(ok(r) and ok(c)):raise OSError\n"
-            " fd=os.open(f,os.O_RDONLY|os.O_NOFOLLOW)\n"
-            " with os.fdopen(fd,'r',encoding='utf-8') as fh:\n"
-            "  st=os.fstat(fd)\n"
-            "  if not(stat.S_ISREG(st.st_mode) and st.st_uid==u and not(st.st_mode&0o022) and st.st_nlink==1):raise OSError\n"
-            "  t=fh.read()\n"
-            " if hashlib.sha256(t.encode('utf-8')).hexdigest()[:16]!=d:raise ValueError\n"
-            " p['script']=t\n"
-            "except Exception:\n"
-            " print(f'__REMOTE_RUN_CACHE_MISS__:{d}',flush=True);sys.exit(0)\n"
-            "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
-        )
+        boot = f'import base64;exec(base64.b64decode("{_CACHE_BOOT_B64}").decode())'
     # Use isolated Python (-I -B) on remote host so remote user site/PYTHONPATH cannot hijack bootstrap.
     cmd = shlex.join(["python3", "-I", "-B", "-c", boot])
     ssh_argv = build_ssh_argv(host, allow_control_create=allow_control_create, control_mode=control_mode)

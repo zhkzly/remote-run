@@ -10,38 +10,31 @@
 
 > **Edit locally with Claude Code, Codex, or Antigravity (`agy`). Execute transparently on any remote Linux host — language-universal, GPU-optional, zero remote installation.**
 
-Keep your editor, AI agents, and credentials on your laptop. Ship a single stdlib-only worker on demand over SSH, transfer an explicit verified manifest, and run any toolchain (Rust, Go, C++, Node/TS, Python, ...) cleanly on a remote Linux host.
+Keep your editor, AI agents, Git history, and credentials on your laptop. Ship a single stdlib-only worker on demand over OpenSSH, sync an explicit verified manifest, and run any toolchain (Rust, Go, C++, Node/TS, Python, ...) cleanly on remote Linux/WSL2 hosts.
 
 ---
 
-## Architecture (4 Orthogonal Components + Unified Interaction Layer)
+## Architecture (4 Orthogonal Modules + Unified Interaction Layer)
 
-```text
-                ┌──────────────────────────────────────────────────────┐
-                │   Interaction Layer: CLI / MCP / Agent Skill         │
-                └──────────────────────────┬───────────────────────────┘
-                                           │ Typed Service (remote_run_local/service.py)
-                  3-Layer Config: hosts.toml + .remote-run.toml + XDG bindings/
-        ┌────────────────┬─────────────────┼─────────────────┬────────────────┐
-        ▼                ▼                 ▼                 ▼                │
-  1. Transport     2. Space & Transfer  3. Execution & Env  4. Resources      │ Security Invariants
-  - OpenSSH mux    - 4-level hierarchy  - Pure PATH + env   - CPU by default  │ - 0700 state dirs
-  - Standalone     - Single manifest    - $REMOTE_RUN_SHARED - Optional [gpu]  │ - Ownership markers
-    remote_worker  - Untracked budget   - tmux / --session  - UUID-sorted     │ - Pinned pull/sync
-  - Auth hints     - Push/relay/pull    - Read-only doctor    flock + mask    │ - Strict schema v2
-```
+- **Interaction Layer**: [remote_run.py](remote_run.py) CLI, [remote_run_mcp.py](remote_run_mcp.py) stdio MCP server (`16` tools), [SKILL.md](skills/remote-run/SKILL.md), and typed [service.py](remote_run_local/service.py).
+- **1. Transport & Cache ([transport.py](remote_run_local/transport.py))**: OpenSSH ControlMaster mux (evicting stale sockets on transient errors), `SSH_AUTH_SOCK` diagnostics, content-hashed worker cache (`<root>/cache/`, never written by read-only calls), and workspace leases.
+- **2. Space & Transfer ([transfer.py](remote_run_local/transfer.py))**: Strict 4-level remote isolation, single-manifest `sync` (`sync_manifest_sha256` snapshot hash) with ghost cleanup, controlled `push`, SHA-256 local-relay `transfer` (`ForwardAgent=no`), and atomic `pull` (`renameat2` / direct `$REMOTE_RUN_SHARED`).
+- **3. Execution & Observability ([remote_worker.py](remote_worker.py))**: Pure `PATH` + literal `env` (`$REMOTE_RUN_WORKSPACE`, `$REMOTE_RUN_ARTIFACTS`, `$REMOTE_RUN_SHARED`), `tmux` detachment, `--timeout` PGID reclaim, `--if-busy fail|queue` + UUID-ordered `flock`, dynamic `oom_score_adj=500` on CPU jobs while a GPU lock is held, opt-in `--session`, and strictly read-only `doctor` (`--all`, `--check-cmd`, `--check-path`).
+- **4. Config & Bindings ([config.py](remote_run_local/config.py))**: Strict `schema_version = 2` 3-layer separation (`hosts.toml`, optional `.remote-run.toml`, private per-host XDG `bindings/` with `host_endpoint` pinning).
 
 ### Remote 4-Level Hierarchy
 
 ```text
-<host.root>/                                    # Level 1: host root (default ~/.local/share/remote-run-v2)
-├── projects/<project_id>/                      # Level 2: multi-project isolation
-│   ├── shared/<rel_dir>/                       #   cross-worktree shared dirs ([workspace].shared)
-│   └── workspaces/                             # Level 3: worktree isolation
-│       ├── default/                            #   single checkout (reused across branch switches)
-│       └── wt-<hash>/ (or bound workspace ID)  #   each linked Git worktree isolated automatically
+<host.root>/                                    # Level 1: state root (default ~/.local/share/remote-run-v2)
+├── projects/<project_id>/                      # Level 2: cross-project isolation
+│   ├── shared/<rel_dir>/                       #   cross-worktree shared dirs ($REMOTE_RUN_SHARED)
+│   └── workspaces/                             # Level 3: Git worktree isolation
+│       ├── default/                            #   main checkout
+│       └── wt-<hash>/ (or --workspace <id>)    #   isolated worktree / ad-hoc workspace
 ├── runs/<run_id>/                              # Level 4: 0700 run receipt, logs, artifacts
-├── locks/                                      # Optional 0700 GPU lock directory
+├── adhoc/                                      # Default dir for --no-project --no-sync runs
+├── cache/                                      # Content-hashed remote_worker cache
+├── locks/                                      # Optional 0700 GPU flock directory
 └── sessions/                                   # Optional 0700 persistent shell sessions
 ```
 
@@ -51,9 +44,9 @@ Keep your editor, AI agents, and credentials on your laptop. Ship a single stdli
 
 ### Prerequisites
 - **Laptop**: Linux or macOS, Python 3.11+, `ssh`, `rsync` (Git for repo identity and ignore rules).
-- **Remote Linux host**: Python 3.11+ (worker infrastructure), `bash`, `tmux`, `rsync`, working batch-mode SSH auth (`ssh -o BatchMode=yes <target> true`). No `sudo`, no remote package install, no remote AI setup.
+- **Remote Linux host**: Python 3.11+, `bash`, `tmux`, `rsync`, working batch-mode SSH (`ssh -o BatchMode=yes <target> true`). Zero remote install, zero remote AI setup.
 
-### 1. Install or link CLI & MCP launchers
+### 1. Install or Link CLI & MCP Launchers
 
 ```bash
 git clone <repository-url> ~/remote-run
@@ -61,35 +54,29 @@ git clone <repository-url> ~/remote-run
 mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
 ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
-# Option B: PEP 621 / uv tool install (pyproject.toml included, zero third-party deps)
+# Option B: PEP 621 / uv tool install (pyproject.toml included, zero deps)
 # uv tool install ~/remote-run
 ```
 
 ### 2. Configure `~/.config/remote-run/hosts.toml` (Machines Only)
 
-With SSH configured in `~/.ssh/config`, you can let your AI agent probe and configure hosts for your sign-off (`remote_host_probe` → Approval Card → `remote_host_upsert`; see [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md)), or run CLI commands directly:
-
 ```bash
-# Read-only machine probe (OS/WSL2, login user, CPU/RAM, disks, candidate root writability, GPUs, bash/tmux/rsync)
 remote-run host probe linux-builder --pretty
-# Register or merge-update hosts.toml (or use `remote-run init <target>`)
 remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
 ```
 
-Minimal `hosts.toml` format:
+Minimal `hosts.toml` (see [examples/hosts.example.toml](examples/hosts.example.toml)):
 
 ```toml
 schema_version = 2
 default_host = "builder"
 
 [hosts.builder]
-ssh = "linux-builder"                   # ~/.ssh/config alias or "user@host"
-# port = 22
+ssh = "linux-builder"
 # root = "~/.local/share/remote-run-v2"
-# note = "CPU-only Linux builder"
+# note = "8 CPU, 32 GiB RAM, NVMe"
 # path = ["~/.local/bin", "~/.cargo/bin"]
 
-# Optional: declare GPUs only on CUDA hosts; omit on pure CPU machines
 # [hosts.gpu-workstation]
 # ssh = "workstation"
 # note = "2x RTX 4090 24GB, /data NVMe"
@@ -99,31 +86,22 @@ ssh = "linux-builder"                   # ~/.ssh/config alias or "user@host"
 
 ### 3. Bind a Project to One or More Isolated Hosts (Optional, Zero Repo Pollution)
 
-Keep personal host names, remote prebuilt paths, dataset paths, and optional GPU picks out of Git using per-host XDG bindings (`~/.config/remote-run/bindings/`). The same repo can bind multiple isolated machines (e.g. a light host and a heavy GPU host) without overwriting each other:
-
 ```bash
-# Repo-scoped binding on a CPU host: automatically inherited by ALL Git worktrees
+# Repo-scoped binding: inherited automatically by ALL linked Git worktrees
 remote-run bind --scope repo --host builder \
-  --note "Prebuilt toolchain ready; invoke cargo/pytest directly" \
+  --note "Prebuilt project toolchain & data root" \
   --path /opt/envs/proj/bin \
   --env DATASET_DIR=/srv/datasets/v2
 
-# Add a second isolated host to the SAME repo (keeps existing default_host unless --default is passed)
+# Add a second host slot to the SAME repo (preserves default_host unless --default is passed)
 remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
-  --note "2x24GB heavy training venv at /srv/envs/proj" \
+  --note "Project env at /srv/envs/proj, datasets at /srv/datasets/v2" \
   --path /srv/envs/proj/bin \
   --env DATASET_DIR=/srv/datasets/v2
 
-# Checkout-scoped binding: pin a readable workspace name
-remote-run bind --scope checkout --host builder --workspace exp-a
-```
-
-Inspect the merged result anytime (redacts env values while showing `host.note`, `bound_hosts`, origins, compact PATH layers, plus live CPU/RAM/Swap/disk `resources`, `child_procs`, and GPU VRAM/lock status in `doctor`; add `--all` to compare all configured hosts at once):
-
-```bash
+# Inspect merged config & read-only fleet health
 remote-run config --pretty
-remote-run doctor --all --pretty
-remote-run doctor --check-cmd cargo --check-cmd /opt/envs/proj/bin/python --pretty
+remote-run doctor --all --check-path env:DATASET_DIR --pretty
 ```
 
 ### 4. Connect Claude Code, Codex, or Antigravity (`agy`)
@@ -138,28 +116,20 @@ codex mcp add remote-run -- ~/.local/bin/remote-run-mcp
 agy mcp add remote-run ~/.local/bin/remote-run-mcp
 ```
 
-> **Codex SSH Agent Note**: Codex strips environment variables for stdio MCP servers by default. If your SSH login uses `ssh-agent`, add `env_vars = ["SSH_AUTH_SOCK"]` under `[mcp_servers.remote-run]` in `~/.codex/config.toml` (or configure `IdentityFile` in `~/.ssh/config`).
+> **Codex SSH Agent Note**: Codex filters parent env vars for stdio MCP servers. If your SSH auth uses `ssh-agent`, add `env_vars = ["SSH_AUTH_SOCK"]` under `[mcp_servers.remote-run]` in `~/.codex/config.toml`.
 
-```toml
-[mcp_servers.remote-run]
-command = "/path/to/remote-run-mcp"
-env_vars = ["SSH_AUTH_SOCK"]
-```
-
-### 5. Execute Any Language Remotely
+### 5. Execute Any Language & Transfer Data Cleanly
 
 ```bash
 remote-run exec --follow -- cargo test
 remote-run exec --follow -- go test ./...
-remote-run exec --follow -- node --test
 remote-run exec --follow -- cmake --build build
-remote-run exec --host gpu-workstation --gpus 0,1 --wait 15 -- python -u train.py  # on a GPU-configured host
-remote-run exec --auto --if-busy fail --timeout 3600 -- python -u train.py          # opt-in pool placement + guardrails
-remote-run exec --no-gpu -- pytest -q                                             # pure CPU on GPU-bound repo
-remote-run push ./dataset.tar.gz datasets/v1.tar.gz                               # push data to $REMOTE_RUN_SHARED
-remote-run transfer --from-host gpu-a --to-host gpu-b --path outputs/fold_0       # SHA-256 verified cross-host relay
-remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz            # pull directly from $REMOTE_RUN_SHARED
+remote-run exec --host gpu-workstation --gpus 0,1 --if-busy fail --timeout 3600 -- python -u run.py
+remote-run exec --no-gpu -- pytest -q
+remote-run push ./bundle.tar.gz datasets/v1.tar.gz
+remote-run transfer --from-host gpu-a --to-host gpu-b --scope shared --path datasets/v1.tar.gz
+remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 ```
 
-See [docs/usage.md](docs/usage.md) for the complete v2 CLI, MCP, and schema reference, and [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) for the agent-led host/project onboarding playbook.
+See [docs/usage.md](docs/usage.md) for the complete CLI, MCP, schema, exit-code, and multi-host consistency reference, and [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) for the agent-led onboarding playbook.

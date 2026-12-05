@@ -88,6 +88,13 @@ def posix_env_name(value: object, label: str = "environment variable") -> str:
     return value
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _valid_sha256(value: object) -> str:
+    return value if isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value)) else ""
+
+
 def is_hard_excluded(
     rel: str,
     *,
@@ -212,6 +219,37 @@ def validate_path_entry(value: object, label: str, *, allow_relative: bool = Fal
     if allow_relative:
         return rel_path(value, label)
     raise ValueError(f"Expected absolute or '~/...' {label}: {value!r}")
+
+
+def validate_check_path_spec(value: object) -> str:
+    """Validate read-only doctor path check syntax without touching the remote host."""
+    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+        raise ValueError(f"Invalid path check spec {value!r}")
+    if value.startswith("shared:"):
+        sub = value[len("shared:"):]
+        if sub not in ("", "."):
+            rel_path(sub, "shared check_path")
+        return value
+    if value.startswith("workspace:"):
+        sub = value[len("workspace:"):]
+        if sub not in ("", "."):
+            rel_path(sub, "workspace check_path")
+        return value
+    if value.startswith("env:"):
+        body = value[len("env:"):]
+        if "/" in body:
+            var, sub = body.split("/", 1)
+            posix_env_name(var, "env check_path variable")
+            if sub:
+                rel_path(sub, "env check_path subpath")
+        else:
+            posix_env_name(body, "env check_path variable")
+        return value
+    if value.startswith("/") or value.startswith("~"):
+        return remote_path(value, "check_path")
+    raise ValueError(
+        f"Invalid path check {value!r}; expected 'shared:<rel>', 'workspace:<rel>', 'env:<VAR>[/<rel>]', '/...', or '~/...'"
+    )
 
 
 def validate_pattern(value: object, label: str = "pattern") -> str:
@@ -2344,6 +2382,7 @@ def reconcile_synced_manifest(
     *,
     uploaded_symlinks: dict[str, str] | None = None,
     dry_run: bool = False,
+    sync_manifest_sha256: str = "",
 ) -> dict:
     wdir = Path(expand_remote_path(workdir_raw, "workdir"))
     validate_remote_workdir(root, wdir)
@@ -2422,9 +2461,17 @@ def reconcile_synced_manifest(
             "files": owned,
         })
         cur_marker = _read_workspace_marker(wdir)
-        if cur_marker is not None and not cur_marker.get("sync_completed"):
-            cur_marker["sync_completed"] = True
-            write_json(wdir / WORKSPACE_MARKER, cur_marker)
+        if cur_marker is not None:
+            marker_changed = False
+            if not cur_marker.get("sync_completed"):
+                cur_marker["sync_completed"] = True
+                marker_changed = True
+            clean_sha = _valid_sha256(sync_manifest_sha256)
+            if clean_sha and cur_marker.get("sync_manifest_sha256") != clean_sha:
+                cur_marker["sync_manifest_sha256"] = clean_sha
+                marker_changed = True
+            if marker_changed:
+                write_json(wdir / WORKSPACE_MARKER, cur_marker)
     return {"pruned_ghost_files": pruned}
 
 
@@ -2613,7 +2660,7 @@ def _project_run_summary_row(
 
 
 def _probe_gpu_lock_held(locks_dir: Path | None, lock_key: str) -> bool:
-    """Strictly read-only non-blocking probe whether an existing GPU flock is currently held."""
+    """Strictly read-only non-blocking probe whether an existing exclusive GPU flock is held."""
     if locks_dir is None:
         return False
     try:
@@ -2630,7 +2677,7 @@ def _probe_gpu_lock_held(locks_dir: Path | None, lock_key: str) -> bool:
         if not stat.S_ISREG(info.st_mode):
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 return True
@@ -2644,6 +2691,21 @@ def _probe_gpu_lock_held(locks_dir: Path | None, lock_key: str) -> bool:
     finally:
         with suppress(OSError):
             os.close(fd)
+
+
+def _any_gpu_lock_held(locks_dir: Path | None) -> bool:
+    """Return True if any GPU lock file in locks_dir currently has an active holder."""
+    if locks_dir is None:
+        return False
+    try:
+        if locks_dir.is_symlink() or not locks_dir.is_dir():
+            return False
+        for lock_path in sorted(locks_dir.glob("gpu-*.lock")):
+            if not lock_path.is_symlink() and _probe_gpu_lock_held(locks_dir, lock_path.stem):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _scan_live_runs(
@@ -3036,6 +3098,9 @@ def state_of(
     plabel = _clean_display_str(req.get("project_label"), 64)
     if plabel:
         out["project_label"] = plabel
+    req_sha = _valid_sha256(req.get("sync_manifest_sha256"))
+    if req_sha:
+        out["sync_manifest_sha256"] = req_sha
     if queued_sec is not None:
         out["queued_sec"] = queued_sec
     if include_blockers:
@@ -3062,7 +3127,6 @@ def wait_job_terminal(
     wake_on_output: bool = False,
     binary_log: bool = False,
     return_on_lock_wait_sec: float | None = None,
-    return_on_running: bool = False,
 ) -> dict:
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
@@ -3072,17 +3136,13 @@ def wait_job_terminal(
         if (state.get("status") == "queued" and state.get("waiting_for_lock"))
         else None
     )
-    while (
-        state["status"] not in TERMINAL
-        and not (return_on_running and state.get("status") == "running")
-        and time.monotonic() < deadline
-    ):
+    while state["status"] not in TERMINAL and time.monotonic() < deadline:
         if return_on_lock_wait_sec is not None and lock_wait_since is not None:
             if (time.monotonic() - lock_wait_since) >= return_on_lock_wait_sec:
                 break
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
-        interval = 0.1 if return_on_running else (0.15 if wake_on_output else 0.5)
+        interval = 0.15 if wake_on_output else 0.5
         remaining = deadline - time.monotonic()
         if lock_wait_since is not None and return_on_lock_wait_sec is not None:
             remaining = min(remaining, max(0.0, return_on_lock_wait_sec - (time.monotonic() - lock_wait_since)))
@@ -3191,7 +3251,10 @@ def normalize_request(root: Path, host_cfg: dict, request: dict, trusted_path: s
 
 def _canonical_idempotency_view(req: dict) -> dict:
     """Compare semantic request fields without transient SSH baseline, retry flags, or resolved UUID churn."""
-    drop = {"ssh_base_env", "trusted_path", "effective_path", "gpu_uuids", "gpu_lock_keys", "reuse_only", "project_label"}
+    drop = {
+        "ssh_base_env", "trusted_path", "effective_path", "gpu_uuids", "gpu_lock_keys",
+        "reuse_only", "project_label", "sync_manifest_sha256",
+    }
     return {k: v for k, v in req.items() if k not in drop}
 
 
@@ -3245,6 +3308,9 @@ def remote_submit(
             raise ValueError(
                 f"Managed workspace {workdir} has not completed a sync (sync_completed=false); run `remote-run sync` first"
             )
+        marker_sha = _valid_sha256(found_marker.get("sync_manifest_sha256"))
+        if marker_sha:
+            req_to_save["sync_manifest_sha256"] = marker_sha
     if req_to_save.get("shared_dir") and req_to_save.get("project_id"):
         sdir = validate_remote_shared_dir(
             root, Path(remote_path(req_to_save["shared_dir"], "shared_dir")), req_to_save["project_id"],
@@ -3511,7 +3577,7 @@ def eligible_pull_files(
 
         remote_controls = [
             (remote_root / name).resolve()
-            for name in ("runs", "sessions", "locks", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
+            for name in ("runs", "sessions", "locks", "cache", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
         ] if remote_root else []
         if locks_dir is not None:
             remote_controls.append(locks_dir.resolve())
@@ -3615,7 +3681,7 @@ def eligible_shared_pull_files(
 
     remote_controls = [
         (root / name).resolve()
-        for name in ("runs", "sessions", "locks", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
+        for name in ("runs", "sessions", "locks", "cache", "retired-runs", "workspace-locks", "pull-stages", "transfer-stages", "submit.lock", ROOT_MARKER)
     ]
     if locks_dir is not None:
         remote_controls.append(locks_dir.resolve())
@@ -3988,25 +4054,33 @@ def worker(root: Path, job: Path) -> None:
                     try:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        holders = queue_holder_runs(root, job, request, state=state)
-                        state.update(
-                            status="busy",
-                            waiting_for_lock=False,
-                            error=f"GPU lock {key} is busy",
-                        )
-                        if holders:
-                            state["blocked_by_runs"] = holders
-                            now_dt = datetime.now(timezone.utc)
-                            details = [d for rid in holders if (d := _blocker_summary_row(root, rid, now_dt)) is not None]
-                            if details:
-                                state["blocked_by_details"] = details
-                        else:
-                            state["locked_externally"] = True
-                        return
+                        # Retry once after brief yield so a microsecond LOCK_SH doctor probe cannot cause spurious busy.
+                        time.sleep(0.02)
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            holders = queue_holder_runs(root, job, request, state=state)
+                            state.update(
+                                status="busy",
+                                waiting_for_lock=False,
+                                error=f"GPU lock {key} is busy",
+                            )
+                            if holders:
+                                state["blocked_by_runs"] = holders
+                                now_dt = datetime.now(timezone.utc)
+                                details = [d for rid in holders if (d := _blocker_summary_row(root, rid, now_dt)) is not None]
+                                if details:
+                                    state["blocked_by_details"] = details
+                            else:
+                                state["locked_externally"] = True
+                            return
                 else:
                     fcntl.flock(handle, fcntl.LOCK_EX)
                 held_locks.append(key)
                 state.update(held_gpu_locks=list(held_locks))
+                write_json(state_path, state)
+            if lock_keys:
+                state.update(waiting_for_lock=False)
                 write_json(state_path, state)
             session_key = request.get("session_key", "")
             if session_key:
@@ -4106,7 +4180,9 @@ def worker(root: Path, job: Path) -> None:
             rc = None
             timed_out = False
             timeout_sec = request.get("timeout_sec")
-            child_preexec = _make_child_preexec(gpu_managed and not lock_keys and sys.platform.startswith("linux"))
+            child_preexec = _make_child_preexec(
+                gpu_managed and not lock_keys and sys.platform.startswith("linux") and _any_gpu_lock_held(locks_dir)
+            )
             try:
                 with open_lock(job / "launch.lock") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX)
@@ -4122,13 +4198,13 @@ def worker(root: Path, job: Path) -> None:
                         child_identity=process_identity(proc.pid), cwd=cwd,
                     )
                     write_json(state_path, state)
-                has_waitid = hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT")
+                has_waitid = hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT") and hasattr(os, "WNOHANG")
+                has_proc = Path("/proc").is_dir()
                 if timeout_sec is not None:
                     run_deadline = time.monotonic() + float(timeout_sec)
-                    has_wnohang = has_waitid and hasattr(os, "WNOHANG")
                     while True:
                         exited = False
-                        if has_wnohang:
+                        if has_waitid:
                             try:
                                 res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                                 exited = res is not None
@@ -4137,18 +4213,21 @@ def worker(root: Path, job: Path) -> None:
                             except InterruptedError:
                                 continue
                         else:
-                            exited = proc.poll() is not None
+                            if proc.poll() is not None:
+                                leader_reaped = True
+                                exited = True
                         if exited:
                             break
+                        if (job / "cancel.request").exists():
+                            break
                         remaining = run_deadline - time.monotonic()
-                        if remaining <= 0 and not (job / "cancel.request").exists():
+                        if remaining <= 0:
                             timed_out = True
-                            if owns_process(proc.pid, state.get("child_identity"), group=True):
-                                with suppress(ProcessLookupError):
-                                    os.killpg(proc.pid, signal.SIGTERM)
+                            with suppress(ProcessLookupError):
+                                os.killpg(proc.pid, signal.SIGTERM)
                             grace_deadline = time.monotonic() + 5.0
                             while time.monotonic() < grace_deadline:
-                                if has_wnohang:
+                                if has_waitid:
                                     try:
                                         res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                                         leader_done = res is not None
@@ -4158,23 +4237,42 @@ def worker(root: Path, job: Path) -> None:
                                         continue
                                     if leader_done and not _has_other_pgid_members(proc.pid, proc.pid):
                                         break
-                                elif not _pgid_any_alive(proc.pid):
+                                elif has_proc:
+                                    if not _has_other_pgid_members(proc.pid, -1):
+                                        break
+                                elif proc.poll() is not None:
+                                    leader_reaped = True
                                     break
                                 time.sleep(min(0.1, max(0.02, grace_deadline - time.monotonic())))
                             else:
-                                if owns_process(proc.pid, state.get("child_identity"), group=True):
-                                    _kill_pinned_pgid(proc.pid, proc.pid, include_leader=True)
+                                if not leader_reaped:
+                                    with suppress(ProcessLookupError):
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    kill_deadline = time.monotonic() + 1.0
+                                    excl = proc.pid if has_waitid else -1
+                                    while time.monotonic() < kill_deadline and _has_other_pgid_members(proc.pid, excl):
+                                        with suppress(ProcessLookupError):
+                                            os.killpg(proc.pid, signal.SIGKILL)
+                                        time.sleep(0.05)
                             break
                         time.sleep(min(0.2, max(0.02, remaining)))
-                if has_waitid:
+                if has_waitid and not leader_reaped:
                     while True:
                         try:
                             os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
                             break
+                        except ChildProcessError:
+                            break
                         except InterruptedError:
                             continue
                     if _has_other_pgid_members(proc.pid, proc.pid):
-                        if (job / "cancel.request").exists() or timed_out:
+                        if timed_out:
+                            drain_deadline = time.monotonic() + 1.0
+                            while time.monotonic() < drain_deadline and _has_other_pgid_members(proc.pid, proc.pid):
+                                with suppress(ProcessLookupError):
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                time.sleep(0.05)
+                        elif (job / "cancel.request").exists():
                             _kill_pinned_pgid(proc.pid, proc.pid)
                         else:
                             drain_deadline = time.monotonic() + 2.0
@@ -4518,10 +4616,10 @@ def _maybe_populate_worker_cache(root: Path, script_src: str) -> None:
     with suppress(OSError, ValueError):
         if ensure_root_owned(root, dry_run=True) != "ready":
             return
-        digest = sha256(script_src.encode("utf-8")).hexdigest()[:16]
+        full_digest = sha256(script_src.encode("utf-8")).hexdigest()
         cache_dir = root / "cache"
         private_directory(cache_dir)
-        target = cache_dir / f"worker-{digest}.py"
+        target = cache_dir / f"worker-{full_digest[:16]}.py"
         need_write = True
         if target.exists() and not target.is_symlink() and target.is_file():
             try:
@@ -4531,7 +4629,7 @@ def _maybe_populate_worker_cache(root: Path, script_src: str) -> None:
                     and info.st_uid == os.geteuid()
                     and not (info.st_mode & 0o022)
                     and info.st_nlink == 1
-                    and sha256(target.read_bytes()).hexdigest()[:16] == digest
+                    and sha256(target.read_bytes()).hexdigest() == full_digest
                 ):
                     need_write = False
                     os.utime(target, None)
@@ -4564,11 +4662,20 @@ def control(payload: dict) -> dict | None:
         Path(expand_remote_path(gpu_cfg.get("locks_dir") or join_remote_path(host_cfg["root"], "locks"), "gpu.locks_dir"))
         if gpu_cfg else None
     )
-    if payload.get("populate_worker_cache") and action not in ("probe_init", "doctor", "check_gpu_locks"):
-        _maybe_populate_worker_cache(root, payload.get("script", ""))
+    is_read_only_action = (
+        action in ("probe_init", "doctor", "check_gpu_locks", "status", "list", "transfer_inspect", "transfer_stream")
+        or (action == "session" and payload.get("subaction") == "list")
+        or (action == "prune" and not bool(payload.get("apply", False)))
+        or (action in ("prepare_workspace", "reconcile_synced", "push_prepare", "transfer_plan") and bool(payload.get("dry_run", False)))
+    )
+
+    def _maybe_cache() -> None:
+        if payload.get("populate_worker_cache") and not is_read_only_action:
+            _maybe_populate_worker_cache(root, payload.get("script", ""))
 
     if action == "workspace_lease":
         ensure_root_owned(root)
+        _maybe_cache()
         lease_target = payload.get("lease_target", "workspace")
         if lease_target == "shared":
             wdir = validate_remote_shared_dir(
@@ -4879,6 +4986,7 @@ def control(payload: dict) -> dict | None:
             root, ws_info.get("shared_dir", ""), ws_info.get("project_id", ""), raw_shared_paths, locks_dir=locks_dir,
         )
         ensure_root_owned(root, dry_run=False)
+        _maybe_cache()
         private_directory(root / "pull-stages", create=False)
         rsync_info = remote_rsync_info(trusted_path)
         wroot_val = Path(ws_info["workdir"]) if ws_info.get("workdir") else sroot
@@ -4903,13 +5011,11 @@ def control(payload: dict) -> dict | None:
             out["active_runs_warning"] = active_warning
         return out
 
-    read_only = (
-        action in ("status", "list", "transfer_inspect", "transfer_stream")
-        or (action == "session" and payload.get("subaction") == "list")
-        or (action in ("push_prepare", "transfer_plan") and bool(payload.get("dry_run", False)))
-    )
+    read_only = is_read_only_action
     ensure_root_owned(root, dry_run=read_only)
-    for control_dir in ("runs", "locks", "sessions", "workspace-locks", "pull-stages", "transfer-stages"):
+    if not read_only:
+        _maybe_cache()
+    for control_dir in ("runs", "locks", "sessions", "cache", "workspace-locks", "pull-stages", "transfer-stages"):
         private_directory(root / control_dir, create=False)
 
     if action == "push_prepare":
@@ -4988,7 +5094,6 @@ def control(payload: dict) -> dict | None:
             wake_on_output=bool(payload.get("wake_on_output", False)),
             binary_log=bool(payload.get("binary_log", False)),
             return_on_lock_wait_sec=lock_wait_cap,
-            return_on_running=bool(payload.get("return_on_running", False)),
         )
 
     if action == "submit":
@@ -5115,6 +5220,7 @@ def control(payload: dict) -> dict | None:
                 payload.get("prune_candidates", []),
                 payload.get("protected_prefixes", []),
                 uploaded_symlinks=payload.get("uploaded_symlinks"),
+                sync_manifest_sha256=str(payload.get("sync_manifest_sha256") or ""),
             )
         if action == "list":
             runs_dir = root / "runs"

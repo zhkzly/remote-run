@@ -58,7 +58,7 @@ Managed via `remote-run bind` / `remote_bind` (never dirties the Git repo). Each
 
   # Add a second isolated host to the SAME repo (keeps existing default_host unless --default is passed)
   remote-run bind --scope repo --host big-gpu --gpus 0,1 \
-    --note "24GB heavy training env at /data/envs/proj" \
+    --note "Prebuilt project env at /data/envs/proj, datasets at /data/datasets/v2" \
     --path /data/envs/proj/bin \
     --env DATA_ROOT=/data/datasets/v2
   ```
