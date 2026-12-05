@@ -287,6 +287,7 @@ TOOLS = [
                 "run_id": {"type": "string", "description": "Run ID to cancel"},
                 "host": {"type": "string", "description": "Host alias from the submission receipt"},
                 "repo": {"type": "string", "description": "Optional repo to infer bound host"},
+                "grace_sec": {"type": "number", "minimum": 0, "maximum": 60, "description": "Seconds between SIGTERM and SIGKILL for graceful cleanup (default 1.5, max 60)"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
             },
             "required": ["run_id"],
@@ -706,12 +707,16 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "config": str_arg(args, "config"),
         }, max(90.0, wait + 60.0)
     if name == "remote_cancel":
+        grace_sec = num_arg(args, "grace_sec", 1.5)
+        if grace_sec > 60.0:
+            raise ValueError("grace_sec must be between 0 and 60")
         return "cancel", {
             "run_id": str_arg(args, "run_id", required=True),
             "host": str_arg(args, "host"),
             "repo": str_arg(args, "repo"),
+            "grace_sec": grace_sec,
             "config": str_arg(args, "config"),
-        }, 60.0
+        }, max(60.0, grace_sec + 45.0)
     if name == "remote_pull":
         run_id = str_arg(args, "run_id")
         shared_paths = str_list_arg(args, "shared_paths") or []

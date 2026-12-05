@@ -804,6 +804,126 @@ class ConfigAndBindingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require a run_id"):
             svc.op_pull(None, dest, repo=repo, shared_paths=["metrics.json"], max_file_mib=5, config=self.hosts_file)
 
+    def test_ssh_control_reuse_mode_evict_and_clean_timeout_error(self):
+        ctl_dir = self.tmp / "s"
+        host = {"name": "box", "ssh": "sim-host", "port": 2222}
+        with (
+            mock.patch.dict(os.environ, {"REMOTE_RUN_SSH_CONTROL": "1"}),
+            mock.patch.object(transport, "local_cache_dir", return_value=ctl_dir),
+        ):
+            # When control dir does not exist, reuse mode must remain strictly read-only and NOT create it.
+            argv_missing = transport.build_ssh_argv(host, control_mode="reuse")
+            self.assertFalse(ctl_dir.exists())
+            self.assertIn("ControlMaster=no", argv_missing)
+            self.assertIn("ControlPath=none", argv_missing)
+            self.assertFalse(transport.evict_ssh_control(host))
+
+            # Once private 0700 ctl_dir exists, reuse mode reuses ControlPath without ControlPersist=60.
+            ctl_dir.mkdir(parents=True)
+            ctl_dir.chmod(0o700)
+            argv_reuse = transport.build_ssh_argv(host, control_mode="reuse")
+            self.assertIn("ControlMaster=no", argv_reuse)
+            self.assertFalse(any(a.startswith("ControlPersist=") for a in argv_reuse))
+            self.assertTrue(any(a.startswith("ControlPath=") and a != "ControlPath=none" for a in argv_reuse))
+
+            # Bulk streams passing allow_control_create=False still disable ControlMaster entirely.
+            argv_bulk = transport.build_ssh_argv(host, allow_control_create=False)
+            self.assertIn("ControlPath=none", argv_bulk)
+
+            # evict_ssh_control issues `ssh -O exit` cleanly.
+            with mock.patch.object(transport.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0)) as mrun:
+                self.assertTrue(transport.evict_ssh_control(host))
+            called_argv = mrun.call_args.args[0]
+            self.assertIn("-O", called_argv)
+            self.assertIn("exit", called_argv)
+            self.assertIn("sim-host", called_argv)
+
+            # ssh_call wraps subprocess.TimeoutExpired into concise TimeoutError without leaking python3 -I -B -c.
+            with mock.patch.object(transport, "run_local", side_effect=subprocess.TimeoutExpired(["ssh"], 25)):
+                with self.assertRaises(TimeoutError) as ctx:
+                    transport.ssh_call(host, "doctor", {}, timeout=25, read_only_transport=True)
+            msg = str(ctx.exception)
+            self.assertIn("timed out after 25s", msg)
+            self.assertIn("action=doctor", msg)
+            self.assertNotIn("python3 -I -B", msg)
+
+    def test_wait_until_done_error_classification_backoff_and_retry_window(self):
+        self.hosts_file.write_text('schema_version = 2\n[hosts.box]\nssh = "sim-host"\n')
+        # Permanent errors must fail immediately without retries or sleeps.
+        for perm_err in (
+            RuntimeError("ssh exited 1: remote-run: No such run: rr-missing"),
+            RuntimeError("ssh exited 255: Permission denied (publickey)."),
+        ):
+            with (
+                mock.patch.object(svc, "wait_for_status", side_effect=perm_err) as mwait,
+                mock.patch.object(svc, "evict_ssh_control") as mevict,
+                mock.patch.object(svc.time, "sleep") as msleep,
+            ):
+                with self.assertRaises(RuntimeError):
+                    svc.op_status(run_id="rr-perm", until_done=True, config=self.hosts_file)
+            self.assertEqual(mwait.call_count, 1)
+            mevict.assert_not_called()
+            msleep.assert_not_called()
+
+        # Transient errors trigger ControlMaster eviction, exponential backoff, and eventual recovery.
+        seq = [
+            TimeoutError("ssh to 'box' timed out after 60s"),
+            RuntimeError("ssh exited 255: Connection timed out"),
+            OSError("No route to host"),
+            {"run_id": "rr-ok", "status": "completed", "exit_code": 0, "detached": False},
+        ]
+        with (
+            mock.patch.object(svc, "wait_for_status", side_effect=seq) as mwait,
+            mock.patch.object(svc, "evict_ssh_control") as mevict,
+            mock.patch.object(svc.time, "sleep") as msleep,
+        ):
+            out = svc.op_status(run_id="rr-ok", until_done=True, retry_window=600, config=self.hosts_file)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(mwait.call_count, 4)
+        self.assertEqual(mevict.call_count, 3)
+        self.assertEqual([c.args[0] for c in msleep.call_args_list], [2.0, 4.0, 8.0])
+
+        # Exceeding retry_window aborts retries instead of retrying indefinitely.
+        with (
+            mock.patch.object(svc, "wait_for_status", side_effect=TimeoutError("still down")) as mwait,
+            mock.patch.object(svc, "evict_ssh_control"),
+            mock.patch.object(svc.time, "sleep") as msleep,
+            mock.patch.object(svc.time, "monotonic", side_effect=[100.0, 105.0, 125.0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                svc.op_status(run_id="rr-drop", until_done=True, retry_window=20, config=self.hosts_file)
+        self.assertEqual(mwait.call_count, 3)
+        self.assertEqual(msleep.call_count, 2)
+
+        with self.assertRaisesRegex(ValueError, "requires --until-done"):
+            svc.op_status(run_id="rr-u", retry_window=30, config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "finite non-negative"):
+            svc.op_status(run_id="rr-u", until_done=True, retry_window=-1, config=self.hosts_file)
+
+    def test_op_exec_lock_wait_fast_return_and_op_cancel_grace_sec(self):
+        self.hosts_file.write_text('schema_version = 2\n[hosts.box]\nssh = "sim-host"\n')
+        receipt = {"run_id": "rr-q1", "host": "box", "status": "queued", "waiting_for_lock": True, "reused": False}
+        with (
+            mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)),
+            mock.patch.object(svc, "ssh_call", return_value=receipt),
+            mock.patch.object(svc, "wait_for_status", return_value=receipt) as mwait,
+        ):
+            svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], wait=15.0, config=self.hosts_file)
+            self.assertEqual(mwait.call_args.kwargs["return_on_lock_wait_sec"], 3.0)
+            svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], wait=2.0, config=self.hosts_file)
+            self.assertIsNone(mwait.call_args.kwargs["return_on_lock_wait_sec"])
+
+        with mock.patch.object(svc, "ssh_call", return_value={"run_id": "rr-c1", "status": "cancelled"}) as mssh:
+            svc.op_cancel("rr-c1", grace_sec=25.0, config=self.hosts_file)
+            self.assertEqual(mssh.call_args.args[2], {"run_id": "rr-c1", "grace_sec": 25.0})
+            self.assertEqual(mssh.call_args.kwargs["timeout"], 60.0)
+            svc.op_cancel("rr-c1", grace_sec=45.0, config=self.hosts_file)
+            self.assertEqual(mssh.call_args.kwargs["timeout"], 75.0)
+
+        for bad_grace in (-0.5, 61.0, True):
+            with self.assertRaisesRegex(ValueError, "between 0 and 60"):
+                svc.op_cancel("rr-c1", grace_sec=bad_grace, config=self.hosts_file)
+
 
 if __name__ == "__main__":
     unittest.main()

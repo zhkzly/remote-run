@@ -1818,6 +1818,252 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertTrue((Path(pr["stage_dir"]) / "shared" / "bundle" / "a.json").is_file())
             rw._remove_pull_stage(root, pr["stage_id"])
 
+    def test_cancel_and_pull_bypass_submit_lock_graceful_cleanup_and_prune_lock_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            wdir.mkdir(parents=True)
+            bin_dir = base / "bin"
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+            trusted = rw.build_trusted_host_path(os.environ.get("PATH", ""), [str(bin_dir)])
+            host_cfg = {"name": "box", "root": str(root), "path": [str(bin_dir)]}
+
+            done_job = root / "runs" / "run-done-pull"
+            (done_job / "artifacts").mkdir(parents=True)
+            rw.write_json(done_job / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": done_job.name})
+            rw.write_json(done_job / "request.json", {
+                "host": "box", "workdir": str(wdir), "shared_dir": "", "project_id": "demo",
+                "workspace_id": "default", "pull_policy": {"max_file_mib": 10, "exclude": []},
+            })
+            rw.write_json(done_job / "state.json", {"run_id": done_job.name, "status": "completed"})
+            (done_job / "run.log").write_text("done\n")
+            (done_job / "artifacts" / "out.txt").write_text("result\n")
+
+            dead_job = root / "runs" / "run-dead-cancel"
+            (dead_job / "artifacts").mkdir(parents=True)
+            rw.write_json(dead_job / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": dead_job.name})
+            rw.write_json(dead_job / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo",
+                "workspace_id": "default", "gpus": [0], "gpu_lock_keys": ["gpu-GPU-0"],
+            })
+            rw.write_json(dead_job / "state.json", {
+                "run_id": dead_job.name, "status": "queued", "waiting_for_lock": True,
+                "held_gpu_locks": ["gpu-GPU-0"], "worker_pid": None, "child_pgid": None,
+            })
+
+            # Hold global root/submit.lock EXCLUSIVELY: both pull and cancel must still succeed without blocking!
+            with rw.open_lock(root / "submit.lock") as slock:
+                fcntl.flock(slock, fcntl.LOCK_EX)
+                pulled = rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "pull",
+                    "host": host_cfg,
+                    "run_id": done_job.name,
+                })
+                self.assertEqual(pulled["status"], "completed")
+                self.assertIn("artifacts/out.txt", pulled["job_files"])
+                rw._remove_pull_stage(root, pulled["stage_id"])
+
+                cancelled_dead = rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "cancel",
+                    "host": host_cfg,
+                    "run_id": dead_job.name,
+                    "grace_sec": 0.2,
+                })
+                self.assertEqual(cancelled_dead["status"], "cancelled")
+                self.assertTrue(cancelled_dead["cancellation_requested"])
+                self.assertFalse(cancelled_dead["waiting_for_lock"])
+                self.assertNotIn("held_gpu_locks", cancelled_dead)
+
+            # Prune --apply must skip a run whose job/launch.lock is held LOCK_SH (simulating active pull).
+            with rw.open_lock(done_job / "launch.lock") as jlock:
+                fcntl.flock(jlock, fcntl.LOCK_SH)
+                pr_busy = rw.prune_runs(root, "box", 0.0, True, trusted)
+            self.assertEqual(pr_busy["skipped_by_reason"].get("busy_or_missing"), 1)
+            self.assertEqual([r["run_id"] for r in pr_busy["runs"]], [dead_job.name])
+            self.assertTrue(done_job.exists())
+            self.assertFalse(dead_job.exists())
+
+            pr_clean = rw.prune_runs(root, "box", 0.0, True, trusted)
+            self.assertEqual([r["run_id"] for r in pr_clean["runs"]], [done_job.name])
+            self.assertFalse(done_job.exists())
+
+            # Graceful cancel honors custom grace_sec for SIGTERM cleanup handlers in a real worker process.
+            grace_job = root / "runs" / "run-graceful"
+            (grace_job / "artifacts").mkdir(parents=True)
+            (grace_job / "worker.py").write_text("# worker copy\n")
+            ready_file = base / "grace_ready.txt"
+            marker_out = grace_job / "artifacts" / "graceful.txt"
+            child_code = (
+                "import pathlib, signal, sys, time\n"
+                "done = False\n"
+                "def h(_s, _f):\n"
+                "    global done\n"
+                "    time.sleep(0.25)\n"
+                f"    pathlib.Path({str(marker_out)!r}).write_text('saved\\n')\n"
+                "    done = True\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, h)\n"
+                f"pathlib.Path({str(ready_file)!r}).write_text('ready\\n')\n"
+                "while not done: time.sleep(0.05)\n"
+            )
+            rw.write_json(grace_job / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": grace_job.name})
+            rw.write_json(grace_job / "request.json", {
+                "host": "box", "gpu_managed": False, "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [],
+                "locks_dir": "", "workdir": str(wdir), "shared_dir": "", "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted,
+                "argv": [sys.executable, "-c", child_code], "shell": "",
+            })
+            rw.write_json(grace_job / "state.json", {
+                "run_id": grace_job.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            wproc = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(ROOT / "remote_worker.py"), "_worker", str(root), str(grace_job)],
+                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    st_g = rw.read_json(grace_job / "state.json")
+                    if ready_file.is_file() and st_g.get("status") == "running" and st_g.get("child_pgid"):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(ready_file.is_file())
+                t0 = time.monotonic()
+                res = rw.remote_cancel(root, grace_job, trusted, grace_sec=3.0)
+                elapsed = time.monotonic() - t0
+                wproc.wait(timeout=3)
+                self.assertLess(elapsed, 2.5)
+                self.assertEqual(marker_out.read_text(), "saved\n")
+                self.assertEqual(res["status"], "cancelled")
+                self.assertTrue(res["cancellation_requested"])
+                self.assertNotIn("cancelling", res)
+                self.assertFalse((grace_job / "worker.py").exists())
+            finally:
+                if wproc.poll() is None:
+                    wproc.kill()
+                    wproc.wait()
+
+            with self.assertRaisesRegex(ValueError, "between 0 and 60"):
+                rw.remote_cancel(root, grace_job, trusted, grace_sec=61.0)
+
+    def test_worker_cleans_up_worker_py_wait_lock_cutoff_artifacts_dir_and_nvml_fast_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            wdir.mkdir(parents=True)
+            bin_dir = base / "bin"
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+            trusted = rw.build_trusted_host_path(os.environ.get("PATH", ""), [str(bin_dir)])
+
+            # 1. Completed worker() cleans up job/worker.py while keeping artifacts_dir and state.
+            job = root / "runs" / "run-cleanup-1"
+            (job / "artifacts").mkdir(parents=True)
+            (job / "worker.py").write_text("# large worker copy\n")
+            rw.write_json(job / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": job.name})
+            rw.write_json(job / "request.json", {
+                "host": "box", "gpu_managed": False, "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [],
+                "locks_dir": "", "workdir": str(wdir), "shared_dir": "", "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted,
+                "argv": [
+                    sys.executable, "-c",
+                    "import os, pathlib; pathlib.Path(os.environ['REMOTE_RUN_ARTIFACTS']).joinpath('clean.txt').write_text('clean-ok\\n')",
+                ],
+                "shell": "",
+            })
+            rw.write_json(job / "state.json", {
+                "run_id": job.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            rw.worker(root, job)
+            self.assertFalse((job / "worker.py").exists())
+            st = rw.state_of(job, root, trusted)
+            self.assertEqual(st["status"], "completed")
+            self.assertEqual(st["artifacts_dir"], str(job / "artifacts"))
+            self.assertEqual((job / "artifacts" / "clean.txt").read_text(), "clean-ok\n")
+
+            # 2. wait_job_terminal returns early on sustained GPU lock wait when return_on_lock_wait_sec is set.
+            locks_dir = root / "locks"
+            blocker = root / "runs" / "run-blocker-1"
+            blocker.mkdir(parents=True)
+            rw.write_json(blocker / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo", "project_label": "demo-label",
+                "git_branch": "main", "gpus": [0], "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir),
+            })
+            rw.write_json(blocker / "state.json", {
+                "run_id": blocker.name, "status": "running", "waiting_for_lock": False,
+                "started_at": rw.now(), "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+                "held_gpu_locks": ["gpu-GPU-0"],
+            })
+            queued = root / "runs" / "run-queued-1"
+            queued.mkdir(parents=True)
+            rw.write_json(queued / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo",
+                "gpus": [0], "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir),
+            })
+            rw.write_json(queued / "state.json", {
+                "run_id": queued.name, "status": "queued", "waiting_for_lock": True,
+                "submitted_at": rw.now(), "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+                "held_gpu_locks": [],
+            })
+            t0 = time.monotonic()
+            q_fast = rw.wait_job_terminal(queued, root, 4.0, trusted, return_on_lock_wait_sec=0.15)
+            fast_elapsed = time.monotonic() - t0
+            self.assertLess(fast_elapsed, 1.5)
+            self.assertEqual(q_fast["status"], "queued")
+            self.assertTrue(q_fast["waiting_for_lock"])
+            self.assertEqual(q_fast["blocked_by_runs"], [blocker.name])
+            self.assertEqual(q_fast["blocked_by_details"][0]["project_label"], "demo-label")
+
+            # 3. Missing managed workspace error explains safe ad-hoc default (<root>/adhoc) without unsafe remote_dir.
+            missing_wdir = root / "projects" / "demo" / "workspaces" / "wt-missing"
+            with self.assertRaisesRegex(ValueError, "<root>/adhoc.*omit remote_dir"):
+                rw.prepare_remote_workspace(
+                    root,
+                    {"project_id": "demo", "workspace_id": "wt-missing", "managed": True, "workdir": str(missing_wdir)},
+                    [],
+                    trusted_path=trusted,
+                    for_sync=False,
+                    create_if_missing=False,
+                )
+
+            # 4. NVML driver/library mismatch must NOT perform a futile second nvidia-smi fallback query.
+            count_file = base / "nvidia_calls.txt"
+            make_exec(
+                bin_dir / "nvidia-smi",
+                f"#!/bin/sh\necho x >> {count_file}\n"
+                "echo 'Failed to initialize NVML: Driver/library version mismatch' >&2\nexit 18\n",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Failed to initialize NVML"):
+                rw.query_nvidia_gpus(trusted, include_metrics=True)
+            self.assertEqual(len(count_file.read_text().splitlines()), 1)
+
+            # 5. nvidia-smi TimeoutExpired converts cleanly into gpu_error without crashing doctor or losing resources/active runs.
+            with mock.patch.object(rw, "run_cmd", side_effect=subprocess.TimeoutExpired(["nvidia-smi"], 10)) as mcmd:
+                doc_to = rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "doctor",
+                    "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0]}},
+                    "path_layers": [{"source": "host", "entry": str(bin_dir), "allow_pending": False}],
+                    "check_cmds": [],
+                })
+            self.assertEqual(doc_to["status"], "checks_failed")
+            self.assertEqual(doc_to["gpu_error"], "nvidia-smi timed out after 10s")
+            self.assertIsNone(doc_to["gpu"])
+            self.assertGreaterEqual(doc_to["resources"]["active_runs"], 1)
+            self.assertGreaterEqual(len(doc_to["active_run_details"]), 1)
+            self.assertEqual(mcmd.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

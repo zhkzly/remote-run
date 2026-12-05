@@ -158,6 +158,18 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(tools["remote_transfer"]["inputSchema"]["required"], ["repo", "from_host", "to_host", "paths"])
             self.assertFalse(tools["remote_transfer"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools["remote_transfer"]["annotations"]["destructiveHint"])
+            self.assertIn("grace_sec", tools["remote_cancel"]["inputSchema"]["properties"])
+            self.assertEqual(tools["remote_cancel"]["inputSchema"]["properties"]["grace_sec"]["maximum"], 60)
+
+            import remote_run_mcp as mcp
+            op_cancel, params_cancel, timeout_cancel = mcp.translate_tool(
+                "remote_cancel", {"run_id": "rr-c1", "grace_sec": 25},
+            )
+            self.assertEqual(op_cancel, "cancel")
+            self.assertEqual(params_cancel["grace_sec"], 25.0)
+            self.assertEqual(timeout_cancel, 70.0)
+            with self.assertRaisesRegex(ValueError, "between 0 and 60"):
+                mcp.translate_tool("remote_cancel", {"run_id": "rr-c1", "grace_sec": 61})
 
             self.assertFalse(responses[3]["result"]["isError"])
             self.assertTrue(responses[3]["result"]["structuredContent"]["configured"])
@@ -295,6 +307,21 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertIn("mode=e2e msg=hello world", ex["log"]["text"])
             self.assertIn("tracked-result-input", ex["log"]["text"])
             run_id = ex["run_id"]
+            self.assertEqual(ex["artifacts_dir"], str(remote_root / "runs" / run_id / "artifacts"))
+            self.assertFalse((remote_root / "runs" / run_id / "worker.py").exists())
+
+            # CLI cancel --grace-sec and status --until-done --retry-window fail fast on missing/terminal runs cleanly.
+            ca_done = json.loads(subprocess.run(
+                [*cli, "cancel", run_id, "--grace-sec", "2"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(ca_done["status"], "completed")
+            st_missing = subprocess.run(
+                [*cli, "status", "rr-does-not-exist", "--until-done", "--retry-window", "120"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(st_missing.returncode, 1)
+            self.assertIn("No such run", st_missing.stderr)
 
             # 3. Pull artifacts + registered shared-dir file atomically (staged from pinned descriptors).
             pulled = json.loads(subprocess.run(

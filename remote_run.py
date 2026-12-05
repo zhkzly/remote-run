@@ -216,7 +216,13 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument(
         "--until-done",
         action="store_true",
-        help="Wait in 60s chunks with transient SSH retry until terminal status and print final JSON (omit --offset to return final tail; run only one watcher per run_id)",
+        help="Wait in 60s chunks with transient SSH retry/backoff until terminal status and print final JSON (omit --offset to return final tail; run only one watcher per run_id)",
+    )
+    st_p.add_argument(
+        "--retry-window",
+        type=float,
+        default=None,
+        help="Consecutive transient SSH error tolerance window in seconds for --until-done (default: 600, 0 disables retries)",
     )
     st_p.add_argument("--offset", type=int, default=None, help="Byte offset to read log from")
     st_p.add_argument("--tail-bytes", type=int, default=8192, help="Max log bytes to return (default 8192)")
@@ -227,6 +233,12 @@ def build_parser() -> argparse.ArgumentParser:
     ca_p = sub.add_parser("cancel", parents=[common], help="Cancel a running or queued job")
     ca_p.add_argument("run_id", type=identifier, help="Run ID to cancel")
     ca_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
+    ca_p.add_argument(
+        "--grace-sec",
+        type=float,
+        default=1.5,
+        help="Seconds between SIGTERM and SIGKILL for graceful remote cleanup (default: 1.5, max: 60)",
+    )
 
     pl_p = sub.add_parser("pull", parents=[common], help="Pull logs, metadata, eligible artifacts, workspace paths, or shared/ paths")
     pl_p.add_argument("target", help="Terminal RUN_ID to pull from (or local DEST when using --shared-path without RUN_ID)")
@@ -362,7 +374,8 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         try:
             out = svc.op_status(
                 run_id=args.run_id, host=cli_host, repo=args.repo, project=args.project,
-                wait=args.wait, follow=args.follow, until_done=args.until_done, offset=args.offset,
+                wait=args.wait, follow=args.follow, until_done=args.until_done,
+                retry_window=args.retry_window, offset=args.offset,
                 tail_bytes=args.tail_bytes, raw_log=args.raw_log, limit=args.limit,
                 config=config_path,
             )
@@ -371,7 +384,9 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             raise SystemExit(130)
         return out, pretty, bool(args.print_log or args.follow)
     if act == "cancel":
-        return svc.op_cancel(args.run_id, host=cli_host, repo=args.repo, config=config_path), pretty, False
+        return svc.op_cancel(
+            args.run_id, host=cli_host, repo=args.repo, grace_sec=args.grace_sec, config=config_path,
+        ), pretty, False
     if act == "pull":
         if args.destination is not None:
             rid = identifier(args.target, "run_id")

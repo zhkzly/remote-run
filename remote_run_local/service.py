@@ -46,7 +46,7 @@ from remote_run_local.config import (
     update_binding_atomic,
 )
 from remote_run_local.transfer import pull_run_files, push_data, sync_workspace, transfer_between_hosts
-from remote_run_local.transport import ssh_call, workspace_lease
+from remote_run_local.transport import evict_ssh_control, ssh_call, workspace_lease
 
 
 def resolve_config_path(explicit: str | Path | None = None) -> Path:
@@ -956,6 +956,41 @@ def op_transfer(
     )
 
 
+_PERMANENT_SSH_ERROR_MARKERS = (
+    "ssh exited 1:",
+    "permission denied",
+    "host key verification failed",
+    "remote host identification has changed",
+    "bad configuration option",
+    "invalid argument",
+)
+_TRANSIENT_SSH_ERROR_MARKERS = (
+    "ssh exited 255",
+    "timed out",
+    "connection timed out",
+    "no route to host",
+    "connection reset",
+    "broken pipe",
+    "connection closed",
+    "connection refused",
+    "could not resolve",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "control socket",
+)
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, (subprocess.TimeoutExpired, OSError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        low = str(exc).lower()
+        if any(tok in low for tok in _PERMANENT_SSH_ERROR_MARKERS):
+            return False
+        return any(tok in low for tok in _TRANSIENT_SSH_ERROR_MARKERS)
+    return False
+
+
 def wait_for_status(
     host: dict,
     run_id: str,
@@ -966,20 +1001,24 @@ def wait_for_status(
     raw_log: bool = False,
     config_path: Path | None = None,
     other_bound_hosts: list[str] | tuple[str, ...] = (),
+    return_on_lock_wait_sec: float | None = None,
 ) -> dict:
     if not math.isfinite(wait_sec) or wait_sec < 0:
         raise ValueError("--wait must be a finite non-negative number of seconds")
+    status_payload: dict = {
+        "run_id": run_id,
+        "include_log": True,
+        "offset": offset,
+        "tail_bytes": tail_bytes,
+        "raw_log": raw_log,
+        "wait_sec": wait_sec,
+    }
+    if return_on_lock_wait_sec is not None:
+        status_payload["return_on_lock_wait_sec"] = return_on_lock_wait_sec
     res = ssh_call(
         host,
         "status",
-        {
-            "run_id": run_id,
-            "include_log": True,
-            "offset": offset,
-            "tail_bytes": tail_bytes,
-            "raw_log": raw_log,
-            "wait_sec": wait_sec,
-        },
+        status_payload,
         timeout=max(60, int(wait_sec) + 30),
     )
     res["detached"] = res["status"] not in TERMINAL
@@ -995,14 +1034,18 @@ def wait_until_done(
     run_id: str,
     *,
     poll_sec: float = 60.0,
-    max_retries: int = 5,
+    max_retries: int = 20,
+    retry_window: float = 600.0,
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
     config_path: Path | None = None,
 ) -> dict:
-    """Wait across bounded chunks with transient SSH retry until the remote job reaches a terminal state."""
+    """Wait across bounded chunks with transient SSH retry/backoff until the remote job reaches a terminal state."""
+    if isinstance(retry_window, bool) or not isinstance(retry_window, (int, float)) or not math.isfinite(retry_window) or retry_window < 0:
+        raise ValueError("--retry-window must be a finite non-negative number of seconds")
     consecutive_errors = 0
+    outage_started: float | None = None
     while True:
         try:
             res = wait_for_status(
@@ -1010,11 +1053,21 @@ def wait_until_done(
                 offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=config_path,
             )
             consecutive_errors = 0
-        except (subprocess.TimeoutExpired, RuntimeError, OSError):
-            consecutive_errors += 1
-            if consecutive_errors > max_retries:
+            outage_started = None
+        except Exception as exc:
+            if not _is_transient_transport_error(exc):
                 raise
-            time.sleep(min(15.0, 2.0 * consecutive_errors))
+            consecutive_errors += 1
+            now_m = time.monotonic()
+            if outage_started is None:
+                outage_started = now_m
+            elapsed_outage = now_m - outage_started
+            if retry_window == 0 or consecutive_errors > max_retries or elapsed_outage >= retry_window:
+                raise
+            evict_ssh_control(host)
+            delay = min(60.0, 2.0 * (2 ** min(consecutive_errors - 1, 5)))
+            delay = min(delay, max(0.5, float(retry_window) - elapsed_outage))
+            time.sleep(delay)
             continue
         if res.get("status") in TERMINAL:
             return res
@@ -1235,6 +1288,7 @@ def op_exec(
                 out = wait_for_status(
                     host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log,
                     config_path=cfg_path, other_bound_hosts=other_hosts,
+                    return_on_lock_wait_sec=3.0 if wait > 3.0 else None,
                 )
             except (subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
                 out = {
@@ -1295,12 +1349,18 @@ def op_status(
     wait: float = 0.0,
     follow: bool = False,
     until_done: bool = False,
+    retry_window: float | None = None,
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
     limit: int = 20,
     config: str | Path | None = None,
 ) -> dict:
+    if retry_window is not None:
+        if isinstance(retry_window, bool) or not isinstance(retry_window, (int, float)) or not math.isfinite(retry_window) or retry_window < 0:
+            raise ValueError("--retry-window must be a finite non-negative number of seconds")
+        if not until_done:
+            raise ValueError("--retry-window requires --until-done")
     cfg_path = resolve_config_path(config)
     host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
     if not run_id:
@@ -1320,7 +1380,13 @@ def op_status(
         if follow or wait:
             raise ValueError("--until-done cannot be combined with --follow or --wait")
         return wait_until_done(
-            host_cfg, rid, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=cfg_path,
+            host_cfg,
+            rid,
+            retry_window=600.0 if retry_window is None else float(retry_window),
+            offset=offset,
+            tail_bytes=tail_bytes,
+            raw_log=raw_log,
+            config_path=cfg_path,
         )
     if follow:
         if wait or offset is not None or tail_bytes != 8192:
@@ -1332,10 +1398,25 @@ def op_status(
     )
 
 
-def op_cancel(run_id: str, *, host: str | None = None, repo: str | Path | None = None, config: str | Path | None = None) -> dict:
+def op_cancel(
+    run_id: str,
+    *,
+    host: str | None = None,
+    repo: str | Path | None = None,
+    grace_sec: float = 1.5,
+    config: str | Path | None = None,
+) -> dict:
+    if isinstance(grace_sec, bool) or not isinstance(grace_sec, (int, float)) or not math.isfinite(grace_sec) or not (0.0 <= grace_sec <= 60.0):
+        raise ValueError("--grace-sec must be a finite number between 0 and 60")
     cfg_path = resolve_config_path(config)
     host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
-    return ssh_call(host_cfg, "cancel", {"run_id": identifier(run_id, "run_id")})
+    grace_val = float(grace_sec)
+    return ssh_call(
+        host_cfg,
+        "cancel",
+        {"run_id": identifier(run_id, "run_id"), "grace_sec": grace_val},
+        timeout=max(60.0, grace_val + 30.0),
+    )
 
 
 def op_pull(

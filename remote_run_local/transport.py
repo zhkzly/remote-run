@@ -8,6 +8,7 @@ from pathlib import Path
 import select
 import shlex
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -27,23 +28,85 @@ def local_cache_dir(name: str) -> Path:
     return Path.home().resolve() / ".cache" / "remote-run" / name
 
 
-def build_ssh_argv(host: dict, *, allow_control_create: bool = True) -> list[str]:
+def _existing_private_ctl_dir(ctl_dir: Path) -> bool:
+    """Strictly read-only check that an existing SSH control directory is owned cleanly."""
+    try:
+        st = ctl_dir.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not (st.st_mode & 0o022)
+
+
+def _escaped_ctl_path(ctl_dir: Path) -> str | None:
+    if len(os.fsencode(ctl_dir)) + 61 >= 104:
+        return None
+    ctl_path = str(ctl_dir).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{ctl_path}/cm-%C"'
+
+
+def build_ssh_argv(
+    host: dict,
+    *,
+    allow_control_create: bool | None = None,
+    control_mode: str = "auto",
+) -> list[str]:
+    if allow_control_create is not None:
+        control_mode = "auto" if allow_control_create else "none"
+    if control_mode not in ("auto", "reuse", "none"):
+        raise ValueError(f"Invalid control_mode: {control_mode!r}")
     argv = list(SSH_BASE)
-    if allow_control_create and os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") != "0":
+    used_control = False
+    if control_mode != "none" and os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") != "0":
         ctl_dir = local_cache_dir("ssh")
-        if len(os.fsencode(ctl_dir)) + 61 < 104:
-            private_directory(ctl_dir)
-            ctl_path = str(ctl_dir).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
-            argv.extend([
-                "-o", "ControlMaster=auto",
-                "-o", "ControlPersist=60",
-                "-o", f'ControlPath="{ctl_path}/cm-%C"',
-            ])
-    if argv == SSH_BASE:
+        ctl_spec = _escaped_ctl_path(ctl_dir)
+        if ctl_spec is not None:
+            if control_mode == "auto":
+                private_directory(ctl_dir)
+                argv.extend([
+                    "-o", "ControlMaster=auto",
+                    "-o", "ControlPersist=60",
+                    "-o", f"ControlPath={ctl_spec}",
+                ])
+                used_control = True
+            elif _existing_private_ctl_dir(ctl_dir):
+                # Read-only callers may reuse an existing healthy ControlMaster without creating dirs/masters.
+                argv.extend([
+                    "-o", "ControlMaster=no",
+                    "-o", f"ControlPath={ctl_spec}",
+                ])
+                used_control = True
+    if not used_control:
         argv.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
     if host.get("port"):
         argv.extend(["-p", str(int(host["port"]))])
     return argv
+
+
+def evict_ssh_control(host: dict) -> bool:
+    """Best-effort eviction of a potentially stale SSH ControlMaster socket for this host."""
+    if os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") == "0":
+        return False
+    target = host.get("ssh")
+    if not isinstance(target, str) or not target:
+        return False
+    ctl_dir = local_cache_dir("ssh")
+    if not _existing_private_ctl_dir(ctl_dir):
+        return False
+    ctl_spec = _escaped_ctl_path(ctl_dir)
+    if ctl_spec is None:
+        return False
+    argv = [
+        "ssh", "-T", "-o", "BatchMode=yes",
+        "-o", "ControlMaster=no", "-o", f"ControlPath={ctl_spec}",
+    ]
+    if host.get("port"):
+        argv.extend(["-p", str(int(host["port"]))])
+    argv.extend(["-O", "exit", target])
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=3, check=False)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _unix_socket_connectable(sock_path: str) -> bool:
@@ -163,7 +226,14 @@ def worker_source() -> str:
     return Path(remote_worker.__file__).read_text(encoding="utf-8")
 
 
-def control_command(host: dict, action: str, data: dict, *, allow_control_create: bool = True) -> tuple[list[str], str]:
+def control_command(
+    host: dict,
+    action: str,
+    data: dict,
+    *,
+    allow_control_create: bool | None = None,
+    control_mode: str = "auto",
+) -> tuple[list[str], str]:
     src = worker_source()
     host_wire = {key: host[key] for key in ("name", "root", "path", "gpu") if key in host}
     payload = {
@@ -180,7 +250,8 @@ def control_command(host: dict, action: str, data: dict, *, allow_control_create
     )
     # Use isolated Python (-I -B) on remote host so remote user site/PYTHONPATH cannot hijack bootstrap.
     cmd = shlex.join(["python3", "-I", "-B", "-c", boot])
-    return [*build_ssh_argv(host, allow_control_create=allow_control_create), host["ssh"], cmd], json.dumps(payload, allow_nan=False) + "\n"
+    ssh_argv = build_ssh_argv(host, allow_control_create=allow_control_create, control_mode=control_mode)
+    return [*ssh_argv, host["ssh"], cmd], json.dumps(payload, allow_nan=False) + "\n"
 
 
 def ssh_call(
@@ -192,8 +263,19 @@ def ssh_call(
     lease=None,
     read_only_transport: bool = False,
 ) -> dict:
-    argv, payload = control_command(host, action, data, allow_control_create=not read_only_transport)
-    return parse_reply(run_local(argv, stdin=payload, timeout=timeout, lease=lease))
+    argv, payload = control_command(
+        host, action, data, control_mode="reuse" if read_only_transport else "auto",
+    )
+    try:
+        raw = run_local(argv, stdin=payload, timeout=timeout, lease=lease)
+    except subprocess.TimeoutExpired as exc:
+        target = host.get("ssh", "")
+        hname = host.get("name", target)
+        port_s = f":{host['port']}" if host.get("port") else ""
+        raise TimeoutError(
+            f"ssh to {hname!r} ({target}{port_s}) timed out after {timeout:g}s (action={action})"
+        ) from exc
+    return parse_reply(raw)
 
 
 @contextmanager

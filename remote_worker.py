@@ -945,10 +945,23 @@ def query_nvidia_gpus(trusted_path: str, *, include_metrics: bool = False) -> li
     fields = "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu" if include_metrics else "index,uuid,name,memory.total"
     try:
         raw = run_cmd([smi, f"--query-gpu={fields}", "--format=csv,noheader"], timeout=10)
-    except (RuntimeError, OSError):
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("nvidia-smi timed out after 10s") from exc
+    except (RuntimeError, OSError) as exc:
         if not include_metrics:
             raise
-        raw = run_cmd([smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"], timeout=10)
+        low = str(exc).lower()
+        if any(tok in low for tok in (
+            "failed to initialize nvml",
+            "driver/library version mismatch",
+            "couldn't communicate with the nvidia driver",
+            "nvidia-smi has failed",
+        )):
+            raise
+        try:
+            raw = run_cmd([smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"], timeout=10)
+        except subprocess.TimeoutExpired as exc2:
+            raise RuntimeError("nvidia-smi timed out after 10s") from exc2
     gpus: list[dict] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -2195,7 +2208,9 @@ def prepare_remote_workspace(
     else:
         if managed and not wdir.exists():
             raise ValueError(
-                f"No remote workspace at {wdir}. Sync it first or use --no-project --no-sync --remote-dir PATH."
+                f"No remote workspace at {wdir}. Sync it first, or run an ad-hoc command without a workspace "
+                "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
+                "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
             )
         if managed and found is None:
             raise ValueError(f"Refusing unowned managed workspace without marker: {wdir}")
@@ -2937,6 +2952,7 @@ def state_of(
         "project_id": req.get("project_id", ""),
         "workspace_id": req.get("workspace_id", ""),
         "workdir": req["workdir"],
+        "artifacts_dir": str(job / "artifacts"),
         "shared_dir": req.get("shared_dir", ""),
         "session": req.get("session", ""),
         "tmux_session": t_session,
@@ -2973,16 +2989,35 @@ def wait_job_terminal(
     raw_log: bool = False,
     wake_on_output: bool = False,
     binary_log: bool = False,
+    return_on_lock_wait_sec: float | None = None,
 ) -> dict:
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
     state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
+    lock_wait_since = (
+        time.monotonic()
+        if (state.get("status") == "queued" and state.get("waiting_for_lock"))
+        else None
+    )
     while state["status"] not in TERMINAL and time.monotonic() < deadline:
+        if return_on_lock_wait_sec is not None and lock_wait_since is not None:
+            if (time.monotonic() - lock_wait_since) >= return_on_lock_wait_sec:
+                break
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
         interval = 0.15 if wake_on_output else 0.5
-        time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if lock_wait_since is not None and return_on_lock_wait_sec is not None:
+            remaining = min(remaining, max(0.0, return_on_lock_wait_sec - (time.monotonic() - lock_wait_since)))
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, max(0.05, remaining)))
         state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
+        if state.get("status") == "queued" and state.get("waiting_for_lock"):
+            if lock_wait_since is None:
+                lock_wait_since = time.monotonic()
+        else:
+            lock_wait_since = None
     if state.get("status") == "queued" and state.get("waiting_for_lock"):
         req_p = job / "request.json"
         if not req_p.is_symlink() and req_p.is_file():
@@ -3096,7 +3131,9 @@ def remote_submit(
     workdir = Path(remote_path(req_to_save["workdir"], "workdir"))
     if request.get("require_workdir") and not workdir.is_dir():
         raise ValueError(
-            f"No remote workspace at {workdir}. Sync it first or use --no-project --no-sync --remote-dir PATH."
+            f"No remote workspace at {workdir}. Sync it first, or run an ad-hoc command without a workspace "
+            "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
+            "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
         )
     if request.get("adhoc_existing_dir") and not workdir.is_dir():
         raise ValueError(f"Ad-hoc --remote-dir does not exist on host: {workdir}")
@@ -3215,14 +3252,22 @@ def _pgid_any_alive(pgid: int) -> bool:
         return False
     try:
         os.killpg(pgid, 0)
-        return True
     except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
+    if Path("/proc").is_dir():
+        return _has_other_pgid_members(pgid, -1)
+    return True
 
 
-def kill_pgid(pgid: int, expected) -> bool:
+def kill_pgid(
+    pgid: int,
+    expected,
+    *,
+    grace_sec: float = 1.5,
+    kill_wait_sec: float = 5.0,
+) -> bool:
     """Signal verified process group and return True once no members remain alive."""
     if not owns_process(pgid, expected, group=True):
         return not _pgid_any_alive(pgid)
@@ -3230,22 +3275,30 @@ def kill_pgid(pgid: int, expected) -> bool:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return True
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and _pgid_any_alive(pgid):
-        time.sleep(0.1)
+    grace = max(0.0, float(grace_sec))
+    if grace > 0:
+        deadline = time.monotonic() + grace
+        poll_interval = 0.05 if grace < 1.0 else 0.1
+        while time.monotonic() < deadline and _pgid_any_alive(pgid):
+            time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
     if _pgid_any_alive(pgid) and owns_process(pgid, expected, group=True):
         with suppress(ProcessLookupError):
             os.killpg(pgid, signal.SIGKILL)
-        kill_deadline = time.monotonic() + 1.5
+        kill_deadline = time.monotonic() + max(0.0, float(kill_wait_sec))
         while time.monotonic() < kill_deadline and _pgid_any_alive(pgid):
             time.sleep(0.05)
     return not _pgid_any_alive(pgid)
 
 
-def remote_cancel(root: Path, job: Path, trusted_path: str) -> dict:
+def remote_cancel(root: Path, job: Path, trusted_path: str, *, grace_sec: float = 1.5) -> dict:
+    if isinstance(grace_sec, bool) or not math.isfinite(grace_sec) or not (0.0 <= grace_sec <= 60.0):
+        raise ValueError("grace_sec must be a finite number between 0 and 60 seconds")
     state = state_of(job, root, trusted_path, include_blockers=False)
     if state["status"] in TERMINAL:
         return state
+    pgid = None
+    child_id = None
+    has_child = False
     with open_lock(job / "launch.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         latest = read_json(job / "state.json")
@@ -3253,28 +3306,35 @@ def remote_cancel(root: Path, job: Path, trusted_path: str) -> dict:
             return state_of(job, root, trusted_path, include_blockers=False)
         write_json(job / "cancel.request", {"requested_at": now()})
         pgid = latest.get("child_pgid")
+        child_id = latest.get("child_identity")
         wpid = latest.get("worker_pid")
-        if owns_process(pgid, latest.get("child_identity"), group=True):
-            kill_pgid(pgid, latest["child_identity"])
-        elif owns_process(wpid, latest.get("worker_identity")):
+        has_child = owns_process(pgid, child_id, group=True)
+        if not has_child and owns_process(wpid, latest.get("worker_identity")):
             with suppress(ProcessLookupError):
                 os.kill(wpid, signal.SIGTERM)
+    if has_child:
+        kill_pgid(pgid, child_id, grace_sec=float(grace_sec), kill_wait_sec=5.0)
     tmux_bin = shutil.which("tmux", path=trusted_path)
     if tmux_bin:
         subprocess.run(
             [tmux_bin, "kill-session", "-t", "=" + session_name(root, job.name)],
             capture_output=True, check=False, timeout=5,
         )
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         latest = read_json(job / "state.json")
         if latest["status"] in TERMINAL or not run_process_alive(latest):
             break
         time.sleep(0.05)
     if latest["status"] not in TERMINAL and not run_process_alive(latest):
-        latest.update(status="cancelled", finished_at=now())
+        latest.update(status="cancelled", waiting_for_lock=False, finished_at=now())
+        latest.pop("held_gpu_locks", None)
         write_json(job / "state.json", latest)
-    return {**state_of(job, root, trusted_path, include_blockers=False), "cancellation_requested": True}
+    final_st = state_of(job, root, trusted_path, include_blockers=False)
+    out = {**final_st, "cancellation_requested": True}
+    if final_st["status"] not in TERMINAL:
+        out["cancelling"] = True
+    return out
 
 
 # === Component 2 (Remote): Type-Neutral Pull Selection & Prune ===
@@ -3661,9 +3721,20 @@ def prune_runs(root: Path, host_name: str, days: float, apply_del: bool, trusted
                                 continue
                         except (ValueError, KeyError, OSError):
                             continue
-                    private_directory(retired)
-                    removed = retired / uuid4().hex
-                    child.rename(removed)
+                    try:
+                        jlock_ctx = open_lock(child / "launch.lock")
+                    except (ValueError, OSError):
+                        record_skip(child, "busy_or_missing")
+                        continue
+                    with jlock_ctx as jlock:
+                        try:
+                            fcntl.flock(jlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except (BlockingIOError, FileNotFoundError, OSError):
+                            record_skip(child, "busy_or_missing")
+                            continue
+                        private_directory(retired)
+                        removed = retired / uuid4().hex
+                        child.rename(removed)
                 shutil.rmtree(removed)
             pruned.append({"run_id": child.name, "status": status_label, "bytes": sz})
             reclaimed_bytes += sz
@@ -4000,6 +4071,8 @@ def worker(root: Path, job: Path) -> None:
         state.pop("held_gpu_locks", None)
         state["finished_at"] = now()
         write_json(state_path, state)
+        with suppress(OSError):
+            (job / "worker.py").unlink(missing_ok=True)
 
 
 # === RPC Control Plane (Versioned Envelope, Read-Only Doctor) ===
@@ -4473,6 +4546,12 @@ def control(payload: dict) -> dict | None:
         wait_sec = float(payload.get("wait_sec", 0.0))
         if not math.isfinite(wait_sec) or wait_sec < 0:
             raise ValueError("wait_sec must be a finite non-negative number")
+        raw_lwc = payload.get("return_on_lock_wait_sec")
+        lock_wait_cap = None
+        if raw_lwc is not None:
+            if isinstance(raw_lwc, bool) or not isinstance(raw_lwc, (int, float)) or not math.isfinite(raw_lwc) or raw_lwc < 0:
+                raise ValueError("return_on_lock_wait_sec must be a finite non-negative number")
+            lock_wait_cap = float(raw_lwc)
         job = root / "runs" / identifier(payload["run_id"], "run_id")
         return wait_job_terminal(
             job, root, wait_sec, trusted_path,
@@ -4482,6 +4561,7 @@ def control(payload: dict) -> dict | None:
             raw_log=payload.get("raw_log", False),
             wake_on_output=bool(payload.get("wake_on_output", False)),
             binary_log=bool(payload.get("binary_log", False)),
+            return_on_lock_wait_sec=lock_wait_cap,
         )
 
     if action == "submit":
@@ -4505,71 +4585,21 @@ def control(payload: dict) -> dict | None:
             return st
         return receipt
 
-    with ExitStack() as stack:
-        if not read_only:
-            lock = stack.enter_context(open_lock(root / "submit.lock"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "prepare_workspace":
-            info = prepare_remote_workspace(
-                root, payload["workspace"], payload.get("shared_dirs", []),
-                trusted_path=trusted_path, check_run_id=payload.get("run_id", ""),
-                for_sync=bool(payload.get("for_sync", True)),
-                create_if_missing=bool(payload.get("create_if_missing", True)),
-                manifest_parents=list(payload.get("manifest_parents") or ()),
-                locks_dir=locks_dir,
-            )
-            if payload.get("for_sync", True):
-                info["rsync"] = remote_rsync_info(trusted_path)
-            return info
-        if action == "reconcile_synced":
-            return reconcile_synced_manifest(
-                root,
-                payload["workdir"],
-                payload.get("uploaded_files", {}),
-                payload.get("prune_candidates", []),
-                payload.get("protected_prefixes", []),
-                uploaded_symlinks=payload.get("uploaded_symlinks"),
-            )
-        if action == "list":
-            runs_dir = root / "runs"
-            items = []
-            proj_filter = payload.get("project_id") or ""
-            limit = int(payload.get("limit", 20))
-            if runs_dir.is_dir():
-                candidates = [c for c in runs_dir.iterdir() if c.is_dir()]
-                candidates.sort(key=lambda c: c.stat().st_mtime, reverse=True)
-                for child in candidates:
-                    if not (child / "state.json").is_file() or not (child / "request.json").is_file():
-                        continue
-                    try:
-                        st = state_of(child, root, trusted_path)
-                    except (ValueError, KeyError, OSError) as exc:
-                        if not proj_filter:
-                            items.append({"run_id": child.name, "status": "corrupt", "error": str(exc)})
-                        continue
-                    if proj_filter and st.get("project_id") != proj_filter:
-                        continue
-                    items.append(st)
-                    if len(items) >= limit:
-                        break
-            items.sort(key=lambda r: r.get("submitted_at", ""), reverse=True)
-            shown = items[:limit]
-            list_pgids = {pg for r in shown if (pg := _verified_running_pgid(r)) is not None}
-            if list_pgids:
-                pgid_counts = _count_pgid_procs(list_pgids)
-                for r in shown:
-                    pg = _verified_running_pgid(r)
-                    if pg is not None:
-                        cnt = pgid_counts.get(pg, 0)
-                        if cnt > 0:
-                            r["child_procs"] = cnt
-            return {"runs": shown}
-
+    if action == "cancel":
+        raw_grace = payload.get("grace_sec", 1.5)
+        if isinstance(raw_grace, bool) or not isinstance(raw_grace, (int, float)):
+            raise ValueError("grace_sec must be a finite number between 0 and 60")
         job = root / "runs" / identifier(payload["run_id"], "run_id")
-        if action == "cancel":
-            return remote_cancel(root, job, trusted_path)
-        state = state_of(job, root, trusted_path, include_blockers=False)
-        if action == "pull":
+        return remote_cancel(root, job, trusted_path, grace_sec=float(raw_grace))
+
+    if action == "pull":
+        job = root / "runs" / identifier(payload["run_id"], "run_id")
+        pre_state = state_of(job, root, trusted_path, include_blockers=False)
+        if pre_state["status"] not in TERMINAL:
+            raise ValueError(f"Run {job.name} is still {pre_state['status']}; wait or cancel before pulling")
+        with open_lock(job / "launch.lock") as jlock:
+            fcntl.flock(jlock, fcntl.LOCK_SH)
+            state = state_of(job, root, trusted_path, include_blockers=False)
             if state["status"] not in TERMINAL:
                 raise ValueError(f"Run {job.name} is still {state['status']}; wait or cancel before pulling")
             req = read_json(job / "request.json")
@@ -4633,6 +4663,67 @@ def control(payload: dict) -> dict | None:
             if direct_shared_files:
                 out["shared_files"] = direct_shared_files
             return out
+
+    with ExitStack() as stack:
+        if not read_only:
+            lock = stack.enter_context(open_lock(root / "submit.lock"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if action == "prepare_workspace":
+            info = prepare_remote_workspace(
+                root, payload["workspace"], payload.get("shared_dirs", []),
+                trusted_path=trusted_path, check_run_id=payload.get("run_id", ""),
+                for_sync=bool(payload.get("for_sync", True)),
+                create_if_missing=bool(payload.get("create_if_missing", True)),
+                manifest_parents=list(payload.get("manifest_parents") or ()),
+                locks_dir=locks_dir,
+            )
+            if payload.get("for_sync", True):
+                info["rsync"] = remote_rsync_info(trusted_path)
+            return info
+        if action == "reconcile_synced":
+            return reconcile_synced_manifest(
+                root,
+                payload["workdir"],
+                payload.get("uploaded_files", {}),
+                payload.get("prune_candidates", []),
+                payload.get("protected_prefixes", []),
+                uploaded_symlinks=payload.get("uploaded_symlinks"),
+            )
+        if action == "list":
+            runs_dir = root / "runs"
+            items = []
+            proj_filter = payload.get("project_id") or ""
+            limit = int(payload.get("limit", 20))
+            if runs_dir.is_dir():
+                candidates = [c for c in runs_dir.iterdir() if c.is_dir()]
+                candidates.sort(key=lambda c: c.stat().st_mtime, reverse=True)
+                for child in candidates:
+                    if not (child / "state.json").is_file() or not (child / "request.json").is_file():
+                        continue
+                    try:
+                        st = state_of(child, root, trusted_path)
+                    except (ValueError, KeyError, OSError) as exc:
+                        if not proj_filter:
+                            items.append({"run_id": child.name, "status": "corrupt", "error": str(exc)})
+                        continue
+                    if proj_filter and st.get("project_id") != proj_filter:
+                        continue
+                    items.append(st)
+                    if len(items) >= limit:
+                        break
+            items.sort(key=lambda r: r.get("submitted_at", ""), reverse=True)
+            shown = items[:limit]
+            list_pgids = {pg for r in shown if (pg := _verified_running_pgid(r)) is not None}
+            if list_pgids:
+                pgid_counts = _count_pgid_procs(list_pgids)
+                for r in shown:
+                    pg = _verified_running_pgid(r)
+                    if pg is not None:
+                        cnt = pgid_counts.get(pg, 0)
+                        if cnt > 0:
+                            r["child_procs"] = cnt
+            return {"runs": shown}
+
         raise ValueError(f"Unknown action: {action}")
 
 
