@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
+import functools
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,9 @@ import tempfile
 import time
 
 import remote_worker
-from remote_worker import PROTOCOL_VERSION, parse_reply, private_directory, reply_line
+from remote_worker import CONTROL_REPLY, PROTOCOL_VERSION, parse_reply, private_directory, reply_line
+
+CACHE_MISS_PREFIX = "__REMOTE_RUN_CACHE_MISS__:"
 
 SSH_BASE = [
     "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
@@ -25,7 +29,9 @@ SSH_BASE = [
 
 
 def local_cache_dir(name: str) -> Path:
-    return Path.home().resolve() / ".cache" / "remote-run" / name
+    raw = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(raw).resolve() if (raw and os.path.isabs(raw)) else (Path.home().resolve() / ".cache")
+    return base / "remote-run" / name
 
 
 def _existing_private_ctl_dir(ctl_dir: Path) -> bool:
@@ -222,8 +228,14 @@ def run_local(
     return out_text.strip() if trim else out_text
 
 
+@functools.lru_cache(maxsize=1)
 def worker_source() -> str:
     return Path(remote_worker.__file__).read_text(encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=1)
+def worker_digest() -> str:
+    return hashlib.sha256(worker_source().encode("utf-8")).hexdigest()[:16]
 
 
 def control_command(
@@ -233,25 +245,73 @@ def control_command(
     *,
     allow_control_create: bool | None = None,
     control_mode: str = "auto",
+    include_script: bool = True,
+    populate_cache: bool = False,
 ) -> tuple[list[str], str]:
-    src = worker_source()
     host_wire = {key: host[key] for key in ("name", "root", "path", "gpu") if key in host}
-    payload = {
-        "protocol_version": PROTOCOL_VERSION,
-        "action": action,
-        "script": src,
-        "host": host_wire,
-        **data,
-    }
-    boot = (
-        "import json,sys;"
-        "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
-        "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
-    )
+    if include_script:
+        src = worker_source()
+        payload = {
+            "protocol_version": PROTOCOL_VERSION,
+            "action": action,
+            "script": src,
+            "host": host_wire,
+            **data,
+        }
+        if populate_cache:
+            payload["populate_worker_cache"] = True
+        boot = (
+            "import json,sys;"
+            "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
+            "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
+        )
+    else:
+        digest = worker_digest()
+        payload = {
+            "protocol_version": PROTOCOL_VERSION,
+            "action": action,
+            "worker_digest": digest,
+            "host": host_wire,
+            **data,
+        }
+        boot = (
+            "import hashlib,json,os,stat,sys;"
+            "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
+            "d=p['worker_digest'];"
+            "r=os.path.expanduser(p['host'].get('root') or '');"
+            "c=os.path.join(r,'cache');"
+            "f=os.path.join(c,f'worker-{d}.py');"
+            "u=os.geteuid();"
+            "ok=lambda q:bool(q) and (not os.path.islink(q)) and (lambda s:stat.S_ISDIR(s.st_mode) and s.st_uid==u and not(s.st_mode&0o022))(os.lstat(q));\n"
+            "try:\n"
+            " if not(ok(r) and ok(c)):raise OSError\n"
+            " fd=os.open(f,os.O_RDONLY|os.O_NOFOLLOW)\n"
+            " with os.fdopen(fd,'r',encoding='utf-8') as fh:\n"
+            "  st=os.fstat(fd)\n"
+            "  if not(stat.S_ISREG(st.st_mode) and st.st_uid==u and not(st.st_mode&0o022) and st.st_nlink==1):raise OSError\n"
+            "  t=fh.read()\n"
+            " if hashlib.sha256(t.encode('utf-8')).hexdigest()[:16]!=d:raise ValueError\n"
+            " p['script']=t\n"
+            "except Exception:\n"
+            " print(f'__REMOTE_RUN_CACHE_MISS__:{d}',flush=True);sys.exit(0)\n"
+            "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
+        )
     # Use isolated Python (-I -B) on remote host so remote user site/PYTHONPATH cannot hijack bootstrap.
     cmd = shlex.join(["python3", "-I", "-B", "-c", boot])
     ssh_argv = build_ssh_argv(host, allow_control_create=allow_control_create, control_mode=control_mode)
     return [*ssh_argv, host["ssh"], cmd], json.dumps(payload, allow_nan=False) + "\n"
+
+
+def _run_ssh_command(host: dict, action: str, argv: list[str], payload: str, timeout: float, lease) -> str:
+    try:
+        return run_local(argv, stdin=payload, timeout=timeout, lease=lease)
+    except subprocess.TimeoutExpired as exc:
+        target = host.get("ssh", "")
+        hname = host.get("name", target)
+        port_s = f":{host['port']}" if host.get("port") else ""
+        raise TimeoutError(
+            f"ssh to {hname!r} ({target}{port_s}) timed out after {timeout:g}s (action={action})"
+        ) from exc
 
 
 def ssh_call(
@@ -263,18 +323,30 @@ def ssh_call(
     lease=None,
     read_only_transport: bool = False,
 ) -> dict:
-    argv, payload = control_command(
-        host, action, data, control_mode="reuse" if read_only_transport else "auto",
-    )
-    try:
-        raw = run_local(argv, stdin=payload, timeout=timeout, lease=lease)
-    except subprocess.TimeoutExpired as exc:
-        target = host.get("ssh", "")
-        hname = host.get("name", target)
-        port_s = f":{host['port']}" if host.get("port") else ""
-        raise TimeoutError(
-            f"ssh to {hname!r} ({target}{port_s}) timed out after {timeout:g}s (action={action})"
-        ) from exc
+    ctl_mode = "reuse" if read_only_transport else "auto"
+    cache_enabled = os.environ.get("REMOTE_RUN_WORKER_CACHE", "1") != "0"
+    use_cache = cache_enabled and action != "probe_init" and bool(host.get("root"))
+    if use_cache:
+        argv, payload = control_command(host, action, data, control_mode=ctl_mode, include_script=False)
+        raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
+        miss_line = f"{CACHE_MISS_PREFIX}{worker_digest()}"
+        lines = raw.splitlines()
+        if not any(line.startswith(CONTROL_REPLY) for line in lines) and any(line.strip() == miss_line for line in lines):
+            argv, payload = control_command(
+                host, action, data,
+                control_mode=ctl_mode,
+                include_script=True,
+                populate_cache=not read_only_transport,
+            )
+            raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
+    else:
+        argv, payload = control_command(
+            host, action, data,
+            control_mode=ctl_mode,
+            include_script=True,
+            populate_cache=cache_enabled and action != "probe_init" and not read_only_transport,
+        )
+        raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
     return parse_reply(raw)
 
 

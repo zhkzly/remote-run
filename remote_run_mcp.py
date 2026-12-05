@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from remote_run_local import __version__
+from remote_run_local import __version__, placement
 
 CLI = str(Path(__file__).resolve().parent / "remote_run.py")
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
@@ -22,6 +22,28 @@ CONTROL_TOOLS = {"remote_hosts", "remote_cancel"}
 MAX_PENDING = 32
 MAX_REQUEST_BYTES = 1024 * 1024
 REQUEST = threading.local()
+
+_REQUIRE_SCHEMA = {
+    "type": "object",
+    "description": "Hard placement & readiness constraints evaluated across candidate hosts",
+    "properties": {
+        "min_vram_gib": {"type": "number", "minimum": 0, "description": "Minimum per-GPU VRAM (GiB)"},
+        "min_ram_gib": {"type": "number", "minimum": 0, "description": "Minimum available host RAM (GiB)"},
+        "min_cpus": {"type": "integer", "minimum": 1, "description": "Minimum CPU cores"},
+        "min_disk_gib": {"type": "number", "minimum": 0, "description": "Minimum root disk free space (GiB)"},
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Required non-empty remote paths (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)",
+        },
+        "cmds": {"type": "array", "items": {"type": "string"}, "description": "Required executables on remote PATH"},
+        "hosts": {"type": "array", "items": {"type": "string"}, "description": "Candidate host alias allowlist"},
+        "exclude_hosts": {"type": "array", "items": {"type": "string"}, "description": "Host aliases to exclude"},
+        "exclude_wsl2": {"type": "boolean", "description": "Exclude WSL2 hosts"},
+        "allow_unbound": {"type": "boolean", "description": "Allow unbound hosts even when repo already has bindings"},
+    },
+    "additionalProperties": False,
+}
 
 TOOLS = [
     {
@@ -154,6 +176,12 @@ TOOLS = [
                 "workspace": {"type": "string", "description": "Optional workspace ID override"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATH entries to include in probe"},
                 "check_cmds": {"type": "array", "items": {"type": "string"}, "description": "Bare command names or literal paths (/..., ~/..., relative) to verify"},
+                "check_paths": {"type": "array", "items": {"type": "string"}, "description": "Read-only remote path checks (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...; dirs must be non-empty)"},
+                "require": _REQUIRE_SCHEMA,
+                "policy": {"type": "string", "enum": ["fit", "fast"], "description": "Optional placement ranking policy when all_hosts=true ('fit' or 'fast')"},
+                "prefer_hosts": {"type": "array", "items": {"type": "string"}, "description": "Optional soft host preference order when all_hosts=true"},
+                "no_gpu": {"type": "boolean", "description": "Evaluate placement ranking for CPU-only execution when all_hosts=true"},
+                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Evaluate placement ranking for specific GPU indices when all_hosts=true"},
                 "session": {"type": "string", "description": "Optional session name to match saved cwd for relative probes"},
                 "all_hosts": {"type": "boolean", "description": "Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts (mutually exclusive with host)"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
@@ -247,6 +275,12 @@ TOOLS = [
                 "tail_bytes": {"type": "integer", "minimum": 0, "description": "Max trailing log bytes to return (default 8192)"},
                 "raw_log": {"type": "boolean", "description": "Disable carriage-return folding"},
                 "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Override untracked upload budget (MiB)"},
+                "if_busy": {"type": "string", "enum": ["queue", "fail"], "description": "GPU lock contention policy: 'queue' (default for explicit host) or 'fail' (default for auto_host=true)"},
+                "timeout_sec": {"type": "number", "minimum": 0, "description": "Optional positive max remote child runtime in seconds after lock acquisition (SIGTERM -> SIGKILL)"},
+                "auto_host": {"type": "boolean", "description": "Opt-in stateless pool placement across idle admissible hosts (mutually exclusive with host and run_id; hard-stops on unconfirmed submit)"},
+                "require": _REQUIRE_SCHEMA,
+                "policy": {"type": "string", "enum": ["fit", "fast"], "description": "Pool placement ranking with auto_host=true ('fit' default or 'fast')"},
+                "prefer_hosts": {"type": "array", "items": {"type": "string"}, "description": "Soft host preference order with auto_host=true"},
                 "config": {"type": "string", "description": "Optional path to hosts.toml"},
             },
             "oneOf": [
@@ -502,6 +536,12 @@ def env_map_arg(args: dict, key: str) -> dict[str, str] | None:
     return dict(val)
 
 
+def require_arg(args: dict) -> dict | None:
+    if "require" not in args or args["require"] is None:
+        return None
+    return placement.normalize_requirements(args["require"])
+
+
 def run_service_subprocess(op: str, params: dict, timeout: float = 180) -> tuple[int, str, str]:
     slot = getattr(REQUEST, "slot", None)
     if slot is not None and slot.cancelled.is_set():
@@ -606,6 +646,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "workspace": str_arg(args, "workspace") or "",
             "paths": str_list_arg(args, "paths") or [],
             "check_cmds": str_list_arg(args, "check_cmds") or [],
+            "check_paths": str_list_arg(args, "check_paths") or [],
+            "require": require_arg(args),
+            "policy": str_arg(args, "policy") or "fit",
+            "prefer_hosts": str_list_arg(args, "prefer_hosts") or [],
+            "no_gpu": bool_arg(args, "no_gpu"),
+            "gpus": int_list_arg(args, "gpus", non_empty=True),
             "session": str_arg(args, "session") or "",
             "all_hosts": bool_arg(args, "all_hosts"),
             "config": str_arg(args, "config"),
@@ -670,6 +716,11 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
         shell_str = shell or ""
         wait = num_arg(args, "wait", 15.0)
         timeout = max(300.0, wait + 180.0)
+        timeout_sec = None
+        if "timeout_sec" in args and args["timeout_sec"] is not None:
+            timeout_sec = num_arg(args, "timeout_sec", 0.0)
+            if timeout_sec <= 0:
+                raise ValueError("timeout_sec must be > 0")
         return "exec", {
             "repo": repo,
             "host": str_arg(args, "host"),
@@ -689,6 +740,12 @@ def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
             "tail_bytes": int_arg(args, "tail_bytes") if "tail_bytes" in args else 8192,
             "raw_log": bool_arg(args, "raw_log"),
             "max_untracked_mib": int_arg(args, "max_untracked_mib"),
+            "if_busy": str_arg(args, "if_busy"),
+            "timeout_sec": timeout_sec,
+            "auto_host": bool_arg(args, "auto_host"),
+            "require": require_arg(args),
+            "policy": str_arg(args, "policy") or "fit",
+            "prefer_hosts": str_list_arg(args, "prefer_hosts") or [],
             "config": str_arg(args, "config"),
             "emit_banner": False,
         }, timeout

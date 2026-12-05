@@ -56,7 +56,7 @@ HARD_EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".env", ".env.local"}
 ENV_LOCAL_RE = re.compile(r"^\.env\.[^/]+\.local$")
 _PRIVATE_BINDING_FILE_RE = re.compile(r"^(?:repo|checkout)-[0-9a-f]{64}\.toml(?:\.lock)?$")
 
-TERMINAL = {"completed", "failed", "interrupted", "cancelled"}
+TERMINAL = {"completed", "failed", "interrupted", "cancelled", "timed_out", "busy"}
 POSIX_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 RESERVED_ENV_KEYS = {"PATH", "BASH_ENV"}
@@ -667,7 +667,7 @@ def validate_remote_workdir(root: Path, wdir: Path) -> Path:
             f"Refusing remote workdir {w}: cannot equal or contain remote root {r}. "
             "For ad-hoc host probes, omit remote_dir (runs in <root>/adhoc) and pass absolute paths to your command."
         )
-    for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages"):
+    for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages", "cache"):
         if w.is_relative_to(r / reserved) or w.is_relative_to((r / reserved).resolve()):
             raise ValueError(f"Refusing remote workdir {w}: inside reserved control dir {r / reserved}")
     proj_base = r / "projects"
@@ -713,7 +713,7 @@ def validate_locks_dir(root: Path, locks_dir: Path, workdir: Path | None = None)
     path = locks_dir.resolve()
     reserved = (
         root / name
-        for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages", "adhoc")
+        for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "transfer-stages", "adhoc", "cache")
     )
     if root.resolve().is_relative_to(path) or any(path.is_relative_to(d.resolve()) for d in reserved):
         raise ValueError(f"GPU locks directory overlaps remote state: {locks_dir}")
@@ -1024,6 +1024,21 @@ def _read_meminfo_gib() -> tuple[float | None, float | None, float | None, float
     return total_gib, avail_gib, swap_total_gib, swap_used_gib
 
 
+def _detect_is_wsl2() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
+        if "microsoft" in proc_ver:
+            return True
+    except OSError:
+        pass
+    try:
+        return "microsoft" in os.uname().release.lower()
+    except (AttributeError, OSError):
+        return False
+
+
 def probe_host_system(root: Path, trusted_path: str) -> dict:
     """Pure read-only machine facts (OS/WSL2, CPU, RAM, real filesystems, base tools, GPUs)."""
     os_name = ""
@@ -1038,12 +1053,7 @@ def probe_host_system(root: Path, trusted_path: str) -> dict:
     if not os_name:
         os_name = f"{uname.sysname} {uname.release}"
 
-    is_wsl2 = False
-    try:
-        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
-        is_wsl2 = "microsoft" in proc_ver
-    except OSError:
-        pass
+    is_wsl2 = _detect_is_wsl2()
 
     ram_gib, _, _, _ = _read_meminfo_gib()
 
@@ -2602,11 +2612,52 @@ def _project_run_summary_row(
     return row
 
 
-def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 20) -> dict:
+def _probe_gpu_lock_held(locks_dir: Path | None, lock_key: str) -> bool:
+    """Strictly read-only non-blocking probe whether an existing GPU flock is currently held."""
+    if locks_dir is None:
+        return False
+    try:
+        if locks_dir.is_symlink() or not locks_dir.is_dir():
+            return False
+        lock_path = locks_dir / f"{lock_key}.lock"
+        if lock_path.is_symlink() or not lock_path.exists():
+            return False
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True
+            return False
+        else:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _scan_live_runs(
+    root: Path,
+    locks_dir: Path | None = None,
+    *,
+    trusted_path: str = "",
+    limit: int = 20,
+) -> dict:
     """Single-pass read-only scan of root/runs for totals, lock ownership, and bounded display rows."""
     empty = {
         "active_runs": 0,
         "by_lock": {},
+        "starting_by_lock": {},
         "active_gpu_runs": [],
         "active_run_details": [],
         "active_runs_truncated": False,
@@ -2629,9 +2680,12 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
     now_dt = datetime.now(timezone.utc)
     active_runs = 0
     by_lock: dict[str, list[str]] = {}
+    starting_by_lock: dict[str, list[str]] = {}
     active_gpu_runs: list[str] = []
     holders_by_dir_and_key: dict[tuple[Path, str], list[str]] = {}
     records: list[dict] = []
+    tmux_bin: str | None = None
+    tmux_checked = False
 
     for child in children:
         if child.name.startswith(".pending-"):
@@ -2650,6 +2704,19 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
                 continue
             worker_alive = worker_process_alive(st)
             alive = worker_alive or run_process_alive(st) or _within_startup_grace(st, now_dt)
+            if not alive and trusted_path and status == "queued" and st.get("worker_pid") is None:
+                sub_tmp = _parse_iso_utc(st.get("submitted_at"))
+                if sub_tmp is not None and 0.0 <= (now_dt - sub_tmp).total_seconds() < 120.0:
+                    if not tmux_checked:
+                        tmux_bin = shutil.which("tmux", path=trusted_path)
+                        tmux_checked = True
+                    if tmux_bin:
+                        t_sess = session_name(root, child.name)
+                        with suppress(OSError, subprocess.TimeoutExpired):
+                            alive = subprocess.run(
+                                [tmux_bin, "has-session", "-t", "=" + t_sess],
+                                capture_output=True, timeout=5,
+                            ).returncode == 0
             if not alive:
                 continue
         except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, OSError):
@@ -2682,6 +2749,9 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
         waiting = (status == "queued" and bool(st.get("waiting_for_lock")))
         next_key = _next_unheld_lock_key(req, st) if (waiting and req is not None) else None
         req_lock_keys = _valid_lock_key_list(req.get("gpu_lock_keys")) if req is not None else []
+        if not worker_alive and status == "queued" and req_lock_keys and target_locks is not None and run_locks_dir == target_locks:
+            for lk in sorted(set(req_lock_keys)):
+                starting_by_lock.setdefault(lk, []).append(child.name)
         gpus = _valid_gpu_list(req.get("gpus")) if req is not None else []
         sub_dt = _parse_iso_utc(st.get("submitted_at"))
 
@@ -2744,6 +2814,7 @@ def _scan_live_runs(root: Path, locks_dir: Path | None = None, *, limit: int = 2
     return {
         "active_runs": active_runs,
         "by_lock": by_lock,
+        "starting_by_lock": starting_by_lock,
         "active_gpu_runs": active_gpu_runs,
         "active_run_details": [rec["row"] for rec in top_records],
         "active_runs_truncated": len(records) > limit,
@@ -2756,7 +2827,7 @@ def count_active_runs(root: Path) -> int:
 
 
 def probe_live_resources(root: Path, *, active_runs: int | None = None) -> dict:
-    """Pure read-only live CPU, RAM, swap, root disk, and active-run snapshot (<1ms, stdlib only)."""
+    """Pure read-only live CPU, RAM, swap, root disk, WSL2 flag, and active-run snapshot (<1ms, stdlib only)."""
     loadavg: list[float] | None = None
     try:
         loadavg = [round(x, 2) for x in os.getloadavg()]
@@ -2780,6 +2851,7 @@ def probe_live_resources(root: Path, *, active_runs: int | None = None) -> dict:
             pass
 
     return {
+        "is_wsl2": _detect_is_wsl2(),
         "cpu_count": os.cpu_count(),
         "loadavg": loadavg,
         "ram_total_gib": ram_total_gib,
@@ -2990,6 +3062,7 @@ def wait_job_terminal(
     wake_on_output: bool = False,
     binary_log: bool = False,
     return_on_lock_wait_sec: float | None = None,
+    return_on_running: bool = False,
 ) -> dict:
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
@@ -2999,13 +3072,17 @@ def wait_job_terminal(
         if (state.get("status") == "queued" and state.get("waiting_for_lock"))
         else None
     )
-    while state["status"] not in TERMINAL and time.monotonic() < deadline:
+    while (
+        state["status"] not in TERMINAL
+        and not (return_on_running and state.get("status") == "running")
+        and time.monotonic() < deadline
+    ):
         if return_on_lock_wait_sec is not None and lock_wait_since is not None:
             if (time.monotonic() - lock_wait_since) >= return_on_lock_wait_sec:
                 break
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
-        interval = 0.15 if wake_on_output else 0.5
+        interval = 0.1 if return_on_running else (0.15 if wake_on_output else 0.5)
         remaining = deadline - time.monotonic()
         if lock_wait_since is not None and return_on_lock_wait_sec is not None:
             remaining = min(remaining, max(0.0, return_on_lock_wait_sec - (time.monotonic() - lock_wait_since)))
@@ -3050,6 +3127,20 @@ def _static_request_fields(host_cfg: dict, request: dict) -> dict:
     req = dict(request)
     req.pop("require_workdir", None)
     req.pop("reuse_only", None)
+    raw_if_busy = req.get("if_busy")
+    if raw_if_busy is None or raw_if_busy == "queue":
+        req.pop("if_busy", None)
+    elif raw_if_busy == "fail":
+        req["if_busy"] = "fail"
+    else:
+        raise ValueError(f"Invalid if_busy {raw_if_busy!r}; expected 'queue' or 'fail'")
+    raw_timeout = req.get("timeout_sec")
+    if raw_timeout is None:
+        req.pop("timeout_sec", None)
+    elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not math.isfinite(raw_timeout) or raw_timeout <= 0:
+        raise ValueError(f"timeout_sec must be a finite positive number of seconds, got {raw_timeout!r}")
+    else:
+        req["timeout_sec"] = float(raw_timeout)
     gpu_cfg = host_cfg.get("gpu") or {}
     req["gpu_managed"] = bool(gpu_cfg)
     req["gpus"] = validate_gpu_indices(req.get("gpus", []), "gpus")
@@ -3831,6 +3922,22 @@ def update_session(
     return new_cwd
 
 
+def _make_child_preexec(raise_oom_adj: bool):
+    if not raise_oom_adj:
+        return None
+
+    def _preexec() -> None:
+        with suppress(OSError, ValueError):
+            with open("/proc/self/oom_score_adj", "rb") as rfh:
+                raw = rfh.read().strip()
+            cur = int(raw) if raw else 0
+            if cur < 500:
+                with open("/proc/self/oom_score_adj", "wb") as wfh:
+                    wfh.write(b"500")
+
+    return _preexec
+
+
 def worker(root: Path, job: Path) -> None:
     request = read_json(job / "request.json")
     state_path = job / "state.json"
@@ -3867,6 +3974,40 @@ def worker(root: Path, job: Path) -> None:
             write_json(state_path, state)
 
         with ExitStack() as stack:
+            # Acquire GPU locks FIRST, session_lock SECOND (total order gpu-* < session-* -> deadlock-free,
+            # and GPU-queued jobs never stall CPU jobs sharing the same session name).
+            held_locks: list[str] = []
+            if_busy = request.get("if_busy", "queue")
+            if lock_keys:
+                state.update(waiting_for_lock=True, held_gpu_locks=[])
+                write_json(state_path, state)
+            for key in lock_keys:
+                assert locks_dir is not None
+                handle = stack.enter_context(open_lock(locks_dir / f"{key}.lock"))
+                if if_busy == "fail":
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        holders = queue_holder_runs(root, job, request, state=state)
+                        state.update(
+                            status="busy",
+                            waiting_for_lock=False,
+                            error=f"GPU lock {key} is busy",
+                        )
+                        if holders:
+                            state["blocked_by_runs"] = holders
+                            now_dt = datetime.now(timezone.utc)
+                            details = [d for rid in holders if (d := _blocker_summary_row(root, rid, now_dt)) is not None]
+                            if details:
+                                state["blocked_by_details"] = details
+                        else:
+                            state["locked_externally"] = True
+                        return
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                held_locks.append(key)
+                state.update(held_gpu_locks=list(held_locks))
+                write_json(state_path, state)
             session_key = request.get("session_key", "")
             if session_key:
                 identifier(session_key, "session key")
@@ -3874,17 +4015,6 @@ def worker(root: Path, job: Path) -> None:
                 private_directory(session_dir)
                 session_lock = stack.enter_context(open_lock(session_dir / f"{session_key}.lock"))
                 fcntl.flock(session_lock, fcntl.LOCK_EX)
-            held_locks: list[str] = []
-            if lock_keys:
-                state.update(waiting_for_lock=True, held_gpu_locks=[])
-                write_json(state_path, state)
-            for key in lock_keys:
-                assert locks_dir is not None
-                handle = stack.enter_context(open_lock(locks_dir / f"{key}.lock"))
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                held_locks.append(key)
-                state.update(held_gpu_locks=list(held_locks))
-                write_json(state_path, state)
             if (job / "cancel.request").exists():
                 state.update(waiting_for_lock=False, status="cancelled")
                 write_json(state_path, state)
@@ -3974,6 +4104,9 @@ def worker(root: Path, job: Path) -> None:
             # Keep launch + wait + PGID drain inside one try/finally INSIDE the ExitStack so even a
             # post-launch state-write error kills/drains the entire process group BEFORE releasing GPU locks!
             rc = None
+            timed_out = False
+            timeout_sec = request.get("timeout_sec")
+            child_preexec = _make_child_preexec(gpu_managed and not lock_keys and sys.platform.startswith("linux"))
             try:
                 with open_lock(job / "launch.lock") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX)
@@ -3981,14 +4114,59 @@ def worker(root: Path, job: Path) -> None:
                         state.update(status="cancelled")
                         return
                     proc = subprocess.Popen(
-                        launch_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+                        launch_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                        start_new_session=True, preexec_fn=child_preexec,
                     )
                     state.update(
                         status="running", started_at=now(), child_pgid=proc.pid,
                         child_identity=process_identity(proc.pid), cwd=cwd,
                     )
                     write_json(state_path, state)
-                if hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT"):
+                has_waitid = hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT")
+                if timeout_sec is not None:
+                    run_deadline = time.monotonic() + float(timeout_sec)
+                    has_wnohang = has_waitid and hasattr(os, "WNOHANG")
+                    while True:
+                        exited = False
+                        if has_wnohang:
+                            try:
+                                res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                                exited = res is not None
+                            except ChildProcessError:
+                                exited = True
+                            except InterruptedError:
+                                continue
+                        else:
+                            exited = proc.poll() is not None
+                        if exited:
+                            break
+                        remaining = run_deadline - time.monotonic()
+                        if remaining <= 0 and not (job / "cancel.request").exists():
+                            timed_out = True
+                            if owns_process(proc.pid, state.get("child_identity"), group=True):
+                                with suppress(ProcessLookupError):
+                                    os.killpg(proc.pid, signal.SIGTERM)
+                            grace_deadline = time.monotonic() + 5.0
+                            while time.monotonic() < grace_deadline:
+                                if has_wnohang:
+                                    try:
+                                        res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                                        leader_done = res is not None
+                                    except ChildProcessError:
+                                        leader_done = True
+                                    except InterruptedError:
+                                        continue
+                                    if leader_done and not _has_other_pgid_members(proc.pid, proc.pid):
+                                        break
+                                elif not _pgid_any_alive(proc.pid):
+                                    break
+                                time.sleep(min(0.1, max(0.02, grace_deadline - time.monotonic())))
+                            else:
+                                if owns_process(proc.pid, state.get("child_identity"), group=True):
+                                    _kill_pinned_pgid(proc.pid, proc.pid, include_leader=True)
+                            break
+                        time.sleep(min(0.2, max(0.02, remaining)))
+                if has_waitid:
                     while True:
                         try:
                             os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
@@ -3996,7 +4174,7 @@ def worker(root: Path, job: Path) -> None:
                         except InterruptedError:
                             continue
                     if _has_other_pgid_members(proc.pid, proc.pid):
-                        if (job / "cancel.request").exists():
+                        if (job / "cancel.request").exists() or timed_out:
                             _kill_pinned_pgid(proc.pid, proc.pid)
                         else:
                             drain_deadline = time.monotonic() + 2.0
@@ -4047,6 +4225,8 @@ def worker(root: Path, job: Path) -> None:
                             proc.wait(timeout=5)
             if (job / "cancel.request").exists():
                 state.update(exit_code=rc, status="cancelled")
+            elif timed_out:
+                state.update(exit_code=rc, status="timed_out", error=f"Job timed out after {float(timeout_sec):g}s")
             else:
                 state.update(exit_code=rc, status="completed" if rc == 0 else "failed")
                 if rc == 0 and session_key:
@@ -4232,6 +4412,144 @@ def _remove_pull_stage(root: Path, stage_id: str) -> dict:
     return {"cleaned": True}
 
 
+def _inspect_probe_path(input_label: str, target: Path) -> dict:
+    try:
+        if not target.exists():
+            kind = "broken_symlink" if target.is_symlink() else "missing"
+            return {"input": input_label, "ok": False, "exists": False, "kind": kind, "reason": kind}
+        if target.is_dir():
+            try:
+                non_empty = any(target.iterdir())
+            except OSError:
+                return {"input": input_label, "ok": False, "exists": True, "kind": "dir", "reason": "unreadable"}
+            out: dict = {"input": input_label, "ok": non_empty, "exists": True, "kind": "dir", "non_empty": non_empty}
+            if not non_empty:
+                out["reason"] = "empty_dir"
+            return out
+        if target.is_file():
+            readable = os.access(target, os.R_OK)
+            out = {"input": input_label, "ok": readable, "exists": True, "kind": "file"}
+            if not readable:
+                out["reason"] = "unreadable"
+            return out
+        return {"input": input_label, "ok": False, "exists": True, "kind": "other", "reason": "not_file_or_dir"}
+    except OSError:
+        return {"input": input_label, "ok": False, "exists": False, "kind": "missing", "reason": "unreadable"}
+
+
+def _probe_check_paths(
+    root: Path,
+    workdir: Path | None,
+    shared_dir_raw: str,
+    project_id: str,
+    specs: list,
+) -> tuple[list[dict], list[str]]:
+    """Strictly read-only readiness probe for shared/workspace/env/literal data paths."""
+    sroot: Path | None = None
+    if project_id:
+        raw_sd = shared_dir_raw or str(root / "projects" / identifier(project_id, "project_id") / "shared")
+        sroot = validate_remote_shared_dir(root, Path(expand_remote_path(raw_sd, "shared_dir")), project_id)
+    results: list[dict] = []
+    missing: list[str] = []
+    for item in specs:
+        if isinstance(item, dict):
+            label = str(item.get("input", ""))
+            if not label:
+                raise ValueError("Pre-resolved check_path dict requires 'input'")
+            if item.get("error"):
+                row = {"input": label, "ok": False, "exists": False, "kind": "missing", "reason": str(item["error"])}
+            else:
+                target = Path(expand_remote_path(item.get("resolved"), f"check_path({label})"))
+                row = _inspect_probe_path(label, target)
+            results.append(row)
+            if not row["ok"]:
+                missing.append(label)
+            continue
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"Invalid check_path entry: {item!r}")
+        if item.startswith("shared:"):
+            if sroot is None:
+                row = {"input": item, "ok": False, "exists": False, "kind": "missing", "reason": "shared_dir_unavailable"}
+            else:
+                rel_raw = item[len("shared:"):]
+                target = sroot if rel_raw in ("", ".") else (sroot / rel_path(rel_raw, "shared check_path"))
+                try:
+                    resolved = target.resolve(strict=False)
+                    if not resolved.is_relative_to(sroot.resolve()):
+                        row = {"input": item, "ok": False, "exists": False, "kind": "invalid", "reason": "escapes_shared_dir"}
+                    else:
+                        row = _inspect_probe_path(item, target)
+                except OSError:
+                    row = {"input": item, "ok": False, "exists": False, "kind": "missing", "reason": "unreadable"}
+        elif item.startswith("workspace:"):
+            if workdir is None:
+                row = {"input": item, "ok": False, "exists": False, "kind": "missing", "reason": "workspace_unavailable"}
+            else:
+                rel_raw = item[len("workspace:"):]
+                target = workdir if rel_raw in ("", ".") else (workdir / rel_path(rel_raw, "workspace check_path"))
+                try:
+                    resolved = target.resolve(strict=False)
+                    allowed_root = resolved.is_relative_to(workdir.resolve()) or (
+                        sroot is not None and resolved.is_relative_to(sroot.resolve())
+                    )
+                    if not allowed_root:
+                        row = {"input": item, "ok": False, "exists": False, "kind": "invalid", "reason": "escapes_workspace"}
+                    else:
+                        row = _inspect_probe_path(item, target)
+                except OSError:
+                    row = {"input": item, "ok": False, "exists": False, "kind": "missing", "reason": "unreadable"}
+        elif item.startswith("/") or item.startswith("~"):
+            target = Path(expand_remote_path(item, "check_path"))
+            row = _inspect_probe_path(item, target)
+        else:
+            raise ValueError(
+                f"Invalid check_path {item!r}; use 'shared:<rel>', 'workspace:<rel>', 'env:<VAR>[/<rel>]', '/...', or '~/...'"
+            )
+        results.append(row)
+        if not row["ok"]:
+            missing.append(item)
+    return results, missing
+
+
+def _maybe_populate_worker_cache(root: Path, script_src: str) -> None:
+    """Best-effort atomic population of <root>/cache/worker-<sha256[:16]>.py on initialized roots only."""
+    if not isinstance(script_src, str) or not script_src:
+        return
+    with suppress(OSError, ValueError):
+        if ensure_root_owned(root, dry_run=True) != "ready":
+            return
+        digest = sha256(script_src.encode("utf-8")).hexdigest()[:16]
+        cache_dir = root / "cache"
+        private_directory(cache_dir)
+        target = cache_dir / f"worker-{digest}.py"
+        need_write = True
+        if target.exists() and not target.is_symlink() and target.is_file():
+            try:
+                info = target.lstat()
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_uid == os.geteuid()
+                    and not (info.st_mode & 0o022)
+                    and info.st_nlink == 1
+                    and sha256(target.read_bytes()).hexdigest()[:16] == digest
+                ):
+                    need_write = False
+                    os.utime(target, None)
+            except OSError:
+                need_write = True
+        if need_write:
+            write_private_text(target, script_src)
+        entries: list[tuple[float, Path]] = []
+        for item in cache_dir.iterdir():
+            if item.name.startswith("worker-") and item.name.endswith(".py") and not item.is_symlink() and item.is_file():
+                with suppress(OSError):
+                    entries.append((item.stat().st_mtime, item))
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        for _, old_path in entries[3:]:
+            with suppress(OSError):
+                old_path.unlink(missing_ok=True)
+
+
 def control(payload: dict) -> dict | None:
     if payload.get("protocol_version") != PROTOCOL_VERSION:
         raise ValueError(f"Unsupported protocol version: {payload.get('protocol_version')!r}")
@@ -4246,6 +4564,8 @@ def control(payload: dict) -> dict | None:
         Path(expand_remote_path(gpu_cfg.get("locks_dir") or join_remote_path(host_cfg["root"], "locks"), "gpu.locks_dir"))
         if gpu_cfg else None
     )
+    if payload.get("populate_worker_cache") and action not in ("probe_init", "doctor", "check_gpu_locks"):
+        _maybe_populate_worker_cache(root, payload.get("script", ""))
 
     if action == "workspace_lease":
         ensure_root_owned(root)
@@ -4363,7 +4683,7 @@ def control(payload: dict) -> dict | None:
         ]
         failed_cmds = [r["input"] for r in cmd_results if not r["ok"]]
 
-        live_scan = _scan_live_runs(root, locks_dir)
+        live_scan = _scan_live_runs(root, locks_dir, trusted_path=trusted_path)
 
         gpu_report = None
         gpu_error = None
@@ -4372,25 +4692,65 @@ def control(payload: dict) -> dict | None:
             try:
                 observed = query_nvidia_gpus(trusted_path, include_metrics=True)
                 by_lock = live_scan["by_lock"]
+                starting_by_lock = live_scan["starting_by_lock"]
                 active_gpu_runs = live_scan["active_gpu_runs"]
                 for g in observed:
                     lk = f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', g['uuid'])}"
                     g["locked_by_runs"] = by_lock.get(lk, [])
+                    starting = starting_by_lock.get(lk, [])
+                    if starting:
+                        g["starting_runs"] = starting
+                    flock_held = _probe_gpu_lock_held(locks_dir, lk)
+                    if flock_held and not g["locked_by_runs"] and not starting:
+                        g["locked_externally"] = True
+                    g["lock_free"] = (not g["locked_by_runs"] and not starting and not flock_held)
                 by_idx = {g["index"]: g for g in observed}
                 missing_idx = [i for i in configured if i not in by_idx]
+                configured_obs = [by_idx[i] for i in configured if i in by_idx]
+                idle_obs = [g for g in configured_obs if g.get("lock_free")]
+                max_idle_vram = max(
+                    (
+                        (g["memory_free_mib"] if g.get("memory_free_mib") is not None else g.get("memory_mib"))
+                        for g in idle_obs
+                        if (g.get("memory_free_mib") is not None or g.get("memory_mib") is not None)
+                    ),
+                    default=None,
+                )
                 gpu_report = {
                     "configured_devices": configured,
                     "observed": observed,
                     "missing_devices": missing_idx,
                     "locks_dir": str(locks_dir),
                     "active_gpu_runs": active_gpu_runs,
+                    "idle_gpu_count": len(idle_obs),
+                    "gpu_idle": len(idle_obs) > 0,
+                    "max_idle_gpu_vram_mib": max_idle_vram,
                 }
                 if missing_idx:
                     gpu_error = f"Configured GPU index(es) not found: {missing_idx}"
             except (ValueError, RuntimeError, OSError) as exc:
                 gpu_error = str(exc)
 
-        ok = not missing_tools and not bad_paths and not failed_cmds and not gpu_error and workspace_state != "unmanaged_nonempty"
+        raw_check_paths = list(payload.get("check_paths") or ())
+        path_checks: list[dict] = []
+        missing_paths: list[str] = []
+        if raw_check_paths:
+            path_checks, missing_paths = _probe_check_paths(
+                root,
+                workdir,
+                payload.get("shared_dir", ""),
+                payload.get("project_id", ""),
+                raw_check_paths,
+            )
+
+        ok = (
+            not missing_tools
+            and not bad_paths
+            and not failed_cmds
+            and not missing_paths
+            and not gpu_error
+            and workspace_state != "unmanaged_nonempty"
+        )
         result = {
             "status": "ready" if ok else "checks_failed",
             "host": host_cfg["name"],
@@ -4409,6 +4769,9 @@ def control(payload: dict) -> dict | None:
             "active_run_details": live_scan["active_run_details"],
             "gpu": gpu_report,
         }
+        if raw_check_paths:
+            result["path_checks"] = path_checks
+            result["missing_paths"] = missing_paths
         if live_scan["active_runs_truncated"]:
             result["active_runs_truncated"] = True
         if gpu_error:
@@ -4416,6 +4779,69 @@ def control(payload: dict) -> dict | None:
         if not ok:
             result["_exec_failed"] = True
         return result
+
+    if action == "check_gpu_locks":
+        ensure_root_owned(root, dry_run=True)
+        run_id = payload.get("run_id", "")
+        if run_id:
+            rid = identifier(run_id, "run_id")
+            if (root / "runs" / rid).exists():
+                return {"busy": False, "run_exists": True}
+        workdir_raw = payload.get("workdir", "")
+        if payload.get("check_active_workdir") and workdir_raw:
+            wdir_exp = expand_remote_path(workdir_raw, "workdir")
+            validate_remote_workdir(root, Path(wdir_exp))
+            active_wd = [r for r in active_runs_for_workdir(root, wdir_exp, trusted_path) if r != run_id]
+            if active_wd:
+                return {
+                    "busy": True,
+                    "reason": "workspace_active",
+                    "active_workdir_runs": active_wd,
+                }
+        req_gpus = validate_gpu_indices(payload.get("gpus") or [], "gpus")
+        if req_gpus:
+            if not gpu_cfg:
+                raise ValueError("Host does not declare [gpu].devices; cannot allocate GPUs")
+            if locks_dir is not None:
+                validate_locks_dir(root, locks_dir, Path(expand_remote_path(workdir_raw, "workdir")) if workdir_raw else None)
+            configured = validate_gpu_indices(gpu_cfg.get("devices", []), "host.gpu.devices")
+            indices, uuids, _ = resolve_gpu_allocation(req_gpus, configured, trusted_path)
+            live_scan = _scan_live_runs(root, locks_dir, trusted_path=trusted_path)
+            by_lock = live_scan["by_lock"]
+            starting_by_lock = live_scan["starting_by_lock"]
+            busy_gpus: list[int] = []
+            holder_ids: list[str] = []
+            locked_ext = False
+            for idx, uuid_str in zip(indices, uuids):
+                lk = f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', uuid_str)}"
+                holders = list(by_lock.get(lk, []))
+                for sr in starting_by_lock.get(lk, []):
+                    if sr not in holders:
+                        holders.append(sr)
+                ext = _probe_gpu_lock_held(locks_dir, lk)
+                if holders or ext:
+                    busy_gpus.append(idx)
+                    for rid in holders:
+                        if rid not in holder_ids:
+                            holder_ids.append(rid)
+                    if ext and not holders:
+                        locked_ext = True
+            if busy_gpus:
+                now_dt = datetime.now(timezone.utc)
+                details = [d for rid in holder_ids if (d := _blocker_summary_row(root, rid, now_dt)) is not None]
+                out_busy: dict = {
+                    "busy": True,
+                    "reason": "gpu_busy",
+                    "busy_gpus": busy_gpus,
+                }
+                if holder_ids:
+                    out_busy["blocked_by_runs"] = holder_ids
+                if details:
+                    out_busy["blocked_by_details"] = details
+                if locked_ext:
+                    out_busy["locked_externally"] = True
+                return out_busy
+        return {"busy": False}
 
     if action == "prepare_workspace" and payload.get("dry_run"):
         info = prepare_remote_workspace(
@@ -4562,6 +4988,7 @@ def control(payload: dict) -> dict | None:
             wake_on_output=bool(payload.get("wake_on_output", False)),
             binary_log=bool(payload.get("binary_log", False)),
             return_on_lock_wait_sec=lock_wait_cap,
+            return_on_running=bool(payload.get("return_on_running", False)),
         )
 
     if action == "submit":

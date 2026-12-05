@@ -99,7 +99,12 @@ class CliMcpAndE2ETests(unittest.TestCase):
             cfg_file.parent.mkdir(parents=True)
             cfg_file.write_text('schema_version = 2\ndefault_host = "b"\n[hosts.b]\nssh = "s"\n')
 
-            env = {**os.environ, "XDG_CONFIG_HOME": str(xdg), "REMOTE_RUN_SSH_CONTROL": "0"}
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": str(xdg),
+                "XDG_CACHE_HOME": str(t / "xdg_cache"),
+                "REMOTE_RUN_SSH_CONTROL": "0",
+            }
             cli_link = t / "remote-run-link"
             cli_link.symlink_to(ROOT / "bin" / "remote-run")
             ver = subprocess.run([str(cli_link), "--version"], env=env, capture_output=True, text=True, check=True)
@@ -268,6 +273,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 **os.environ,
                 "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
                 "XDG_CONFIG_HOME": str(xdg),
+                "XDG_CACHE_HOME": str(t / "xdg_cache"),
                 "REMOTE_RUN_SSH_CONTROL": "0",
             }
             cli = [str(ROOT / "bin" / "remote-run")]
@@ -437,6 +443,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 **os.environ,
                 "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
                 "XDG_CONFIG_HOME": str(xdg),
+                "XDG_CACHE_HOME": str(t / "xdg_cache"),
                 "REMOTE_RUN_SSH_CONTROL": "0",
             }
             cli = [str(ROOT / "bin" / "remote-run")]
@@ -616,6 +623,43 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual((dest_run_sh / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
             self.assertFalse((dest_run_sh / "state.json").exists())
             self.assertFalse((dest_run_sh / "run.log").exists())
+
+            # 7. MCP schema count stays at 16, new require/timeout validation works, and E2E --timeout / hostless lookup / cache hit work.
+            self.assertEqual(len(mcp.TOOLS), 16)
+            with self.assertRaisesRegex(ValueError, "Unknown key"):
+                mcp.translate_tool("remote_exec", {"repo": str(repo), "auto_host": True, "argv": ["true"], "require": {"bad": 1}})
+            with self.assertRaisesRegex(ValueError, "timeout_sec"):
+                mcp.translate_tool("remote_exec", {"repo": str(repo), "argv": ["true"], "timeout_sec": 0})
+            _, ex_args, _ = mcp.translate_tool("remote_exec", {
+                "repo": str(repo), "auto_host": True, "policy": "fast", "timeout_sec": 30,
+                "require": {"min_cpus": 1}, "argv": ["true"],
+            })
+            self.assertTrue(ex_args["auto_host"])
+            self.assertEqual(ex_args["timeout_sec"], 30.0)
+
+            to_proc = subprocess.run(
+                [*cli, "exec", "--repo", str(repo), "--host", "host_b", "--no-sync", "--timeout", "0.25", "--wait", "5", "--shell", "sleep 20"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(to_proc.returncode, 2)
+            to_res = json.loads(to_proc.stdout)
+            self.assertEqual(to_res["status"], "timed_out")
+            # Status WITHOUT --host (and WITHOUT --repo!) resolves non-default host_b from run-index.jsonl.
+            st_inferred = json.loads(subprocess.run(
+                [*cli, "status", to_res["run_id"]],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(st_inferred["host"], "host_b")
+            self.assertEqual(st_inferred["status"], "timed_out")
+            self.assertTrue(any((root_b / "cache").glob("worker-*.py")))
+
+            # Read-only doctor --all --check-path checks shared path & evaluates placement cleanly.
+            doc_pool = json.loads(subprocess.run(
+                [*cli, "doctor", "--repo", str(repo), "--all", "--check-path", "shared:renamed/data.bin", "--min-cpus", "1"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertIn("placement", doc_pool)
+            self.assertEqual(doc_pool["placement"]["recommended_host"], "host_a")
 
 
 if __name__ == "__main__":

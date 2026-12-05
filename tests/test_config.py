@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext, suppress
+import json
 import os
 from pathlib import Path
 import signal
@@ -44,8 +45,11 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.xdg = self.tmp / "xdg"
         self.xdg.mkdir()
+        self.xdg_cache = self.tmp / "xdg_cache"
+        self.xdg_cache.mkdir()
         self.enterContext(mock.patch.dict(os.environ, {
             "XDG_CONFIG_HOME": str(self.xdg),
+            "XDG_CACHE_HOME": str(self.xdg_cache),
             "REMOTE_RUN_SSH_CONTROL": "0",
         }))
         self.hosts_file = self.xdg / "remote-run" / "hosts.toml"
@@ -923,6 +927,188 @@ class ConfigAndBindingsTests(unittest.TestCase):
         for bad_grace in (-0.5, 61.0, True):
             with self.assertRaisesRegex(ValueError, "between 0 and 60"):
                 svc.op_cancel("rr-c1", grace_sec=bad_grace, config=self.hosts_file)
+
+    def test_doctor_eviction_retry_preserved_fields_and_placement_preview(self):
+        self.hosts_file.write_text(
+            'schema_version = 2\n'
+            'default_host = "alpha"\n'
+            '[hosts.alpha]\nssh = "ssh-a"\n[hosts.alpha.gpu]\ndevices = [0]\n'
+            '[hosts.beta]\nssh = "ssh-b"\n[hosts.beta.gpu]\ndevices = [0]\n'
+        )
+        # _doctor_ssh_call retries ONCE only when evict_ssh_control returns True.
+        with (
+            mock.patch.object(svc, "ssh_call", side_effect=[TimeoutError("timed out"), {"status": "ready"}]) as mssh,
+            mock.patch.object(svc, "evict_ssh_control", return_value=True) as mevict,
+        ):
+            res = svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-a"}, {"check_cmds": []})
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(mssh.call_count, 2)
+        mevict.assert_called_once()
+
+        with (
+            mock.patch.object(svc, "ssh_call", side_effect=TimeoutError("timed out")) as mssh,
+            mock.patch.object(svc, "evict_ssh_control", return_value=False) as mevict,
+        ):
+            with self.assertRaises(TimeoutError):
+                svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-a"}, {"check_cmds": []})
+        self.assertEqual(mssh.call_count, 1)
+        mevict.assert_called_once()
+
+        # _doctor_all_hosts preserves workspace_state, is_wsl2, idle_gpu_count, path_checks, and attaches placement.
+        repo = self.tmp / "repo_doc_pool"
+        repo.mkdir()
+        svc.op_bind(repo, scope="repo", host="alpha", gpus=[0], env_vars={"DATA_SECRET": "/secret/p"}, default=True, config=self.hosts_file)
+        svc.op_bind(repo, scope="repo", host="beta", gpus=[0], env_vars={"DATA_SECRET": "/secret/p2"}, config=self.hosts_file)
+
+        def fake_doc(host_cfg, action, payload, **kwargs):
+            self.assertEqual(action, "doctor")
+            if host_cfg["name"] == "alpha":
+                return {
+                    "status": "ready", "workspace_state": "ready",
+                    "resources": {"is_wsl2": True, "cpu_count": 8, "ram_available_gib": 14.0, "swap_used_gib": 0.0},
+                    "active_run_details": [],
+                    "gpu": {"observed": [{"index": 0, "name": "5090", "memory_mib": 32607, "memory_free_mib": None, "locked_by_runs": [], "lock_free": True}], "idle_gpu_count": 1, "gpu_idle": True, "max_idle_gpu_vram_mib": 32607},
+                    "path_checks": [{"input": "env:DATA_SECRET/v1", "ok": True, "exists": True, "kind": "dir", "non_empty": True}],
+                }
+            return {
+                "status": "ready", "workspace_state": "pending",
+                "resources": {"is_wsl2": False, "cpu_count": 16, "ram_available_gib": 28.0, "swap_used_gib": 0.0},
+                "active_run_details": [],
+                "gpu": {"observed": [{"index": 0, "name": "3060", "memory_mib": 12288, "memory_free_mib": 11881, "locked_by_runs": [], "lock_free": True}], "idle_gpu_count": 1, "gpu_idle": True, "max_idle_gpu_vram_mib": 11881},
+                "path_checks": [{"input": "env:DATA_SECRET/v1", "ok": True, "exists": True, "kind": "dir", "non_empty": True}],
+            }
+
+        with mock.patch.object(svc, "ssh_call", side_effect=fake_doc):
+            out = svc.op_doctor(
+                repo=repo, all_hosts=True,
+                require={"min_vram_gib": 8, "paths": ["env:DATA_SECRET/v1"]},
+                policy="fit", config=self.hosts_file,
+            )
+        self.assertNotIn("/secret/p", json.dumps(out))
+        self.assertEqual(out["placement"]["recommended_host"], "beta")
+        alpha_entry = next(h for h in out["hosts"] if h["host"] == "alpha")
+        self.assertEqual(alpha_entry["workspace_state"], "ready")
+        self.assertTrue(alpha_entry["is_wsl2"])
+        self.assertEqual(alpha_entry["idle_gpu_count"], 1)
+
+    def test_run_index_lookup_if_busy_fail_and_auto_host_hard_stop(self):
+        self.hosts_file.write_text(
+            'schema_version = 2\n'
+            'default_host = "box-a"\n'
+            '[hosts.box-a]\nssh = "ssh-a"\n[hosts.box-a.gpu]\ndevices = [0]\n'
+            '[hosts.box-b]\nssh = "ssh-b"\n[hosts.box-b.gpu]\ndevices = [0]\n'
+        )
+        repo = self.tmp / "repo_pool"
+        repo.mkdir()
+        svc.op_bind(repo, scope="repo", host="box-a", gpus=[0], default=True, config=self.hosts_file)
+        svc.op_bind(repo, scope="repo", host="box-b", gpus=[0], config=self.hosts_file)
+        state_dir = self.tmp / "state_idx"
+
+        # 1. Local run_id -> host lookup without --host (even for non-default box-b); explicit --host still overrides.
+        with mock.patch.object(svc, "local_cache_dir", return_value=state_dir):
+            svc._record_run_host("rr-on-b", "box-b", self.hosts_file, "p-demo")
+            with mock.patch.object(svc, "ssh_call", return_value={"run_id": "rr-on-b", "status": "completed"}) as mssh:
+                svc.op_status(run_id="rr-on-b", repo=repo, config=self.hosts_file)
+                self.assertEqual(mssh.call_args.args[0]["name"], "box-b")
+                svc.op_cancel("rr-on-b", repo=repo, config=self.hosts_file)
+                self.assertEqual(mssh.call_args.args[0]["name"], "box-b")
+                svc.op_status(run_id="rr-on-b", host="box-a", repo=repo, config=self.hosts_file)
+                self.assertEqual(mssh.call_args.args[0]["name"], "box-a")
+
+        # 2. Explicit if_busy="fail" performs pre-sync check_gpu_locks and aborts without calling sync_workspace.
+        with (
+            mock.patch.object(svc, "ssh_call", return_value={"busy": True, "reason": "gpu_busy", "busy_gpus": [0]}),
+            mock.patch.object(svc, "sync_workspace", side_effect=AssertionError("must not sync when busy")),
+        ):
+            busy_res = svc.op_exec(repo=repo, host="box-a", argv=["true"], if_busy="fail", config=self.hosts_file)
+        self.assertEqual(busy_res["status"], "busy")
+        self.assertTrue(busy_res["_exec_failed"])
+
+        # 3. auto_host validation + candidate failover on busy race + HARD STOP on unconfirmed submit!
+        with self.assertRaisesRegex(ValueError, "Cannot combine auto_host"):
+            svc.op_exec(repo=repo, host="box-a", auto_host=True, argv=["true"], config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "Cannot combine auto_host"):
+            svc.op_exec(repo=repo, auto_host=True, run_id="rr-fixed", argv=["true"], config=self.hosts_file)
+
+        fake_fleet = {
+            "all_hosts": True, "workspace_id": "default", "hosts": [
+                {"host": "box-a", "status": "ready", "bound": True, "is_default": True, "is_wsl2": False, "workspace_state": "ready", "configured_devices": [0], "bound_gpus": [0], "resources": {"is_wsl2": False, "cpu_count": 8, "ram_available_gib": 16.0, "swap_used_gib": 0.0}, "active_run_details": [], "gpus": [{"index": 0, "memory_mib": 12288, "memory_free_mib": 11000, "lock_free": True}]},
+                {"host": "box-b", "status": "ready", "bound": True, "is_default": False, "is_wsl2": False, "workspace_state": "ready", "configured_devices": [0], "bound_gpus": [0], "resources": {"is_wsl2": False, "cpu_count": 16, "ram_available_gib": 30.0, "swap_used_gib": 0.0}, "active_run_details": [], "gpus": [{"index": 0, "memory_mib": 24576, "memory_free_mib": 24000, "lock_free": True}]},
+            ],
+        }
+        with (
+            mock.patch.object(svc, "local_cache_dir", return_value=state_dir),
+            mock.patch.object(svc, "_doctor_all_hosts", return_value=fake_fleet),
+            mock.patch.object(svc, "_exec_on_host", side_effect=[
+                {"host": "box-a", "status": "busy", "_exec_failed": True},
+                {"host": "box-b", "run_id": "rr-ok2", "status": "running", "reused": False, "detached": True},
+            ]) as mexec,
+        ):
+            routed = svc.op_exec(repo=repo, auto_host=True, argv=["true"], config=self.hosts_file)
+        self.assertEqual(routed["host"], "box-b")
+        self.assertEqual(routed["placement"]["attempted_busy"], ["box-a"])
+        self.assertEqual(mexec.call_count, 2)
+
+        # Unconfirmed submit timeout MUST hard-stop without trying second candidate!
+        with (
+            mock.patch.object(svc, "local_cache_dir", return_value=state_dir),
+            mock.patch.object(svc, "_doctor_all_hosts", return_value=fake_fleet),
+            mock.patch.object(
+                svc, "_exec_on_host",
+                side_effect=RuntimeError("Submit of rr-1 on 'box-a' left unconfirmed after transport/timeout error"),
+            ) as mexec2,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "left unconfirmed"):
+                svc.op_exec(repo=repo, auto_host=True, argv=["true"], config=self.hosts_file)
+        self.assertEqual(mexec2.call_count, 1)
+
+    def test_worker_cache_fast_path_tamper_fallback_and_read_only_safety(self):
+        root = self.tmp / "wcache_root"
+        fake_bin = self.tmp / "wcache_bin"
+        fake_bin.mkdir(parents=True)
+        for tool in ("bash", "tmux", "rsync"):
+            tp = fake_bin / tool
+            tp.write_text("#!/bin/sh\nexit 0\n")
+            tp.chmod(0o755)
+        host = {"name": "box", "ssh": "sim-host", "root": str(root), "path": [str(fake_bin)]}
+
+        def sim_run_local(argv, *, stdin=None, **kwargs):
+            # Execute the local python3 -I -B -c bootstrap generated by control_command.
+            idx = argv.index("sim-host")
+            cmd_str = argv[idx + 1]
+            p = subprocess.run(["/bin/sh", "-c", cmd_str], input=stdin, capture_output=True, text=True, check=False)
+            if p.returncode:
+                raise RuntimeError(f"ssh exited {p.returncode}: {p.stderr}")
+            return p.stdout.strip()
+
+        with mock.patch.object(transport, "run_local", side_effect=sim_run_local) as mrun:
+            # 1. Read-only probe before cache exists falls back inline and NEVER creates root/cache.
+            doc = transport.ssh_call(host, "doctor", {"path_layers": [], "check_cmds": []}, read_only_transport=True)
+            self.assertEqual(doc["root_state"], "pending")
+            self.assertFalse(root.exists())
+            self.assertEqual(mrun.call_count, 2)  # cache miss + inline fallback
+
+            # 2. Initialize root, then non-read-only call populates cache; subsequent calls hit cache in 1 call.
+            import remote_worker as rw
+            rw.ensure_root_owned(root)
+            lst1 = transport.ssh_call(host, "list", {"limit": 5, "project_id": ""})
+            self.assertEqual(lst1["runs"], [])
+            cached = list((root / "cache").glob("worker-*.py"))
+            self.assertEqual(len(cached), 1)
+
+            mrun.reset_mock()
+            doc2 = transport.ssh_call(host, "doctor", {"path_layers": [], "check_cmds": []}, read_only_transport=True)
+            self.assertEqual(doc2["status"], "ready")
+            self.assertEqual(mrun.call_count, 1)  # pure cache hit!
+            sent_payload = json.loads(mrun.call_args.kwargs["stdin"])
+            self.assertNotIn("script", sent_payload)
+
+            # 3. Tampered cached worker fails SHA-256 verification and falls back cleanly.
+            cached[0].write_text("# tampered\n")
+            mrun.reset_mock()
+            lst2 = transport.ssh_call(host, "list", {"limit": 5, "project_id": ""})
+            self.assertEqual(lst2["runs"], [])
+            self.assertEqual(mrun.call_count, 2)
 
 
 if __name__ == "__main__":

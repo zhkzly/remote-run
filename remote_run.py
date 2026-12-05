@@ -154,6 +154,19 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--workspace", default="", help="Workspace ID override")
     doc_p.add_argument("--path", action="append", default=[], help="Extra PATH entry to include in probe (repeatable)")
     doc_p.add_argument("--check-cmd", action="append", default=[], help="Bare executable or literal path to verify (repeatable)")
+    doc_p.add_argument("--check-path", action="append", default=[], help="Read-only remote path check (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)")
+    doc_p.add_argument("--min-vram-gib", type=float, default=None, help="Placement filter on --all: minimum per-GPU VRAM (GiB)")
+    doc_p.add_argument("--min-ram-gib", type=float, default=None, help="Placement filter on --all: minimum available host RAM (GiB)")
+    doc_p.add_argument("--min-cpus", type=int, default=None, help="Placement filter on --all: minimum CPU count")
+    doc_p.add_argument("--min-disk-gib", type=float, default=None, help="Placement filter on --all: minimum root disk free space (GiB)")
+    doc_p.add_argument("--exclude-wsl2", action="store_true", help="Placement filter on --all: exclude WSL2 hosts")
+    doc_p.add_argument("--allow-unbound", action="store_true", help="Placement option on --all: allow unbound hosts even if repo has bindings")
+    doc_p.add_argument("--no-gpu", action="store_true", help="Placement option on --all: rank for CPU-only execution")
+    doc_p.add_argument("--gpus", default="", help="Placement option on --all: GPU indices to evaluate")
+    doc_p.add_argument("--policy", choices=("fit", "fast"), default="fit", help="Placement ranking policy on --all: 'fit' (pack small) or 'fast' (fastest)")
+    doc_p.add_argument("--prefer-host", action="append", default=[], help="Soft host preference for --all placement (repeatable)")
+    doc_p.add_argument("--candidate-host", action="append", default=[], help="Restrict --all placement evaluation to listed host aliases (repeatable)")
+    doc_p.add_argument("--exclude-host", action="append", default=[], help="Exclude host alias from --all placement evaluation (repeatable)")
     doc_p.add_argument("--session", default="", help="Include saved session cwd when checking relative commands")
     doc_p.add_argument("--all", action="store_true", help="Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts")
 
@@ -205,6 +218,21 @@ def build_parser() -> argparse.ArgumentParser:
     ex_p.add_argument("--raw-log", action="store_true", help="Disable carriage-return folding and include base64 bytes")
     ex_p.add_argument("--print-log", action="store_true", help="Print log text to stdout and metadata JSON to stderr")
     ex_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB)")
+    ex_p.add_argument("--if-busy", choices=("queue", "fail"), default=None, help="GPU lock contention policy: 'queue' (default for explicit --host) or 'fail' (default for --auto)")
+    ex_p.add_argument("--timeout", type=float, default=None, help="Max remote child runtime in seconds after lock acquisition before SIGTERM->SIGKILL")
+    ex_p.add_argument("--auto", action="store_true", help="Opt-in stateless pool placement across admissible idle hosts (never falls back after unconfirmed submit)")
+    ex_p.add_argument("--policy", choices=("fit", "fast"), default="fit", help="Pool placement ranking with --auto: 'fit' (default) or 'fast'")
+    ex_p.add_argument("--prefer-host", action="append", default=[], help="Soft host preference order with --auto (repeatable)")
+    ex_p.add_argument("--min-vram-gib", type=float, default=None, help="With --auto: minimum per-GPU VRAM (GiB)")
+    ex_p.add_argument("--min-ram-gib", type=float, default=None, help="With --auto: minimum available host RAM (GiB)")
+    ex_p.add_argument("--min-cpus", type=int, default=None, help="With --auto: minimum CPU count")
+    ex_p.add_argument("--min-disk-gib", type=float, default=None, help="With --auto: minimum root disk free space (GiB)")
+    ex_p.add_argument("--require-path", action="append", default=[], help="With --auto: required remote path (shared:<rel>, workspace:<rel>, env:<VAR>[/<rel>], /..., ~/...)")
+    ex_p.add_argument("--require-cmd", action="append", default=[], help="With --auto: required remote command on PATH (repeatable)")
+    ex_p.add_argument("--exclude-wsl2", action="store_true", help="With --auto: exclude WSL2 hosts")
+    ex_p.add_argument("--allow-unbound", action="store_true", help="With --auto: allow unbound hosts even if repo has bindings")
+    ex_p.add_argument("--candidate-host", action="append", default=[], help="With --auto: restrict candidate hosts (repeatable)")
+    ex_p.add_argument("--exclude-host", action="append", default=[], help="With --auto: exclude host alias (repeatable)")
     ex_p.add_argument("command", nargs=argparse.REMAINDER, help="Command argv after '--' (e.g. -- cargo test)")
 
     st_p = sub.add_parser("status", parents=[common], help="Inspect run status/log, or list recent runs")
@@ -271,6 +299,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_require_dict(args, *, paths_attr: str = "", cmds_attr: str = "") -> dict | None:
+    req: dict = {}
+    if getattr(args, "min_vram_gib", None) is not None:
+        req["min_vram_gib"] = args.min_vram_gib
+    if getattr(args, "min_ram_gib", None) is not None:
+        req["min_ram_gib"] = args.min_ram_gib
+    if getattr(args, "min_cpus", None) is not None:
+        req["min_cpus"] = args.min_cpus
+    if getattr(args, "min_disk_gib", None) is not None:
+        req["min_disk_gib"] = args.min_disk_gib
+    if paths_attr:
+        pvals = getattr(args, paths_attr, None) or []
+        if pvals:
+            req["paths"] = list(pvals)
+    if cmds_attr:
+        cvals = getattr(args, cmds_attr, None) or []
+        if cvals:
+            req["cmds"] = list(cvals)
+    cand_hosts = getattr(args, "candidate_host", None) or []
+    if cand_hosts:
+        req["hosts"] = list(cand_hosts)
+    excl_hosts = getattr(args, "exclude_host", None) or []
+    if excl_hosts:
+        req["exclude_hosts"] = list(excl_hosts)
+    if getattr(args, "exclude_wsl2", False):
+        req["exclude_wsl2"] = True
+    if getattr(args, "allow_unbound", False):
+        req["allow_unbound"] = True
+    return req or None
+
+
 def _default_repo(explicit: Path | None, no_project: bool) -> Path | None:
     if no_project:
         return None
@@ -332,7 +391,13 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     if act == "doctor":
         return svc.op_doctor(
             repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,
-            paths=args.path, check_cmds=args.check_cmd, session=args.session, all_hosts=args.all,
+            paths=args.path, check_cmds=args.check_cmd, check_paths=args.check_path,
+            require=_build_require_dict(args),
+            policy=args.policy,
+            prefer_hosts=args.prefer_host,
+            no_gpu=args.no_gpu,
+            gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
+            session=args.session, all_hosts=args.all,
             config=config_path,
         ), pretty, False
     if act == "sync":
@@ -365,7 +430,14 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None, no_gpu=args.no_gpu,
             paths=args.path, env_vars=parse_env_items(args.env),
             run_id=args.run_id or "", tail_bytes=args.tail_bytes, raw_log=args.raw_log,
-            max_untracked_mib=args.max_untracked_mib, config=config_path, emit_banner=True,
+            max_untracked_mib=args.max_untracked_mib,
+            if_busy=args.if_busy,
+            timeout_sec=args.timeout,
+            auto_host=args.auto,
+            require=_build_require_dict(args, paths_attr="require_path", cmds_attr="require_cmd"),
+            policy=args.policy,
+            prefer_hosts=args.prefer_host,
+            config=config_path, emit_banner=True,
         )
         return out, pretty, bool(args.print_log or args.follow)
     if act == "status":

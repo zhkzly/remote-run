@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 import codecs
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 import fcntl
+import json
 import math
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -23,11 +25,13 @@ from remote_worker import (
     identifier,
     join_remote_path,
     open_lock,
+    private_directory,
     remote_path,
     validate_gpu_indices,
     validate_path_entry,
     write_private_text,
 )
+from remote_run_local import placement
 from remote_run_local.config import (
     default_hosts_config_path,
     delete_binding,
@@ -40,13 +44,85 @@ from remote_run_local.config import (
     render_hosts_toml,
     resolve_effective_config,
     resolve_repo_context,
+    resolve_workspace_info,
     sanitize_id,
     select_host_from_catalog,
     ssh_target,
     update_binding_atomic,
 )
 from remote_run_local.transfer import pull_run_files, push_data, sync_workspace, transfer_between_hosts
-from remote_run_local.transport import evict_ssh_control, ssh_call, workspace_lease
+from remote_run_local.transport import evict_ssh_control, local_cache_dir, ssh_call, workspace_lease
+
+
+_RUN_INDEX_LIMIT = 500
+
+
+def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: str = "") -> None:
+    """Best-effort local hint ledger mapping run_id -> host (remote host remains authoritative)."""
+    if not run_id or not host_name:
+        return
+    with suppress(OSError, ValueError):
+        state_dir = local_cache_dir("state")
+        private_directory(state_dir)
+        index_path = state_dir / "run-index.jsonl"
+        cfg_str = str(cfg_path)
+        entry = {
+            "run_id": run_id,
+            "host": host_name,
+            "config": cfg_str,
+            "project_id": project_id,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with open_lock(state_dir / "run-index.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            kept: list[str] = []
+            if index_path.exists() and not index_path.is_symlink() and index_path.is_file():
+                for line in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("run_id") == run_id and obj.get("config") == cfg_str:
+                        continue
+                    kept.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            kept.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+            kept = kept[-_RUN_INDEX_LIMIT:]
+            write_private_text(index_path, "\n".join(kept) + "\n")
+
+
+def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | None:
+    """Read-only hint lookup from run-index.jsonl (never creates files or directories)."""
+    if not run_id or not valid_hosts:
+        return None
+    with suppress(OSError, ValueError):
+        index_path = local_cache_dir("state") / "run-index.jsonl"
+        if not index_path.exists() or index_path.is_symlink() or not index_path.is_file():
+            return None
+        cfg_str = str(cfg_path)
+        fallback: str | None = None
+        lines = index_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("run_id") != run_id:
+                continue
+            hname = obj.get("host")
+            if not isinstance(hname, str) or hname not in valid_hosts:
+                continue
+            if obj.get("config") == cfg_str:
+                return hname
+            if fallback is None:
+                fallback = hname
+        return fallback
+    return None
 
 
 def resolve_config_path(explicit: str | Path | None = None) -> Path:
@@ -635,6 +711,85 @@ def _annotate_active_run_details(rows: object, caller_project_id: str) -> list[d
     return out
 
 
+_PERMANENT_SSH_ERROR_MARKERS = (
+    "ssh exited 1:",
+    "permission denied",
+    "host key verification failed",
+    "remote host identification has changed",
+    "bad configuration option",
+    "invalid argument",
+)
+_TRANSIENT_SSH_ERROR_MARKERS = (
+    "ssh exited 255",
+    "timed out",
+    "connection timed out",
+    "no route to host",
+    "connection reset",
+    "broken pipe",
+    "connection closed",
+    "connection refused",
+    "could not resolve",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "control socket",
+)
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, (subprocess.TimeoutExpired, OSError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        low = str(exc).lower()
+        if any(tok in low for tok in _PERMANENT_SSH_ERROR_MARKERS):
+            return False
+        return any(tok in low for tok in _TRANSIENT_SSH_ERROR_MARKERS)
+    return False
+
+
+def _doctor_ssh_call(host_cfg: dict, payload: dict, *, timeout: float = 25) -> dict:
+    try:
+        return ssh_call(host_cfg, "doctor", payload, timeout=timeout, read_only_transport=True)
+    except Exception as exc:
+        if not _is_transient_transport_error(exc):
+            raise
+        if not evict_ssh_control(host_cfg):
+            raise
+        return ssh_call(host_cfg, "doctor", payload, timeout=timeout, read_only_transport=True)
+
+
+def _prepare_check_paths(specs: list[str] | tuple[str, ...], config_env: dict[str, str]) -> list[str | dict]:
+    prepared: list[str | dict] = []
+    for raw in specs:
+        spec = placement.validate_check_path_spec(raw)
+        if spec.startswith("env:"):
+            body = spec[len("env:"):]
+            var, _, sub = body.partition("/")
+            base_val = config_env.get(var, "")
+            if not base_val:
+                prepared.append({"input": spec, "error": f"env_unset:{var}"})
+                continue
+            try:
+                norm_base = remote_path(base_val, f"env.{var}")
+            except ValueError:
+                prepared.append({"input": spec, "error": f"env_invalid_path:{var}"})
+                continue
+            resolved = join_remote_path(norm_base, sub) if sub else norm_base
+            prepared.append({"input": spec, "resolved": resolved})
+        else:
+            prepared.append(spec)
+    return prepared
+
+
+def _dedup_preserve(items: list[str] | tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in items:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
 def _doctor_all_hosts(
     cfg_path: Path,
     *,
@@ -642,6 +797,7 @@ def _doctor_all_hosts(
     workspace: str = "",
     paths: list[str] = (),
     check_cmds: list[str] = (),
+    check_paths: list[str] = (),
 ) -> dict:
     default_host, hosts = load_hosts_config(cfg_path)
     if not hosts:
@@ -649,10 +805,12 @@ def _doctor_all_hosts(
     repo_path = Path(repo) if repo is not None else None
     cli_paths = list(paths)
     cli_cmds = list(check_cmds)
+    cli_check_paths = [placement.validate_check_path_spec(p) for p in check_paths]
 
     preloaded_repo = None
     repo_root_str = ""
     caller_project_id = ""
+    caller_workspace_id = ""
     effective_default = default_host or (next(iter(hosts)) if len(hosts) == 1 else "")
     if repo_path is not None:
         repo_ctx = resolve_repo_context(repo_path)
@@ -662,6 +820,11 @@ def _doctor_all_hosts(
         preloaded_repo = (repo_ctx, proj_cfg, repo_bind, checkout_bind)
         repo_root_str = str(repo_ctx["repo_root"])
         caller_project_id, _, _ = derive_project_identity(repo_ctx, proj_cfg)
+        caller_workspace_id = resolve_workspace_info(
+            repo_ctx, proj_cfg, next(iter(hosts.values())),
+            workspace_override=workspace, checkout_workspace=checkout_bind["workspace"],
+            inspect_dirty=False, inspect_git_refs=False,
+        )["workspace_id"]
         effective_default = (
             checkout_bind["default_host"]
             or repo_bind["default_host"]
@@ -724,14 +887,19 @@ def _doctor_all_hosts(
         bound = bool(res_h["bindings"]["repo"]["active"] or res_h["bindings"]["checkout"]["active"])
         binding_note = res_h["note"]
         bound_gpus = list(res_h["gpus"])
+        doctor_payload: dict = {
+            "workdir": ws["workdir"] if ws else "",
+            "shared_dir": ws["shared_dir"] if ws else "",
+            "project_id": ws["project_id"] if ws else "",
+            "rel_subdir": ws["rel_subdir"] if ws else "",
+            "path_layers": res_h["path_layers"],
+            "check_cmds": cli_cmds,
+            "session": "",
+        }
+        if cli_check_paths:
+            doctor_payload["check_paths"] = _prepare_check_paths(cli_check_paths, res_h["config_env"])
         try:
-            doc = ssh_call(res_h["host"], "doctor", {
-                "workdir": ws["workdir"] if ws else "",
-                "rel_subdir": ws["rel_subdir"] if ws else "",
-                "path_layers": res_h["path_layers"],
-                "check_cmds": cli_cmds,
-                "session": "",
-            }, timeout=25, read_only_transport=True)
+            doc = _doctor_ssh_call(res_h["host"], doctor_payload, timeout=25)
         except Exception as exc:
             out_unreach: dict = {
                 "host": hname,
@@ -747,6 +915,28 @@ def _doctor_all_hosts(
                 out_unreach["bound_gpus"] = bound_gpus
             return out_unreach
 
+        res_live = doc.get("resources", {})
+        gpu_items: list[dict] = []
+        for g in ((doc.get("gpu") or {}).get("observed") or []):
+            g_out: dict = {
+                "index": g.get("index"),
+                "name": g.get("name"),
+                "memory_free_mib": g.get("memory_free_mib"),
+                "memory_used_mib": g.get("memory_used_mib"),
+                "memory_mib": g.get("memory_mib"),
+                "utilization_gpu_pct": g.get("utilization_gpu_pct"),
+                "locked_by_runs": g.get("locked_by_runs", []),
+                "lock_free": g.get(
+                    "lock_free",
+                    not g.get("locked_by_runs") and not g.get("starting_runs") and not g.get("locked_externally"),
+                ),
+            }
+            if g.get("starting_runs"):
+                g_out["starting_runs"] = g["starting_runs"]
+            if g.get("locked_externally"):
+                g_out["locked_externally"] = True
+            gpu_items.append(g_out)
+
         entry: dict = {
             "host": hname,
             "status": doc.get("status", "unknown"),
@@ -754,24 +944,43 @@ def _doctor_all_hosts(
             "is_default": is_default,
             "host_note": host_note,
             "binding_note": binding_note,
+            "workspace_state": doc.get("workspace_state", "none"),
+            "is_wsl2": bool(res_live.get("is_wsl2", False)),
             "configured_devices": configured_devices,
-            "resources": doc.get("resources", {}),
+            "resources": res_live,
             "active_run_details": _annotate_active_run_details(doc.get("active_run_details"), caller_project_id),
-            "gpus": [
-                {
-                    "index": g.get("index"),
-                    "name": g.get("name"),
-                    "memory_free_mib": g.get("memory_free_mib"),
-                    "memory_used_mib": g.get("memory_used_mib"),
-                    "memory_mib": g.get("memory_mib"),
-                    "utilization_gpu_pct": g.get("utilization_gpu_pct"),
-                    "locked_by_runs": g.get("locked_by_runs", []),
-                }
-                for g in ((doc.get("gpu") or {}).get("observed") or [])
-            ],
+            "gpus": gpu_items,
         }
+        gpu_obj = doc.get("gpu")
+        if isinstance(gpu_obj, dict):
+            idle_cnt = gpu_obj.get("idle_gpu_count")
+            if idle_cnt is None:
+                idle_items = [
+                    g for g in gpu_items
+                    if g.get("lock_free") and (not configured_devices or g.get("index") in configured_devices)
+                ]
+                idle_cnt = len(idle_items)
+                gpu_idle = idle_cnt > 0
+                max_idle_vram = max(
+                    (
+                        (g["memory_free_mib"] if g.get("memory_free_mib") is not None else g.get("memory_mib"))
+                        for g in idle_items
+                        if (g.get("memory_free_mib") is not None or g.get("memory_mib") is not None)
+                    ),
+                    default=None,
+                )
+            else:
+                gpu_idle = bool(gpu_obj.get("gpu_idle", idle_cnt > 0))
+                max_idle_vram = gpu_obj.get("max_idle_gpu_vram_mib")
+            entry["idle_gpu_count"] = idle_cnt
+            entry["gpu_idle"] = gpu_idle
+            entry["max_idle_gpu_vram_mib"] = max_idle_vram
         if bound_gpus:
             entry["bound_gpus"] = bound_gpus
+        if doc.get("path_checks"):
+            entry["path_checks"] = doc["path_checks"]
+        if doc.get("missing_paths"):
+            entry["missing_paths"] = doc["missing_paths"]
         if doc.get("active_runs_truncated"):
             entry["active_runs_truncated"] = True
         if doc.get("missing_tools"):
@@ -795,6 +1004,8 @@ def _doctor_all_hosts(
     }
     if caller_project_id:
         out["project_id"] = caller_project_id
+    if caller_workspace_id:
+        out["workspace_id"] = caller_workspace_id
     if not any(e["status"] == "ready" for e in summaries):
         out["_exec_failed"] = True
     return out
@@ -807,17 +1018,62 @@ def op_doctor(
     workspace: str = "",
     paths: list[str] = (),
     check_cmds: list[str] = (),
+    check_paths: list[str] = (),
+    require: dict | None = None,
+    policy: str = "fit",
+    prefer_hosts: list[str] = (),
+    no_gpu: bool = False,
+    gpus: list[int] | None = None,
     session: str = "",
     all_hosts: bool = False,
     config: str | Path | None = None,
 ) -> dict:
     cfg_path = resolve_config_path(config)
+    if gpus is not None and no_gpu:
+        raise ValueError("Cannot combine gpus with no_gpu")
+    want_placement = (
+        require is not None
+        or policy != "fit"
+        or bool(prefer_hosts)
+        or no_gpu
+        or (gpus is not None)
+    )
     if all_hosts:
         if host:
             raise ValueError("Cannot combine all_hosts (--all) with an explicit host")
         if session:
             raise ValueError("Cannot combine all_hosts (--all) with session")
-        return _doctor_all_hosts(cfg_path, repo=repo, workspace=workspace, paths=paths, check_cmds=check_cmds)
+        req_norm = placement.normalize_requirements(require) if want_placement else None
+        merged_cmds = _dedup_preserve([*check_cmds, *(req_norm["cmds"] if req_norm else ())])
+        merged_paths = _dedup_preserve([*check_paths, *(req_norm["paths"] if req_norm else ())])
+        fleet = _doctor_all_hosts(
+            cfg_path,
+            repo=repo,
+            workspace=workspace,
+            paths=paths,
+            check_cmds=merged_cmds,
+            check_paths=merged_paths,
+        )
+        if want_placement:
+            assert req_norm is not None
+            if no_gpu:
+                want_gpu = False
+            elif gpus or req_norm["min_vram_gib"] is not None:
+                want_gpu = True
+            else:
+                want_gpu = any(bool(h.get("bound_gpus")) for h in fleet["hosts"])
+            fleet["placement"] = placement.evaluate_fleet(
+                fleet,
+                require=req_norm,
+                want_gpu=want_gpu,
+                requested_gpus=gpus,
+                policy=policy,
+                prefer_hosts=prefer_hosts,
+                checking_sync=False,
+            )
+        return fleet
+    if want_placement:
+        raise ValueError("Placement evaluation flags (require/policy/prefer_hosts/no_gpu/gpus) require all_hosts (--all) on doctor")
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=Path(repo) if repo is not None else None,
@@ -829,13 +1085,18 @@ def op_doctor(
     )
     ws = resolved["workspace"]
     caller_project_id = ws["project_id"] if ws else ""
-    res = ssh_call(resolved["host"], "doctor", {
+    doc_payload: dict = {
         "workdir": ws["workdir"] if ws else "",
+        "shared_dir": ws["shared_dir"] if ws else "",
+        "project_id": caller_project_id,
         "rel_subdir": ws["rel_subdir"] if ws else "",
         "path_layers": resolved["path_layers"],
         "check_cmds": list(check_cmds),
         "session": identifier(session, "session") if session else "",
-    }, read_only_transport=True)
+    }
+    if check_paths:
+        doc_payload["check_paths"] = _prepare_check_paths(list(check_paths), resolved["config_env"])
+    res = _doctor_ssh_call(resolved["host"], doc_payload, timeout=25)
     res["host_origin"] = resolved["host_origin"]
     res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]
@@ -956,41 +1217,6 @@ def op_transfer(
     )
 
 
-_PERMANENT_SSH_ERROR_MARKERS = (
-    "ssh exited 1:",
-    "permission denied",
-    "host key verification failed",
-    "remote host identification has changed",
-    "bad configuration option",
-    "invalid argument",
-)
-_TRANSIENT_SSH_ERROR_MARKERS = (
-    "ssh exited 255",
-    "timed out",
-    "connection timed out",
-    "no route to host",
-    "connection reset",
-    "broken pipe",
-    "connection closed",
-    "connection refused",
-    "could not resolve",
-    "temporary failure in name resolution",
-    "network is unreachable",
-    "control socket",
-)
-
-
-def _is_transient_transport_error(exc: Exception) -> bool:
-    if isinstance(exc, (subprocess.TimeoutExpired, OSError)):
-        return True
-    if isinstance(exc, RuntimeError):
-        low = str(exc).lower()
-        if any(tok in low for tok in _PERMANENT_SSH_ERROR_MARKERS):
-            return False
-        return any(tok in low for tok in _TRANSIENT_SSH_ERROR_MARKERS)
-    return False
-
-
 def wait_for_status(
     host: dict,
     run_id: str,
@@ -1002,6 +1228,7 @@ def wait_for_status(
     config_path: Path | None = None,
     other_bound_hosts: list[str] | tuple[str, ...] = (),
     return_on_lock_wait_sec: float | None = None,
+    return_on_running: bool = False,
 ) -> dict:
     if not math.isfinite(wait_sec) or wait_sec < 0:
         raise ValueError("--wait must be a finite non-negative number of seconds")
@@ -1015,6 +1242,8 @@ def wait_for_status(
     }
     if return_on_lock_wait_sec is not None:
         status_payload["return_on_lock_wait_sec"] = return_on_lock_wait_sec
+    if return_on_running:
+        status_payload["return_on_running"] = True
     res = ssh_call(
         host,
         "status",
@@ -1112,78 +1341,48 @@ def follow_run(host: dict, run_id: str, *, raw_log: bool = False) -> dict:
             res.pop("log", None)
             res["log_bytes"] = log_obj.get("total_bytes")
             res["detached"] = False
-            if res.get("status") in ("failed", "interrupted", "cancelled"):
+            if res.get("status") in ("failed", "interrupted", "cancelled", "timed_out", "busy"):
                 res["_exec_failed"] = True
             return res
 
 
-def op_exec(
+def _exec_on_host(
+    cfg_path: Path,
     *,
-    repo: str | Path | None = None,
-    host: str | None = None,
-    workspace: str = "",
-    remote_dir: str = "",
-    argv: list[str] | None = None,
-    shell: str = "",
-    no_sync: bool = False,
-    no_project: bool = False,
-    session: str = "",
-    wait: float = 15.0,
-    follow: bool = False,
-    gpus: list[int] | None = None,
-    no_gpu: bool = False,
-    paths: list[str] = (),
-    env_vars: dict[str, str] | None = None,
-    run_id: str = "",
-    tail_bytes: int = 8192,
-    raw_log: bool = False,
-    max_untracked_mib: int | None = None,
-    config: str | Path | None = None,
-    emit_banner: bool = False,
+    repo: str | Path | None,
+    cli_host: str | None,
+    workspace: str,
+    remote_dir: str,
+    argv: list[str] | None,
+    shell: str,
+    no_sync: bool,
+    no_project: bool,
+    session: str,
+    wait: float,
+    follow: bool,
+    gpus: list[int] | None,
+    no_gpu: bool,
+    paths: list[str],
+    env_vars: dict[str, str],
+    run_id: str,
+    tail_bytes: int,
+    raw_log: bool,
+    max_untracked_mib: int | None,
+    emit_banner: bool,
+    effective_if_busy: str,
+    timeout_sec: float | None,
+    confirm_lock_fast: bool,
 ) -> dict:
-    # Strict mutual exclusion and element validation BEFORE any SSH/sync work.
-    if argv is not None and not isinstance(argv, list):
-        raise ValueError("argv must be a list of strings")
-    if not isinstance(shell, str):
-        raise ValueError("shell must be a string")
     has_shell = bool(shell)
-    has_argv = bool(argv)
-    if has_shell and has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') OR shell, never both")
-    if not has_shell and not has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') or shell")
-    if has_argv:
-        if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
-            raise ValueError("argv must be a list of strings without NUL bytes")
-        if not argv[0] or any(ord(c) < 32 for c in argv[0]):
-            raise ValueError(f"Invalid executable in argv[0]: {argv[0]!r}")
-    if has_shell and "\0" in shell:
-        raise ValueError("shell command cannot contain NUL bytes")
-    if not math.isfinite(wait) or wait < 0:
-        raise ValueError("wait must be a finite non-negative number of seconds")
-    if tail_bytes < 0:
-        raise ValueError("tail_bytes must be non-negative")
-    if follow and (wait != 15.0 or tail_bytes != 8192):
-        raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
-    if no_project and not no_sync:
-        raise ValueError("--no-project requires --no-sync")
-    if no_project and workspace:
-        raise ValueError("--workspace cannot be used with --no-project")
-    if remote_dir and not no_project:
-        raise ValueError("--remote-dir is only for ad-hoc execution with --no-project --no-sync")
-    if not no_project and repo is None:
-        raise ValueError("Project execution requires repo (or pass --no-project --no-sync for ad-hoc execution)")
-
-    cfg_path = resolve_config_path(config)
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=None if no_project else Path(repo),  # type: ignore[arg-type]
-        cli_host=host,
+        cli_host=cli_host,
         workspace_override="" if no_project else workspace,
         cli_gpus=gpus,
         cli_no_gpu=no_gpu,
         cli_paths=list(paths),
-        cli_env=env_vars or {},
+        cli_env=env_vars,
         max_untracked_mib=max_untracked_mib,
         inspect_dirty=not no_project,
     )
@@ -1213,6 +1412,35 @@ def op_exec(
     chosen_run_id = identifier(run_id, "run_id") if run_id else (
         datetime.now(timezone.utc).strftime("rr-%Y%m%dT%H%M%S-") + uuid4().hex[:8]
     )
+
+    if effective_if_busy == "fail" and resolved["gpus"]:
+        chk = ssh_call(
+            host_cfg,
+            "check_gpu_locks",
+            {
+                "gpus": resolved["gpus"],
+                "workdir": ws_info["workdir"] if not no_sync else "",
+                "check_active_workdir": (not no_sync and not no_project),
+                "run_id": chosen_run_id,
+            },
+            read_only_transport=True,
+        )
+        if chk.get("busy"):
+            out_busy: dict = {
+                "host": host_cfg["name"],
+                "run_id": chosen_run_id,
+                "status": "busy",
+                "submitted": False,
+                "detached": False,
+                "gpus": resolved["gpus"],
+                "reason": chk.get("reason", "gpu_busy"),
+                "_exec_failed": True,
+            }
+            for k in ("busy_gpus", "blocked_by_runs", "blocked_by_details", "active_workdir_runs", "locked_externally"):
+                if chk.get(k):
+                    out_busy[k] = chk[k]
+            return out_busy
+
     sess_name = identifier(session, "session") if session else ""
     other_hosts = _other_bound_hosts(resolved, host_cfg["name"])
     resume = continuation(host_cfg, chosen_run_id, cfg_path)
@@ -1242,7 +1470,7 @@ def op_exec(
                 workdir = prep["workdir"]
                 shared_dir = prep["shared_dir"]
 
-            request = {
+            request: dict = {
                 "host": host_cfg["name"],
                 "gpus": resolved["gpus"],
                 "path_layers": resolved["path_layers"],
@@ -1267,6 +1495,12 @@ def op_exec(
                 "shell": shell if has_shell else "",
                 "pull_policy": resolved["pull_policy"],
             }
+            if effective_if_busy == "fail":
+                request["if_busy"] = "fail"
+            if timeout_sec is not None:
+                request["timeout_sec"] = float(timeout_sec)
+
+            _record_run_host(chosen_run_id, host_cfg["name"], cfg_path, ws_info["project_id"])
             submit_state = "submitting"
             try:
                 receipt = ssh_call(host_cfg, "submit", {"run_id": chosen_run_id, "request": request}, **rpc)
@@ -1281,14 +1515,18 @@ def op_exec(
             submit_state = "submitted"
             if emit_banner:
                 print(f"remote-run: run {chosen_run_id} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)
+        fast_confirm = bool(confirm_lock_fast and wait == 0 and not follow and resolved["gpus"])
         if follow:
             out = follow_run(host_cfg, chosen_run_id, raw_log=raw_log)
-        elif wait > 0:
+        elif wait > 0 or fast_confirm:
+            wait_win = 3.0 if fast_confirm else wait
+            lwc = 0.5 if fast_confirm else (3.0 if wait > 3.0 else None)
             try:
                 out = wait_for_status(
-                    host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log,
+                    host_cfg, chosen_run_id, wait_win, tail_bytes=tail_bytes, raw_log=raw_log,
                     config_path=cfg_path, other_bound_hosts=other_hosts,
-                    return_on_lock_wait_sec=3.0 if wait > 3.0 else None,
+                    return_on_lock_wait_sec=lwc,
+                    return_on_running=fast_confirm,
                 )
             except (subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
                 out = {
@@ -1326,12 +1564,219 @@ def op_exec(
         out["active_runs_warning"] = active_warning
     if resolved["bindings"]["skipped"]:
         out["skipped_bindings"] = resolved["bindings"]["skipped"]
-    if out["status"] in ("failed", "interrupted", "cancelled"):
+    if out["status"] in ("failed", "interrupted", "cancelled", "timed_out", "busy"):
         out["_exec_failed"] = True
     return out
 
 
-def _select_host_for_run_op(config_path: Path, host: str | None, repo: str | Path | None = None) -> tuple[dict, dict | None]:
+def op_exec(
+    *,
+    repo: str | Path | None = None,
+    host: str | None = None,
+    workspace: str = "",
+    remote_dir: str = "",
+    argv: list[str] | None = None,
+    shell: str = "",
+    no_sync: bool = False,
+    no_project: bool = False,
+    session: str = "",
+    wait: float = 15.0,
+    follow: bool = False,
+    gpus: list[int] | None = None,
+    no_gpu: bool = False,
+    paths: list[str] = (),
+    env_vars: dict[str, str] | None = None,
+    run_id: str = "",
+    tail_bytes: int = 8192,
+    raw_log: bool = False,
+    max_untracked_mib: int | None = None,
+    if_busy: str | None = None,
+    timeout_sec: float | None = None,
+    auto_host: bool = False,
+    require: dict | None = None,
+    policy: str = "fit",
+    prefer_hosts: list[str] = (),
+    config: str | Path | None = None,
+    emit_banner: bool = False,
+) -> dict:
+    # Strict mutual exclusion and element validation BEFORE any SSH/sync work.
+    if argv is not None and not isinstance(argv, list):
+        raise ValueError("argv must be a list of strings")
+    if not isinstance(shell, str):
+        raise ValueError("shell must be a string")
+    has_shell = bool(shell)
+    has_argv = bool(argv)
+    if has_shell and has_argv:
+        raise ValueError("Provide either argv (after '--' / MCP 'argv') OR shell, never both")
+    if not has_shell and not has_argv:
+        raise ValueError("Provide either argv (after '--' / MCP 'argv') or shell")
+    if has_argv:
+        if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
+            raise ValueError("argv must be a list of strings without NUL bytes")
+        if not argv[0] or any(ord(c) < 32 for c in argv[0]):
+            raise ValueError(f"Invalid executable in argv[0]: {argv[0]!r}")
+    if has_shell and "\0" in shell:
+        raise ValueError("shell command cannot contain NUL bytes")
+    if not math.isfinite(wait) or wait < 0:
+        raise ValueError("wait must be a finite non-negative number of seconds")
+    if tail_bytes < 0:
+        raise ValueError("tail_bytes must be non-negative")
+    if follow and (wait != 15.0 or tail_bytes != 8192):
+        raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
+    if no_project and not no_sync:
+        raise ValueError("--no-project requires --no-sync")
+    if no_project and workspace:
+        raise ValueError("--workspace cannot be used with --no-project")
+    if remote_dir and not no_project:
+        raise ValueError("--remote-dir is only for ad-hoc execution with --no-project --no-sync")
+    if not no_project and repo is None:
+        raise ValueError("Project execution requires repo (or pass --no-project --no-sync for ad-hoc execution)")
+    if if_busy is not None and if_busy not in ("queue", "fail"):
+        raise ValueError(f"Invalid if_busy {if_busy!r}; expected 'queue' or 'fail'")
+    if timeout_sec is not None:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("timeout_sec must be a finite positive number of seconds")
+    if policy not in ("fit", "fast"):
+        raise ValueError(f"Invalid placement policy {policy!r}; expected 'fit' or 'fast'")
+
+    cfg_path = resolve_config_path(config)
+    common_kwargs = {
+        "repo": repo,
+        "workspace": workspace,
+        "remote_dir": remote_dir,
+        "argv": argv,
+        "shell": shell,
+        "no_sync": no_sync,
+        "no_project": no_project,
+        "session": session,
+        "wait": wait,
+        "follow": follow,
+        "gpus": gpus,
+        "no_gpu": no_gpu,
+        "paths": list(paths),
+        "env_vars": env_vars or {},
+        "tail_bytes": tail_bytes,
+        "raw_log": raw_log,
+        "max_untracked_mib": max_untracked_mib,
+        "emit_banner": emit_banner,
+        "timeout_sec": float(timeout_sec) if timeout_sec is not None else None,
+    }
+
+    if not auto_host:
+        if require is not None or prefer_hosts or policy != "fit":
+            raise ValueError("Placement options (require/prefer_hosts/policy) require auto_host=True (--auto) or `doctor --all`")
+        effective_if_busy = if_busy or "queue"
+        return _exec_on_host(
+            cfg_path,
+            cli_host=host,
+            run_id=run_id,
+            effective_if_busy=effective_if_busy,
+            confirm_lock_fast=False,
+            **common_kwargs,
+        )
+
+    if host:
+        raise ValueError("Cannot combine auto_host (--auto) with explicit host")
+    if run_id:
+        raise ValueError("Cannot combine auto_host (--auto) with explicit run_id; pass explicit --host for idempotent retries")
+    if gpus is not None and no_gpu:
+        raise ValueError("Cannot combine gpus with no_gpu")
+
+    effective_if_busy = if_busy or "fail"
+    req_norm = placement.normalize_requirements(require)
+    fleet = _doctor_all_hosts(
+        cfg_path,
+        repo=None if no_project else repo,
+        workspace="" if no_project else workspace,
+        paths=list(paths),
+        check_cmds=req_norm["cmds"],
+        check_paths=req_norm["paths"],
+    )
+    if no_gpu:
+        want_gpu = False
+    elif gpus or req_norm["min_vram_gib"] is not None:
+        want_gpu = True
+    else:
+        want_gpu = any(bool(h.get("bound_gpus")) for h in fleet["hosts"])
+
+    plan = placement.evaluate_fleet(
+        fleet,
+        require=req_norm,
+        want_gpu=want_gpu,
+        requested_gpus=gpus,
+        policy=policy,
+        prefer_hosts=prefer_hosts,
+        checking_sync=(not no_sync and not no_project),
+        workspace_id=fleet.get("workspace_id", "") if not no_project else "",
+    )
+
+    attempted_busy: list[str] = []
+    for cand in plan["idle_candidates"]:
+        res = _exec_on_host(
+            cfg_path,
+            cli_host=cand,
+            run_id="",
+            effective_if_busy="fail",
+            confirm_lock_fast=(wait == 0 and not follow),
+            **common_kwargs,
+        )
+        if res.get("status") == "busy":
+            attempted_busy.append(cand)
+            continue
+        res["placement"] = {
+            "auto_host": True,
+            "selected_host": cand,
+            "policy": policy,
+            "attempted_busy": attempted_busy,
+            "rejected": plan["rejected"],
+            "warnings": plan["warnings"],
+        }
+        return res
+
+    if effective_if_busy == "queue" and plan["busy_candidates"]:
+        chosen = plan["busy_candidates"][0]["host"]
+        res = _exec_on_host(
+            cfg_path,
+            cli_host=chosen,
+            run_id="",
+            effective_if_busy="queue",
+            confirm_lock_fast=False,
+            **common_kwargs,
+        )
+        res["placement"] = {
+            "auto_host": True,
+            "selected_host": chosen,
+            "queued_on_busy": True,
+            "policy": policy,
+            "attempted_busy": attempted_busy,
+            "rejected": plan["rejected"],
+            "warnings": plan["warnings"],
+        }
+        return res
+
+    return {
+        "status": "busy",
+        "submitted": False,
+        "detached": False,
+        "reason": "no_idle_admissible_host",
+        "attempted_busy": attempted_busy,
+        "placement": plan,
+        "_exec_failed": True,
+    }
+
+
+def _select_host_for_run_op(
+    config_path: Path,
+    host: str | None,
+    repo: str | Path | None = None,
+    *,
+    run_id: str | None = None,
+) -> tuple[dict, dict | None]:
+    if host is None and run_id:
+        _, catalog_hosts = load_hosts_config(config_path)
+        inferred = _lookup_run_host(run_id, config_path, catalog_hosts)
+        if inferred is not None:
+            host = inferred
     if repo is not None:
         resolved = resolve_effective_config(config_path, repo_dir=Path(repo), cli_host=host)
         return resolved["host"], resolved
@@ -1362,8 +1807,8 @@ def op_status(
         if not until_done:
             raise ValueError("--retry-window requires --until-done")
     cfg_path = resolve_config_path(config)
-    host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
     if not run_id:
+        host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
         if follow or until_done or wait or offset is not None or tail_bytes != 8192 or raw_log:
             raise ValueError("Waiting and log options require a run_id")
         if limit < 1:
@@ -1376,6 +1821,7 @@ def op_status(
     rid = identifier(run_id, "run_id")
     if project or limit != 20:
         raise ValueError("--project and --limit are for listing runs without a run_id")
+    host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     if until_done:
         if follow or wait:
             raise ValueError("--until-done cannot be combined with --follow or --wait")
@@ -1409,12 +1855,13 @@ def op_cancel(
     if isinstance(grace_sec, bool) or not isinstance(grace_sec, (int, float)) or not math.isfinite(grace_sec) or not (0.0 <= grace_sec <= 60.0):
         raise ValueError("--grace-sec must be a finite number between 0 and 60")
     cfg_path = resolve_config_path(config)
-    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
+    rid = identifier(run_id, "run_id")
+    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     grace_val = float(grace_sec)
     return ssh_call(
         host_cfg,
         "cancel",
-        {"run_id": identifier(run_id, "run_id"), "grace_sec": grace_val},
+        {"run_id": rid, "grace_sec": grace_val},
         timeout=max(60.0, grace_val + 30.0),
     )
 
@@ -1460,10 +1907,11 @@ def op_pull(
             paths_only=paths_only,
             force=force,
         )
-    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
+    rid = identifier(run_id, "run_id")
+    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     return pull_run_files(
         host_cfg,
-        identifier(run_id, "run_id"),
+        rid,
         Path(destination),
         max_file_mib=max_file_mib,
         artifacts=list(artifacts),

@@ -20,19 +20,23 @@ Run CPU or multi-GPU commands on isolated remote Linux/WSL2 hosts (zero remote i
 - Never mutate `hosts.toml` (`remote_host_upsert`), XDG bindings (`remote_bind`/`remote_unbind`), `.remote-run.toml`, or `~/.ssh/config` without explicit user approval, and never pass secrets via tool params.
 - If `remote_hosts` shows `configured: false`, run `remote_host_probe` and propose `hosts.toml`. If you build a durable remote venv, propose a `remote_bind` update.
 
-## Host Placement & Multi-Host Affinity
+## Host Placement & Shared Compute Pool
 
-1. **Observe fleet via `remote_doctor` (do NOT spawn `remote_exec` resource probes)**:
+1. **Observe fleet via `remote_doctor` (never spawn ad-hoc `remote_exec` resource probes)**:
    - Always pass explicit absolute `repo` on project-scoped MCP calls.
-   - Call `remote_doctor(repo=<abs_path>, all_hosts=true)` before first GPU placement, switching hosts, sizing batches, or user-requested multi-host use (use `remote_config` for `path_layers`, `bound_hosts`, and sync/pull policy).
-   - **Never** launch ad-hoc `remote_exec("free -h && nproc")` just to read CPU/RAM/Swap/GPU/active counts — `remote_doctor` already reports `cpu_count` (unaffected by `OMP_NUM_THREADS`), `ram_available_gib`, `swap_total_gib`/`swap_used_gib`, `active_run_details` (including `child_procs`, `same_project`, `waiting_for_lock`, `blocked_by_runs`), `host_note`, and `binding_note`. (Use `remote_host_probe` only when inspecting a separate non-root mount.)
+   - Call `remote_doctor(repo=<abs_path>, all_hosts=true)` before GPU placement, switching hosts, or sizing batches (add `check_paths` / `require` to verify data & resource readiness in the same read-only call; use `remote_config` for `path_layers`, `bound_hosts`, and sync/pull policy).
+   - `remote_doctor` already reports `cpu_count`, `ram_available_gib`, `swap_*`, `is_wsl2`, `workspace_state`, `gpu_idle` / `idle_gpu_count` / `lock_free` (including external `flock` holds and startup-grace runs), `active_run_details`, `host_note`, and `binding_note`.
    - An `unreachable`/`config_error` host or `active_runs_truncated: true` cannot prove the fleet is idle.
-2. **Project-wide single-GPU-host affinity (default)**:
-   - Keep one project's active GPU work on **one** suitable host: prefer a suitable bound host already running `same_project: true` jobs, and route lighter GPU work to smaller idle bound hosts instead of crowding the largest card.
-   - *"You can use both machines"* grants fleet access across sessions/projects, **not** unsolicited dual-host fan-out for one project. Use two GPU hosts concurrently for one project **only** when the user explicitly asks for independent per-host jobs across hosts and complete fleet observation shows no competing demand. Avoid ambiguous *"dual-host parallel / 双机并行"* phrasing that sounds like distributed TP/DDP training — state *"independent per-host jobs (no shared FS or cross-host training comms)"*.
-   - Pass `no_gpu: true` (`--no-gpu`) for pure CPU work on GPU-bound repos. Invoke prebuilt binaries from `environment.note`/`path_layers` directly instead of downloading duplicate environments.
-3. **Queued GPU locks**:
-   - When `queued` + `waiting_for_lock: true`, check `blocked_by_details`/`blocked_by_runs` and `doctor --all`. Keep waiting if blocked by `same_project: true` or if moving splits one project across GPU hosts; cancel and move only when blocked by a foreign project and VRAM/checkpoints permit.
+2. **Project-agnostic shared compute pool (not project-fenced)**:
+   - Projects isolate workspaces, shared data, and audit trails — **never** machines. Route any job to any healthy bound host satisfying compute, environment, and data prerequisites, regardless of project. Cross-project red line: never preempt or cancel another project's GPU lock.
+   - **Four universal task classes**:
+     1. *Portable (default)*: pick any idle admissible host; when multiple GPU hosts are idle, pack smaller/longer GPU jobs onto smaller sufficient GPUs (`policy="fit"`) so larger GPUs remain open, and spill over freely when smaller GPUs are busy. Always pass `no_gpu: true` (`--no-gpu`) for pure CPU jobs on GPU-bound repos.
+     2. *Homogeneous comparison cohort* (benchmarks/ablations requiring identical hardware/numerics): anchor on the first run's explicit `host`, pass explicit `host` for all remaining runs in the cohort, and record hardware metadata inside job outputs.
+     3. *Independent parallel fan-out*: independent jobs (including across linked worktrees of one repo) may run concurrently on separate idle hosts — describe them explicitly as *independent per-host jobs (no shared FS or cross-host training comms)*.
+     4. *Data-local / hardware-pinned*: specify explicit `host` or `check_paths`/`require.paths`; stage missing data explicitly with `remote_push`/`remote_transfer` instead of assuming shared disks.
+3. **Non-blocking admission & unattended guardrails**:
+   - Prefer `if_busy: "fail"` when probing or dispatching so contention returns `status="busy"` instead of silently queueing behind long foreign runs; opt into `auto_host: true` (`--auto`) only for portable jobs without explicit `run_id` retries (`auto_host` hard-stops without fallback if a submit times out unconfirmed).
+   - Set `timeout_sec` (`--timeout`) on unattended runs so hung processes exit via `SIGTERM -> SIGKILL` and release GPU locks automatically. If queued (`waiting_for_lock: true`), inspect `blocked_by_details` and cancel/move only when blocked by a non-cohort run and data/VRAM permit.
 
 ## Execute, Monitor, Push, Transfer & Pull
 
@@ -41,7 +45,7 @@ Run CPU or multi-GPU commands on isolated remote Linux/WSL2 hosts (zero remote i
 - **Push & Cross-host transfer** (`remote_push`, `remote_transfer`):
   - Use `remote_push` to upload local gitignored/external data files or bundles to `shared/` (default) or an existing workspace (`dry_run: true` first for external or large paths).
   - Use `remote_transfer` to stream explicit project `paths` between configured hosts via local relay (`scope: "workspace"|"shared"`, SHA-256 verified, safe `overwrite=false` even during non-colliding active runs) instead of hand-crafting `ssh -A` + `rsync` commands. Prefer CLI `remote-run push` / `remote-run transfer` for multi-GB transfers to avoid MCP timeouts.
-- **Monitor, cancel & pull**: pass the receipt's `host` to `remote_status`/`remote_cancel`/`remote_pull`. In MCP `remote_status`, pass `offset` with backoff and `wait` 30–90s. For long CLI waits, keep **at most one** `--until-done` watcher per `run_id` (uses exponential backoff across transient SSH drops, configurable with `--retry-window`; on a `"still running"` notification, inspect progress via `remote_status(wait=0)` and let or replace the existing watcher — never stack duplicate `--until-done` jobs) and **omit `--offset` on `--until-done`** so completion returns the final tail (`--tail-bytes`, avoid `| tail`). Pass `grace_sec` (`--grace-sec`, up to 60s) on `remote_cancel` when stopping jobs with `SIGTERM` checkpoint handlers. Pull small outputs once via `remote_pull` (use `shared_paths=[...]` with or without `run_id` to pull `$REMOTE_RUN_SHARED` directly instead of copying via `$REMOTE_RUN_ARTIFACTS`; use CLI for huge dirs). Restart long-lived MCP clients after upgrades.
+- **Monitor, cancel & pull**: pass the receipt's `host` (or rely on `repo`/local run-index fallback for recent runs) to `remote_status`/`remote_cancel`/`remote_pull`. In MCP `remote_status`, pass `offset` with backoff and `wait` 30–90s. For long CLI waits, keep **at most one** `--until-done` watcher per `run_id` (uses exponential backoff across transient SSH drops, configurable with `--retry-window`; on a `"still running"` notification, inspect progress via `remote_status(wait=0)` and let or replace the existing watcher — never stack duplicate `--until-done` jobs) and **omit `--offset` on `--until-done`** so completion returns the final tail (`--tail-bytes`, avoid `| tail`). Pass `grace_sec` (`--grace-sec`, up to 60s) on `remote_cancel` when stopping jobs with `SIGTERM` checkpoint handlers. Pull small outputs once via `remote_pull` (use `shared_paths=[...]` with or without `run_id` to pull `$REMOTE_RUN_SHARED` directly instead of copying via `$REMOTE_RUN_ARTIFACTS`; use CLI for huge dirs). Restart long-lived MCP clients after upgrades.
 
 ## References
 

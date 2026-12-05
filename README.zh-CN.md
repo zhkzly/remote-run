@@ -10,10 +10,10 @@
 
 ## 核心架构（4 个正交组件 + 统一交互层）
 
-1. **组件 1 · 连接与通道（`remote_run_local/transport.py`）**：OpenSSH ControlMaster 复用、按需投递唯一独立 `remote_worker.py`（仅 stdlib）、帧式 RPC、SSH 255 缺失 `SSH_AUTH_SOCK` 客户端诊断。
+1. **组件 1 · 连接与通道（`remote_run_local/transport.py`）**：OpenSSH ControlMaster 复用（只读超时主动驱逐半开连接）、按需投递并在已初始化节点按内容哈希缓存唯一 `remote_worker.py`（纯 stdlib）、帧式 RPC、SSH 255 缺失 `SSH_AUTH_SOCK` 客户端诊断。
 2. **组件 2 · 空间与数据流（`remote_run_local/transfer.py`）**：远端 4 级目录隔离（`<root>/projects/<project>/workspaces/<ws>` 与同级 `shared/` / `runs/<id>`）、无语言黑名单的单一 `sync` 清单、未跟踪体积预算、受控 `push`（本地非 Git/外部数据包上传到 `shared/` 或工作区）、经本机流式校验中转的跨主机 `transfer`（`ForwardAgent=no`）、归属校验幽灵清理与去后缀化的原子 `pull`（支持直拉 `$REMOTE_RUN_SHARED`）。
-3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env`（项目态自动注入 `$REMOTE_RUN_SHARED`）、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 流式 `--follow` + 可选 `--session`、UTF-8 码点对齐日志分页、只读机器探测（`host probe` 含登录用户与候选 `root` 可写性检查）与精简只读 `doctor`（过滤健康系统 `ssh_base`，返回 `resources` 实时 CPU/loadavg/可用内存/Swap/磁盘/活跃任务数、`child_procs` 子进程计数及兼容 WSL2 的显存/利用率/持锁信息）。
-4. **组件 4 · 可选资源切面**：主机不配 `[gpu]` 即纯 CPU 无锁并发；声明 `[gpu]` 时默认仍不占卡（清空 `CUDA_VISIBLE_DEVICES`），通过绑定或 `--gpus 0,1` 按 NVIDIA UUID 排序防死锁加锁并透明回报排队状态；配合按主机分槽的 XDG 绑定，同一项目可并存多台孤立主机（如 12GB 轻任务机与 24GB 重任务机）。
+3. **组件 3 · 执行与环境（`remote_worker.py`）**：纯 `PATH` + 字面量 `env`（项目态自动注入 `$REMOTE_RUN_SHARED`）、严格互斥的 `argv` / `shell`、`tmux` 后台保活 + 可选 `--timeout` 超时护栏 + `--session`（GPU 锁优先于 session 锁不相互阻塞）、UTF-8 日志切片、本地无状态 `run-index.jsonl` 速查提示、只读 `host probe` 与增强只读 `doctor`（含 `is_wsl2`、`workspace_state`、真 `flock` 非阻塞探测与 `check_paths` 数据就绪检查）。
+4. **组件 4 · 算力池准入与可选路由（`remote_run_local/placement.py`）**：去项目化算力池，主机不配 `[gpu]` 即纯 CPU 无锁并发（GPU 机上 `--no-gpu` 子进程自动抬高 `oom_score_adj` 礼让 GPU 训练）；按 NVIDIA UUID 排序防死锁 `flock`，支持 `--if-busy fail` 非阻塞抢锁、只读 `--all` 排位及可选 `--auto --policy fit|fast`（未确认提交超时严格硬停绝不重投）。
 
 ---
 
@@ -36,11 +36,12 @@
 > **Agent 引导配置（推荐）**：只需自己配好本机 `~/.ssh/config`，接上 MCP 和 Skill 后即可直接让 Claude Code / Codex / `agy` 执行只读探测（`remote_host_probe`），输出精简“拍板卡”由你确认后再自动写入配置（详见 [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md)）。也支持直接用 CLI 配置：
 
 ```bash
-# 1. 克隆并链接 CLI 与 MCP 启动器
+# 1. 克隆并安装/链接 CLI 与 MCP 启动器
 git clone <repository-url> ~/remote-run
 mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
 ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
+# 或通过 pyproject.toml 安装：uv tool install ~/remote-run
 
 # 2. 只读探测远端机器（OS/WSL2、登录用户、CPU/内存、磁盘与候选 root 可写性、GPU）并写入 hosts.toml（也可用 remote-run init）
 remote-run host probe linux-builder --pretty

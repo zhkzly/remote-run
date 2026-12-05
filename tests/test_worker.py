@@ -2064,6 +2064,232 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertGreaterEqual(len(doc_to["active_run_details"]), 1)
             self.assertEqual(mcmd.call_count, 1)
 
+    def test_pool_primitives_timeout_oom_lock_order_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "remote_root"
+            bin_dir = base / "bin"
+            bin_dir.mkdir(parents=True)
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+            make_exec(
+                bin_dir / "nvidia-smi",
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  --query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu*)\n"
+                "    echo \"0, GPU-0, Fake RTX, 12288 MiB, 100 MiB, 11800 MiB, 0 %\" ;;\n"
+                "  *) echo \"0, GPU-0, Fake RTX, 12288 MiB\" ;;\n"
+                "esac\n",
+            )
+            trusted = rw.build_trusted_host_path(os.environ.get("PATH", ""), [str(bin_dir)])
+
+            # 1. Worker cache must NOT create an uninitialized root, then caches/prunes cleanly on ready root.
+            rw._maybe_populate_worker_cache(root, "# worker v0")
+            self.assertFalse(root.exists())
+            rw.ensure_root_owned(root)
+            for i in range(4):
+                rw._maybe_populate_worker_cache(root, f"# worker body {i}\n")
+                time.sleep(0.01)
+            cached_files = sorted((root / "cache").glob("worker-*.py"))
+            self.assertEqual(len(cached_files), 3)
+            self.assertEqual(cached_files[0].stat().st_mode & 0o777, 0o600)
+
+            # 2. _probe_gpu_lock_held + check_paths + starting_runs + lock_free in doctor.
+            locks_dir = root / "locks"
+            self.assertFalse(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+            self.assertFalse(locks_dir.exists())  # strictly read-only
+
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            sdir = root / "projects" / "demo" / "shared"
+            (wdir / "ckpt").mkdir(parents=True)
+            (sdir / "data").mkdir(parents=True)
+            (sdir / "data" / "train.bin").write_text("x\n")
+            (sdir / "empty_dir").mkdir()
+            (base / "secret_dir").mkdir()
+            (base / "secret_dir" / "ok.txt").write_text("s\n")
+            rw.write_json(wdir / rw.WORKSPACE_MARKER, {
+                "schema_version": rw.SCHEMA_VERSION, "project_id": "demo", "workspace_id": "default", "managed": True,
+            })
+
+            doc_idle = rw.control({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "doctor",
+                "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0]}},
+                "workdir": str(wdir),
+                "shared_dir": str(sdir),
+                "project_id": "demo",
+                "path_layers": [],
+                "check_cmds": [],
+                "check_paths": [
+                    "shared:data",
+                    "shared:empty_dir",
+                    {"input": "env:SECRET_DATA/ok.txt", "resolved": str(base / "secret_dir" / "ok.txt")},
+                    {"input": "env:MISSING_VAR", "error": "env_unset:MISSING_VAR"},
+                ],
+            })
+            self.assertEqual(doc_idle["status"], "checks_failed")
+            self.assertEqual(sorted(doc_idle["missing_paths"]), ["env:MISSING_VAR", "shared:empty_dir"])
+            self.assertIn("is_wsl2", doc_idle["resources"])
+            self.assertEqual(doc_idle["gpu"]["idle_gpu_count"], 1)
+            self.assertTrue(doc_idle["gpu"]["gpu_idle"])
+            self.assertTrue(doc_idle["gpu"]["observed"][0]["lock_free"])
+            self.assertNotIn("secret_dir", json.dumps(doc_idle))
+
+            # Hold external lock from a forked child so flock(LOCK_EX | LOCK_NB) fails cleanly.
+            locks_dir.mkdir(parents=True, exist_ok=True)
+            ext_lock = locks_dir / "gpu-GPU-0.lock"
+            ext_proc = subprocess.Popen([
+                sys.executable, "-c",
+                f"import fcntl,os,time; fd=os.open({str(ext_lock)!r},os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(20)",
+            ], stdout=subprocess.PIPE, text=True)
+            try:
+                assert ext_proc.stdout is not None and ext_proc.stdout.readline().strip() == "locked"
+                self.assertTrue(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+                doc_ext = rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "doctor",
+                    "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0]}},
+                    "path_layers": [],
+                    "check_cmds": [],
+                })
+                obs0 = doc_ext["gpu"]["observed"][0]
+                self.assertTrue(obs0["locked_externally"])
+                self.assertFalse(obs0["lock_free"])
+                self.assertEqual(doc_ext["gpu"]["idle_gpu_count"], 0)
+                self.assertFalse(doc_ext["gpu"]["gpu_idle"])
+
+                # check_gpu_locks sees external busy lock without mutating runs/.
+                chk = rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "check_gpu_locks",
+                    "host": {"name": "box", "root": str(root), "path": [str(bin_dir)], "gpu": {"devices": [0]}},
+                    "gpus": [0],
+                })
+                self.assertTrue(chk["busy"])
+                self.assertEqual(chk["busy_gpus"], [0])
+                self.assertTrue(chk["locked_externally"])
+
+                # 3. worker(if_busy="fail") fails immediately with status="busy" instead of blocking.
+                j_busy = root / "runs" / "run-busy-fail"
+                (j_busy / "artifacts").mkdir(parents=True)
+                rw.write_json(j_busy / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_busy.name})
+                rw.write_json(j_busy / "request.json", {
+                    "host": "box", "gpu_managed": True, "gpus": [0], "gpu_uuids": ["GPU-0"],
+                    "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir), "if_busy": "fail",
+                    "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                    "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                    "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                    "effective_path": trusted, "trusted_path": trusted, "argv": ["true"], "shell": "",
+                })
+                rw.write_json(j_busy / "state.json", {
+                    "run_id": j_busy.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+                })
+                t0 = time.monotonic()
+                rw.worker(root, j_busy)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                st_busy = rw.state_of(j_busy, root, trusted)
+                self.assertEqual(st_busy["status"], "busy")
+                self.assertTrue(st_busy["locked_externally"])
+
+                # 4. Lock ordering: queued GPU job in session 's1' MUST NOT block CPU job in same session 's1'!
+                j_gpu_sess = root / "runs" / "run-gpu-sess"
+                (j_gpu_sess / "artifacts").mkdir(parents=True)
+                rw.write_json(j_gpu_sess / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_gpu_sess.name})
+                rw.write_json(j_gpu_sess / "request.json", {
+                    "host": "box", "gpu_managed": True, "gpus": [0], "gpu_uuids": ["GPU-0"],
+                    "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir),
+                    "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                    "project_id": "demo", "workspace_id": "default", "session": "s1",
+                    "session_key": rw.session_key_for(str(wdir), "s1"),
+                    "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                    "effective_path": trusted, "trusted_path": trusted, "argv": ["true"], "shell": "",
+                })
+                rw.write_json(j_gpu_sess / "state.json", {
+                    "run_id": j_gpu_sess.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+                })
+                gpu_worker_proc = subprocess.Popen(
+                    [sys.executable, "-B", rw.__file__, "_worker", str(root), str(j_gpu_sess)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    # Wait until gpu worker sets waiting_for_lock=True
+                    wait_d = time.monotonic() + 5.0
+                    while time.monotonic() < wait_d:
+                        if rw.read_json(j_gpu_sess / "state.json").get("waiting_for_lock"):
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(rw.read_json(j_gpu_sess / "state.json").get("waiting_for_lock"))
+
+                    # CPU job using SAME session s1 finishes immediately!
+                    j_cpu_sess = root / "runs" / "run-cpu-sess"
+                    (j_cpu_sess / "artifacts").mkdir(parents=True)
+                    rw.write_json(j_cpu_sess / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_cpu_sess.name})
+                    rw.write_json(j_cpu_sess / "request.json", {
+                        "host": "box", "gpu_managed": True, "gpus": [], "gpu_uuids": [], "gpu_lock_keys": [],
+                        "locks_dir": str(locks_dir), "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                        "project_id": "demo", "workspace_id": "default", "session": "s1",
+                        "session_key": rw.session_key_for(str(wdir), "s1"),
+                        "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                        "effective_path": trusted, "trusted_path": trusted,
+                        "argv": [sys.executable, "-c", "print(open('/proc/self/oom_score_adj').read().strip())"],
+                        "shell": "",
+                    })
+                    rw.write_json(j_cpu_sess / "state.json", {
+                        "run_id": j_cpu_sess.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+                    })
+                    rw.worker(root, j_cpu_sess)
+                    st_cpu = rw.state_of(j_cpu_sess, root, trusted)
+                    self.assertEqual(st_cpu["status"], "completed")
+                    # On Linux, CPU child on GPU-managed host has oom_score_adj >= 500 while parent stays lower.
+                    if sys.platform.startswith("linux") and (j_cpu_sess / "run.log").exists():
+                        oom_child = int((j_cpu_sess / "run.log").read_text().strip().splitlines()[-1])
+                        self.assertGreaterEqual(oom_child, 500)
+                finally:
+                    rw.write_json(j_gpu_sess / "cancel.request", {"requested_at": rw.now()})
+                    gpu_worker_proc.terminate()
+                    gpu_worker_proc.wait(timeout=5)
+            finally:
+                if ext_proc.stdout is not None:
+                    ext_proc.stdout.close()
+                ext_proc.kill()
+                ext_proc.wait(timeout=5)
+
+            # 5. worker(timeout_sec=0.25) enforces timeout cleanly and releases GPU lock.
+            j_to = root / "runs" / "run-timeout-1"
+            (j_to / "artifacts").mkdir(parents=True)
+            rw.write_json(j_to / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_to.name})
+            rw.write_json(j_to / "request.json", {
+                "host": "box", "gpu_managed": True, "gpus": [0], "gpu_uuids": ["GPU-0"],
+                "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir), "timeout_sec": 0.25,
+                "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                "project_id": "demo", "workspace_id": "default", "session": "", "session_key": "",
+                "config_env": {}, "invocation_env": {}, "ssh_base_env": {"PATH": trusted},
+                "effective_path": trusted, "trusted_path": trusted,
+                "argv": [sys.executable, "-c", "import time; time.sleep(20)"], "shell": "",
+            })
+            rw.write_json(j_to / "state.json", {
+                "run_id": j_to.name, "status": "queued", "waiting_for_lock": False, "submitted_at": rw.now(),
+            })
+            rw.worker(root, j_to)
+            st_to = rw.state_of(j_to, root, trusted)
+            self.assertEqual(st_to["status"], "timed_out")
+            self.assertIn("timed out", st_to["error"])
+            self.assertFalse(rw._probe_gpu_lock_held(locks_dir, "gpu-GPU-0"))
+
+            # 6. Queued startup-grace run beyond 5s (<120s) stays visible in starting_runs via tmux has-session.
+            j_boot = root / "runs" / "run-boot-slow"
+            (j_boot / "artifacts").mkdir(parents=True)
+            rw.write_json(j_boot / "request.json", {
+                "host": "box", "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(locks_dir), "gpus": [0],
+            })
+            rw.write_json(j_boot / "state.json", {
+                "run_id": j_boot.name, "status": "queued", "waiting_for_lock": False,
+                "submitted_at": (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat(),
+            })
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
+                scan_boot = rw._scan_live_runs(root, locks_dir, trusted_path=trusted)
+            self.assertEqual(scan_boot["starting_by_lock"], {"gpu-GPU-0": [j_boot.name]})
+
 
 if __name__ == "__main__":
     unittest.main()

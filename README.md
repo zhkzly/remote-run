@@ -53,13 +53,16 @@ Keep your editor, AI agents, and credentials on your laptop. Ship a single stdli
 - **Laptop**: Linux or macOS, Python 3.11+, `ssh`, `rsync` (Git for repo identity and ignore rules).
 - **Remote Linux host**: Python 3.11+ (worker infrastructure), `bash`, `tmux`, `rsync`, working batch-mode SSH auth (`ssh -o BatchMode=yes <target> true`). No `sudo`, no remote package install, no remote AI setup.
 
-### 1. Clone and link CLI & MCP launchers
+### 1. Install or link CLI & MCP launchers
 
 ```bash
 git clone <repository-url> ~/remote-run
+# Option A: symlinks directly from checkout
 mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
 ln -sf ~/remote-run/bin/remote-run-mcp ~/.local/bin/remote-run-mcp
+# Option B: PEP 621 / uv tool install (pyproject.toml included, zero third-party deps)
+# uv tool install ~/remote-run
 ```
 
 ### 2. Configure `~/.config/remote-run/hosts.toml` (Machines Only)
@@ -151,6 +154,7 @@ remote-run exec --follow -- go test ./...
 remote-run exec --follow -- node --test
 remote-run exec --follow -- cmake --build build
 remote-run exec --host gpu-workstation --gpus 0,1 --wait 15 -- python -u train.py  # on a GPU-configured host
+remote-run exec --auto --if-busy fail --timeout 3600 -- python -u train.py          # opt-in pool placement + guardrails
 remote-run exec --no-gpu -- pytest -q                                             # pure CPU on GPU-bound repo
 remote-run push ./dataset.tar.gz datasets/v1.tar.gz                               # push data to $REMOTE_RUN_SHARED
 remote-run transfer --from-host gpu-a --to-host gpu-b --path outputs/fold_0       # SHA-256 verified cross-host relay

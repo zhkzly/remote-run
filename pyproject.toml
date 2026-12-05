@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remote-run"
+version = "2.0.0"
+description = "Language-universal, zero-remote-install SSH compute offload, safe sync, and GPU resource fabric for local coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+remote-run = "remote_run:main"
+remote-run-mcp = "remote_run_mcp:main"
+
+[tool.setuptools]
+py-modules = ["remote_run", "remote_run_mcp", "remote_worker"]
+packages = ["remote_run_local"]
