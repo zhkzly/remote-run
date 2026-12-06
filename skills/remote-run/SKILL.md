@@ -32,10 +32,10 @@ Run CPU or GPU commands on isolated remote Linux/WSL2 hosts (zero remote install
 
 ## Execute, Consistency, Push, Transfer & Pull
 
-- **Execute (`remote_exec` / `remote-run exec`)**: Pass `argv` (`["cargo", "test"]`, `["node", "--test"]`, `["pytest"]`) xor bash `shell`. Ad-hoc host commands omit `repo` with `no_sync=true` (CLI: `--no-project --no-sync`).
+- **Execute (`remote_exec` / `remote-run exec`)**: Pass `argv` (`["cargo", "test"]`, `["node", "--test"]`, `["pytest"]`) xor bash `shell`. For quick probes in a synced workspace use `no_sync=true` (`gpus=[0], if_busy="fail"` for GPU) rather than raw `ssh`. Ad-hoc host commands omit `repo` with `no_sync=true` (CLI: `--no-project --no-sync`).
 - **Multi-host consistency**: Freeze/commit code before fanning out across hosts and verify matching `git_commit` + `sync_manifest_sha256` in receipts. Isolate concurrent runs via linked worktrees or `--workspace <name>` sharing immutable datasets in `$REMOTE_RUN_SHARED`. Write per-shard outputs under `$REMOTE_RUN_ARTIFACTS/<shard>/` (never append concurrently to one shared file) and pull small metrics/manifests before large binaries.
 - **Push & Relay (`remote_push`, `remote_transfer`)**: Use `remote_push` for gitignored/external data to `shared/` or an existing `workspace` (`dry_run=true` first). Use `remote_transfer` for SHA-256 host-to-host project copies (`scope="workspace"|"shared"`). Prefer CLI (`remote-run push` / `transfer` / huge `pull`) for multi-GB data, or LAN object storage/NAS directly between compute hosts.
-- **Monitor, Cancel & Pull**: Infer or pass `host` (`run-index.jsonl` / `repo`) on `remote_status` / `remote_cancel` / `remote_pull`. In MCP `remote_status`, page with `offset` and `wait <= 90`; in CLI, keep **one** `--until-done` watcher per `run_id` without `--offset`. Pass `grace_sec` (<= 60s) on `remote_cancel`; pull atomically once via `remote_pull` (or `--shared-path` without `run_id`).
+- **Monitor, Cancel & Pull**: Infer or pass `host` (`run-index.jsonl` / `repo`) on `remote_status` / `remote_cancel` / `remote_pull`. Use `log_grep` / `log_exclude` (`--grep` / `--exclude`) on `remote_status` when repetitive warnings crowd the log tail; page raw logs with `offset` (`wait <= 90` over MCP). In CLI, keep **one** `--until-done` watcher per `run_id` without `--offset` (its stdout stays silent until exit — check `remote_status` on timer wakeups). Pass `grace_sec` (<= 60s) on `remote_cancel`; pull atomically once via `remote_pull` (or `--shared-path` without `run_id`).
 
 ## References
 

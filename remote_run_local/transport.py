@@ -25,7 +25,7 @@ SSH_BASE = [
     "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
     "-o", "ConnectionAttempts=1", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
     "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
-    "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
 ]
 
 
@@ -110,7 +110,7 @@ def evict_ssh_control(host: dict) -> bool:
         argv.extend(["-p", str(int(host["port"]))])
     argv.extend(["-O", "exit", target])
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=3, check=False)
+        proc = subprocess.run(argv, capture_output=True, timeout=2, check=False)
         return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -180,6 +180,15 @@ def run_local(
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=2)
                 raise
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2)
             completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
     else:
         lease()
@@ -330,8 +339,9 @@ def ssh_call(
     *,
     lease=None,
     read_only_transport: bool = False,
+    control_mode: str | None = None,
 ) -> dict:
-    ctl_mode = "reuse" if read_only_transport else "auto"
+    ctl_mode = control_mode if control_mode is not None else ("reuse" if read_only_transport else "auto")
     cache_enabled = os.environ.get("REMOTE_RUN_WORKER_CACHE", "1") != "0"
     use_cache = cache_enabled and action != "probe_init" and bool(host.get("root"))
     if use_cache:

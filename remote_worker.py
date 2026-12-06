@@ -383,6 +383,19 @@ def _trailing_incomplete_utf8_len(data: bytes) -> int:
     return 0
 
 
+def _compile_log_filter(pattern: object, label: str) -> re.Pattern[str] | None:
+    if not pattern:
+        return None
+    if not isinstance(pattern, str):
+        raise ValueError(f"{label} must be a string")
+    if len(pattern) > 256:
+        raise ValueError(f"{label} exceeds 256 characters")
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid {label} regex {pattern!r}: {exc}") from exc
+
+
 def read_log_slice(
     log_path: Path,
     *,
@@ -391,15 +404,28 @@ def read_log_slice(
     raw_log: bool = False,
     binary: bool = False,
     active: bool = False,
+    log_grep: str = "",
+    log_exclude: str = "",
 ) -> dict:
     if tail_bytes < 0:
         raise ValueError("--tail-bytes must be non-negative")
     if offset is not None and offset < 0:
         raise ValueError("--offset must be non-negative")
+    grep_re = _compile_log_filter(log_grep, "log_grep")
+    excl_re = _compile_log_filter(log_exclude, "log_exclude")
+    has_filter = grep_re is not None or excl_re is not None
+    if has_filter:
+        if raw_log or binary:
+            raise ValueError("log_grep/log_exclude cannot be combined with raw_log or binary mode")
+        if offset is not None:
+            raise ValueError("log_grep/log_exclude cannot be combined with offset")
     try:
         fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         result: dict = {"total_bytes": 0, "offset": 0, "next_offset": 0, "truncated": False}
+        if has_filter:
+            result.update(text="", filtered=True, matched_lines=0, scanned_bytes=0)
+            return result
         if not binary:
             result["text"] = ""
         if raw_log or binary:
@@ -410,6 +436,64 @@ def read_log_slice(
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Run log is not a regular file: {log_path}")
         size = info.st_size
+        if has_filter:
+            max_scan = max(tail_bytes * 64, 4 * 1024 * 1024)
+            scan_start = max(0, size - max_scan) if size > max_scan else 0
+            f.seek(scan_start)
+            raw_chunk = f.read()
+            if scan_start > 0:
+                skip = 0
+                while skip < min(3, len(raw_chunk)) and (0x80 <= raw_chunk[skip] <= 0xBF):
+                    skip += 1
+                if skip:
+                    scan_start += skip
+                    raw_chunk = raw_chunk[skip:]
+                nl = raw_chunk.find(b"\n")
+                if nl != -1 and nl + 1 < len(raw_chunk):
+                    scan_start += nl + 1
+                    raw_chunk = raw_chunk[nl + 1:]
+            scanned_bytes = len(raw_chunk)
+            decoded = fold_cr(raw_chunk.decode("utf-8", errors="replace"))
+            matched: list[str] = []
+            for line in decoded.splitlines(keepends=True):
+                probe = line.rstrip("\r\n")
+                if grep_re is not None and not grep_re.search(probe):
+                    continue
+                if excl_re is not None and excl_re.search(probe):
+                    continue
+                matched.append(line)
+            total_matched = len(matched)
+            dropped = False
+            if tail_bytes > 0:
+                kept: list[str] = []
+                used = 0
+                for line in reversed(matched):
+                    lb = len(line.encode("utf-8"))
+                    if used + lb > tail_bytes:
+                        if not kept:
+                            enc = line.encode("utf-8")[-tail_bytes:]
+                            skip_u = 0
+                            while skip_u < min(3, len(enc)) and (0x80 <= enc[skip_u] <= 0xBF):
+                                skip_u += 1
+                            kept.append(enc[skip_u:].decode("utf-8", errors="replace"))
+                        dropped = True
+                        break
+                    kept.append(line)
+                    used += lb
+                kept.reverse()
+                filtered_text = "".join(kept)
+            else:
+                filtered_text = "".join(matched)
+            return {
+                "total_bytes": size,
+                "offset": scan_start,
+                "next_offset": size,
+                "truncated": scan_start > 0 or dropped,
+                "text": filtered_text,
+                "filtered": True,
+                "matched_lines": total_matched,
+                "scanned_bytes": scanned_bytes,
+            }
         if offset is not None:
             start = max(0, min(offset, size))
             f.seek(start)
@@ -425,6 +509,11 @@ def read_log_slice(
                 if skip:
                     start += skip
                     chunk = chunk[skip:]
+                if not raw_log:
+                    nl = chunk.find(b"\n")
+                    if nl != -1 and nl + 1 < len(chunk):
+                        start += nl + 1
+                        chunk = chunk[nl + 1:]
         else:
             start = 0
             chunk = f.read()
@@ -3101,6 +3190,9 @@ def state_of(
     req_sha = _valid_sha256(req.get("sync_manifest_sha256"))
     if req_sha:
         out["sync_manifest_sha256"] = req_sha
+    req_timeout = req.get("timeout_sec")
+    if isinstance(req_timeout, (int, float)) and not isinstance(req_timeout, bool) and math.isfinite(req_timeout) and req_timeout > 0:
+        out["timeout_sec"] = req_timeout
     if queued_sec is not None:
         out["queued_sec"] = queued_sec
     if include_blockers:
@@ -3127,7 +3219,16 @@ def wait_job_terminal(
     wake_on_output: bool = False,
     binary_log: bool = False,
     return_on_lock_wait_sec: float | None = None,
+    log_grep: str = "",
+    log_exclude: str = "",
 ) -> dict:
+    if log_grep or log_exclude:
+        _compile_log_filter(log_grep, "log_grep")
+        _compile_log_filter(log_exclude, "log_exclude")
+        if raw_log or binary_log:
+            raise ValueError("log_grep/log_exclude cannot be combined with raw_log or binary mode")
+        if offset is not None:
+            raise ValueError("log_grep/log_exclude cannot be combined with offset")
     deadline = time.monotonic() + wait_sec
     log_path = job / "run.log"
     state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
@@ -3178,6 +3279,8 @@ def wait_job_terminal(
             raw_log=raw_log,
             binary=binary_log,
             active=state["status"] not in TERMINAL,
+            log_grep=log_grep,
+            log_exclude=log_exclude,
         )
     return state
 
@@ -3266,6 +3369,8 @@ def remote_submit(
     worker_src: str,
     trusted_path: str,
     ssh_base_env: dict,
+    *,
+    shared_dirs: tuple[str, ...] | list[str] = (),
 ) -> dict:
     if job.is_symlink() or (job / "request.json").is_symlink():
         raise ValueError(f"Unsafe run metadata: {job}")
@@ -3283,16 +3388,20 @@ def remote_submit(
 
     req_to_save = normalize_request(root, host_cfg, request, trusted_path, ssh_base_env)
     workdir = Path(remote_path(req_to_save["workdir"], "workdir"))
-    if request.get("require_workdir") and not workdir.is_dir():
-        raise ValueError(
-            f"No remote workspace at {workdir}. Sync it first, or run an ad-hoc command without a workspace "
-            "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
-            "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
-        )
+    if request.get("require_workdir"):
+        if workdir.exists() and not workdir.is_dir():
+            raise ValueError(f"Remote workdir exists and is not a directory: {workdir}")
+        if not workdir.is_dir():
+            raise ValueError(
+                f"No remote workspace at {workdir}. Sync it first, or run an ad-hoc command without a workspace "
+                "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
+                "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
+            )
     if request.get("adhoc_existing_dir") and not workdir.is_dir():
         raise ValueError(f"Ad-hoc --remote-dir does not exist on host: {workdir}")
     validate_remote_workdir(root, workdir)
     check_directory_chain(workdir, "Remote workdir", trusted=not bool(request.get("adhoc_existing_dir")))
+    found_marker: dict | None = None
     if req_to_save.get("project_id") and req_to_save.get("workspace_id"):
         # Managed project workspace MUST already own a valid matching marker with sync_completed=True.
         found_marker = _read_workspace_marker(workdir)
@@ -3311,13 +3420,36 @@ def remote_submit(
         marker_sha = _valid_sha256(found_marker.get("sync_manifest_sha256"))
         if marker_sha:
             req_to_save["sync_manifest_sha256"] = marker_sha
+    sdir: Path | None = None
     if req_to_save.get("shared_dir") and req_to_save.get("project_id"):
         sdir = validate_remote_shared_dir(
             root, Path(remote_path(req_to_save["shared_dir"], "shared_dir")), req_to_save["project_id"],
         )
         sdir.mkdir(parents=True, exist_ok=True)
+    if request.get("require_workdir") and shared_dirs and found_marker is not None:
+        if sdir is None:
+            raise ValueError("Cannot mount project shared directories without a managed shared_dir")
+        reg_shares = _validated_registered_shares(found_marker.get("shared_links", {}), str(sdir))
+        for raw_sh in shared_dirs:
+            rel_sh = rel_path(raw_sh, "workspace.shared")
+            link_p = workdir / rel_sh
+            target_p = sdir / rel_sh
+            check_directory_chain(link_p.parent, "Project shared mount parent", trusted=True)
+            check_directory_chain(target_p, "Project shared directory", trusted=True)
+            if link_p.is_symlink():
+                actual_t = os.readlink(link_p)
+                if reg_shares.get(rel_sh) != actual_t or link_p.resolve() != target_p.resolve():
+                    raise ValueError(f"Refusing to reuse unowned or mismatched symlink at {link_p}")
+            else:
+                raise ValueError(
+                    f"Shared directory {rel_sh!r} is not mounted in {workdir}; run `remote-run sync` to update mounts"
+                )
     if req_to_save["locks_dir"]:
         validate_locks_dir(root, Path(req_to_save["locks_dir"]), workdir)
+
+    active_runs_warn: list[str] = []
+    if request.get("require_workdir") and req_to_save.get("project_id"):
+        active_runs_warn = active_runs_for_workdir(root, str(workdir), trusted_path)
 
     tmux_bin = trusted_tool("tmux", trusted_path)
     bash_bin = trusted_tool("bash", trusted_path)
@@ -3359,7 +3491,10 @@ def remote_submit(
                 cur.update(status="failed", error=str(error), finished_at=now())
                 write_json(job / "state.json", cur)
         raise
-    return dict(state_of(job, root, trusted_path), reused=False)
+    res_sub = dict(state_of(job, root, trusted_path), reused=False)
+    if active_runs_warn:
+        res_sub["active_runs_warning"] = active_runs_warn
+    return res_sub
 
 
 def _has_other_pgid_members(pgid: int, exclude_pid: int) -> bool:
@@ -5094,6 +5229,8 @@ def control(payload: dict) -> dict | None:
             wake_on_output=bool(payload.get("wake_on_output", False)),
             binary_log=bool(payload.get("binary_log", False)),
             return_on_lock_wait_sec=lock_wait_cap,
+            log_grep=str(payload.get("log_grep") or ""),
+            log_exclude=str(payload.get("log_exclude") or ""),
         )
 
     if action == "submit":
@@ -5105,6 +5242,7 @@ def control(payload: dict) -> dict | None:
             fcntl.flock(lock, fcntl.LOCK_EX)
             receipt = remote_submit(
                 root, job, host_cfg, payload["request"], payload["script"], trusted_path, ssh_base_env,
+                shared_dirs=list(payload.get("shared_dirs") or ()),
             )
         if wait_sec > 0:
             st = wait_job_terminal(
@@ -5114,6 +5252,8 @@ def control(payload: dict) -> dict | None:
                 raw_log=payload.get("raw_log", False),
             )
             st["reused"] = receipt.get("reused", False)
+            if receipt.get("active_runs_warning"):
+                st["active_runs_warning"] = receipt["active_runs_warning"]
             return st
         return receipt
 
@@ -5255,7 +5395,37 @@ def control(payload: dict) -> dict | None:
                         cnt = pgid_counts.get(pg, 0)
                         if cnt > 0:
                             r["child_procs"] = cnt
-            return {"runs": shown}
+            compact_rows: list[dict] = []
+            for r in shown:
+                if r.get("status") == "corrupt":
+                    compact_rows.append(r)
+                    continue
+                row: dict = {
+                    "run_id": r["run_id"],
+                    "status": r["status"],
+                    "host": r.get("host", ""),
+                    "project_id": r.get("project_id", ""),
+                    "workspace_id": r.get("workspace_id", ""),
+                    "gpus": r.get("gpus", []),
+                    "submitted_at": r.get("submitted_at", ""),
+                }
+                for key in (
+                    "project_label", "git_branch", "git_commit", "sync_manifest_sha256",
+                    "started_at", "finished_at", "error", "timeout_sec", "blocked_by_runs",
+                    "child_procs", "session",
+                ):
+                    val = r.get(key)
+                    if val:
+                        row[key] = val
+                for key in ("elapsed_sec", "queued_sec", "exit_code"):
+                    if r.get(key) is not None:
+                        row[key] = r[key]
+                if r.get("git_dirty"):
+                    row["git_dirty"] = True
+                if r.get("waiting_for_lock"):
+                    row["waiting_for_lock"] = True
+                compact_rows.append(row)
+            return {"runs": compact_rows}
 
         raise ValueError(f"Unknown action: {action}")
 

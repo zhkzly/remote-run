@@ -2524,6 +2524,111 @@ class RemoteWorkerTests(unittest.TestCase):
                 scan_boot = rw._scan_live_runs(root, locks_dir, trusted_path=trusted)
             self.assertEqual(scan_boot["starting_by_lock"], {"gpu-GPU-0": [j_boot.name]})
 
+    def test_status_timeout_compact_list_log_filters_and_submit_nosync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "rr-v2"
+            rw.ensure_root_owned(root)
+            bin_dir = base / "bin"
+            for tool in ("bash", "tmux", "rsync"):
+                make_exec(bin_dir / tool)
+            trusted = rw.build_trusted_host_path(os.environ.get("PATH", ""), [str(bin_dir)])
+            wdir = root / "projects" / "demo" / "workspaces" / "default"
+            sdir = root / "projects" / "demo" / "shared"
+            (sdir / "data").mkdir(parents=True)
+            rw.prepare_remote_workspace(
+                root,
+                {"workdir": str(wdir), "shared_dir": str(sdir), "project_id": "demo", "workspace_id": "default", "managed": True},
+                ["data"],
+                trusted_path=trusted,
+                for_sync=True,
+            )
+            digest_val = "b" * 64
+            rw.reconcile_synced_manifest(root, str(wdir), {}, [], [], sync_manifest_sha256=digest_val)
+
+            # 1. remote_submit(require_workdir=True) validates shared_dirs mounts & reports active_runs_warning.
+            j_live = root / "runs" / "run-live-1"
+            (j_live / "artifacts").mkdir(parents=True)
+            rw.write_json(j_live / rw.RUN_MARKER, {"schema_version": rw.SCHEMA_VERSION, "run_id": j_live.name})
+            rw.write_json(j_live / "request.json", {
+                "host": "box", "workdir": str(wdir), "project_id": "demo", "workspace_id": "default",
+                "gpus": [], "timeout_sec": 3600.0, "sync_manifest_sha256": digest_val,
+            })
+            rw.write_json(j_live / "state.json", {
+                "run_id": j_live.name, "status": "running", "submitted_at": rw.now(),
+                "started_at": rw.now(), "worker_pid": os.getpid(), "worker_identity": rw.process_identity(os.getpid()),
+                "child_pgid": os.getpid(), "child_identity": rw.process_identity(os.getpid()),
+            })
+            st_live = rw.state_of(j_live, root, trusted)
+            self.assertEqual(st_live["timeout_sec"], 3600.0)
+
+            base_req = {
+                "host": "box", "gpus": [], "path_layers": [], "config_env": {}, "invocation_env": {},
+                "workdir": str(wdir), "shared_dir": str(sdir), "rel_subdir": "",
+                "require_workdir": True, "project_id": "demo", "workspace_id": "default",
+                "session": "", "session_key": "", "argv": ["true"], "shell": "", "timeout_sec": 90.0,
+            }
+            with self.assertRaisesRegex(ValueError, "is not mounted"):
+                rw.remote_submit(
+                    root, root / "runs" / "run-bad-share",
+                    {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                    base_req, "# worker\n", trusted, {"PATH": trusted}, shared_dirs=["missing_share"],
+                )
+            rec_ok = rw.remote_submit(
+                root, root / "runs" / "run-ok-share",
+                {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                base_req, "# worker\n", trusted, {"PATH": trusted}, shared_dirs=["data"],
+            )
+            self.assertEqual(rec_ok["timeout_sec"], 90.0)
+            self.assertEqual(rec_ok["sync_manifest_sha256"], digest_val)
+            self.assertEqual(rec_ok["active_runs_warning"], [j_live.name])
+
+            # 2. action="list" returns compact summary rows without internal plumbing fields.
+            listed = rw.control({
+                "protocol_version": rw.PROTOCOL_VERSION,
+                "action": "list",
+                "host": {"name": "box", "root": str(root), "path": [str(bin_dir)]},
+                "limit": 10,
+            })
+            row_live = next(r for r in listed["runs"] if r["run_id"] == j_live.name)
+            self.assertEqual(row_live["timeout_sec"], 3600.0)
+            self.assertEqual(row_live["sync_manifest_sha256"], digest_val)
+            for dropped in ("worker_identity", "child_identity", "artifacts_dir", "shared_dir", "gpu_uuids", "tmux_session", "workdir", "cwd"):
+                self.assertNotIn(dropped, row_live)
+
+            # 3. read_log_slice aligns multi-line tails to full lines and supports bounded log_grep/log_exclude.
+            log = base / "noisy.log"
+            lines = ["step=001 loss=1.0\n"] + [f"UserWarning: noisy spam line {i:03d}\n" for i in range(150)] + [
+                "step=002 loss=0.5\n",
+                "UserWarning: more spam\n",
+                "step=003 loss=0.2\n",
+            ]
+            log.write_text("".join(lines), encoding="utf-8")
+
+            aligned = rw.read_log_slice(log, offset=None, tail_bytes=80)
+            self.assertTrue(aligned["text"].startswith(("UserWarning:", "step=")))
+            self.assertTrue(aligned["truncated"])
+
+            filtered = rw.read_log_slice(log, tail_bytes=256, log_exclude="UserWarning")
+            self.assertTrue(filtered["filtered"])
+            self.assertEqual(filtered["matched_lines"], 3)
+            self.assertNotIn("UserWarning", filtered["text"])
+            self.assertIn("step=001", filtered["text"])
+            self.assertIn("step=003", filtered["text"])
+
+            grepped = rw.read_log_slice(log, tail_bytes=32, log_grep=r"step=00[23]", log_exclude="UserWarning")
+            self.assertTrue(grepped["filtered"])
+            self.assertEqual(grepped["matched_lines"], 2)
+            self.assertTrue(grepped["truncated"])
+            self.assertEqual(grepped["text"], "step=003 loss=0.2")
+
+            with self.assertRaisesRegex(ValueError, "Invalid log_grep regex"):
+                rw.read_log_slice(log, log_grep="[unclosed")
+            with self.assertRaisesRegex(ValueError, "cannot be combined with offset"):
+                rw.read_log_slice(log, offset=0, log_grep="step")
+            with self.assertRaisesRegex(ValueError, "cannot be combined with raw_log"):
+                rw.read_log_slice(log, raw_log=True, log_exclude="UserWarning")
+
 
 if __name__ == "__main__":
     unittest.main()

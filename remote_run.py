@@ -7,6 +7,7 @@ import base64
 import codecs
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tomllib
@@ -72,7 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pretty-print JSON output",
     )
 
-    common = argparse.ArgumentParser(add_help=False, parents=[common_no_host])
+    common_repo = argparse.ArgumentParser(add_help=False, parents=[common_no_host])
+    common_repo.add_argument(
+        "--repo", type=Path, default=argparse.SUPPRESS,
+        help="Local project directory (default: cwd for project commands)",
+    )
+
+    common = argparse.ArgumentParser(add_help=False, parents=[common_repo])
     common.add_argument(
         "--host", default=argparse.SUPPRESS,
         help="Host alias from hosts.toml (default: binding or default_host)",
@@ -121,7 +128,6 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing host entry")
 
     bind_p = sub.add_parser("bind", parents=[common], help="Bind a local repo or checkout to one or more remote hosts")
-    bind_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     bind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout",
                         help="Binding scope: 'repo' (shared by all worktrees) or 'checkout' (this worktree only)")
     bind_p.add_argument("--workspace", default="", help="Pin workspace ID (checkout scope only)")
@@ -137,11 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
     bind_p.add_argument("--replace", action="store_true", help="Replace existing target host slot instead of merging")
 
     unbind_p = sub.add_parser("unbind", parents=[common], help="Remove a private repo/checkout binding (or a single --host slot)")
-    unbind_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     unbind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout")
 
     cfg_p = sub.add_parser("config", parents=[common], help="Validate configs and inspect effective merged settings")
-    cfg_p.add_argument("--repo", type=Path, default=None, help="Local project path (default: cwd unless --no-project)")
     cfg_p.add_argument("--no-project", action="store_true", help="Inspect host-only configuration without project context")
     cfg_p.add_argument("--workspace", default="", help="Workspace ID override")
     cfg_p.add_argument("--gpus", default="", help="GPU indices override (e.g. '0,1')")
@@ -151,7 +155,6 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB)")
 
     doc_p = sub.add_parser("doctor", parents=[common], help="Read-only check of SSH, tools, PATH layers, commands and GPUs")
-    doc_p.add_argument("--repo", type=Path, default=None, help="Local project path (default: cwd unless --no-project)")
     doc_p.add_argument("--no-project", action="store_true", help="Check host-only readiness without project context")
     doc_p.add_argument("--workspace", default="", help="Workspace ID override")
     doc_p.add_argument("--path", action="append", default=[], help="Extra PATH entry to include in probe (repeatable)")
@@ -161,7 +164,6 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--all", action="store_true", help="Concurrently inspect live CPU/RAM/disk/GPU availability across all configured hosts")
 
     sync_p = sub.add_parser("sync", parents=[common], help="One-way manifest-tracked sync to remote workspace")
-    sync_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     sync_p.add_argument("--workspace", default="", help="Workspace ID override")
     sync_p.add_argument("--dry-run", action="store_true", help="Preview manifest, budget, updates and ghost cleanup")
     sync_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB, 0=unlimited)")
@@ -169,15 +171,13 @@ def build_parser() -> argparse.ArgumentParser:
     pu_p = sub.add_parser("push", parents=[common], help="Push gitignored or external data file/dir to managed project shared/ or workspace")
     pu_p.add_argument("source", type=Path, help="Local source regular file or directory")
     pu_p.add_argument("dest", nargs="?", default="", help="Remote relative path under target root (required when source is outside repo)")
-    pu_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
     pu_p.add_argument("--target", choices=("shared", "workspace"), default="shared", help="Remote destination root (default: shared)")
     pu_p.add_argument("--workspace", default="", help="Workspace ID override (when --target workspace)")
     pu_p.add_argument("--overwrite", action="store_true", help="Overwrite existing remote files with different content")
     pu_p.add_argument("--compress", action="store_true", help="Enable rsync wire compression (off by default for binary payloads)")
     pu_p.add_argument("--dry-run", action="store_true", help="Preview uploads, skips, and conflicts without mutating")
 
-    tr_p = sub.add_parser("transfer", parents=[common_no_host], help="Stream project files/dirs from one remote host to another via local relay")
-    tr_p.add_argument("--repo", type=Path, default=Path.cwd(), help="Local project directory (default: cwd)")
+    tr_p = sub.add_parser("transfer", parents=[common_repo], help="Stream project files/dirs from one remote host to another via local relay")
     tr_p.add_argument("--from-host", required=True, type=identifier, help="Source host alias")
     tr_p.add_argument("--to-host", required=True, type=identifier, help="Destination host alias")
     tr_p.add_argument("--scope", choices=("workspace", "shared"), default="workspace", help="Project root scope on both hosts (default: workspace)")
@@ -188,7 +188,6 @@ def build_parser() -> argparse.ArgumentParser:
     tr_p.add_argument("--dry-run", action="store_true", help="Preview needed files, skips, conflicts, and blocks")
 
     ex_p = sub.add_parser("exec", parents=[common], help="Sync (optional) and run command or shell snippet remotely")
-    ex_p.add_argument("--repo", type=Path, default=None, help="Local project directory (default: cwd unless --no-project)")
     ex_p.add_argument("--workspace", default="", help="Workspace ID override")
     ex_p.add_argument("--remote-dir", default="", help="Existing remote directory (only with --no-project --no-sync)")
     ex_p.add_argument("--no-sync", action="store_true", help="Skip upload before executing")
@@ -212,7 +211,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     st_p = sub.add_parser("status", parents=[common], help="Inspect run status/log, or list recent runs")
     st_p.add_argument("run_id", nargs="?", type=identifier, help="Run ID to inspect (omit to list recent runs)")
-    st_p.add_argument("--repo", type=Path, default=None, help="Resolve host / filter listed runs by this local repo")
     st_p.add_argument("--project", default="", help="Filter listed runs by project_id")
     st_p.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for terminal status (default 0)")
     st_p.add_argument("--follow", action="store_true", help="Stream live output until completion")
@@ -230,12 +228,13 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--offset", type=int, default=None, help="Byte offset to read log from")
     st_p.add_argument("--tail-bytes", type=int, default=8192, help="Max log bytes to return (default 8192)")
     st_p.add_argument("--raw-log", action="store_true", help="Disable carriage-return folding")
+    st_p.add_argument("--grep", default="", help="Regex line include filter for tail log")
+    st_p.add_argument("--exclude", default="", help="Regex line exclude filter for tail log")
     st_p.add_argument("--print-log", action="store_true", help="Print decoded log text to stdout and metadata to stderr")
     st_p.add_argument("--limit", type=int, default=20, help="Max recent runs to list (default 20)")
 
     ca_p = sub.add_parser("cancel", parents=[common], help="Cancel a running or queued job")
     ca_p.add_argument("run_id", type=identifier, help="Run ID to cancel")
-    ca_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
     ca_p.add_argument(
         "--grace-sec",
         type=float,
@@ -246,7 +245,6 @@ def build_parser() -> argparse.ArgumentParser:
     pl_p = sub.add_parser("pull", parents=[common], help="Pull logs, metadata, eligible artifacts, workspace paths, or shared/ paths")
     pl_p.add_argument("target", help="Terminal RUN_ID to pull from (or local DEST when using --shared-path without RUN_ID)")
     pl_p.add_argument("destination", nargs="?", type=Path, default=None, help="Local destination directory (must not exist unless --force)")
-    pl_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
     pl_p.add_argument("--max-file-mib", type=int, default=None, help="Override recorded artifact max size (MiB, 0=unlimited)")
     pl_p.add_argument("--artifact", action="append", default=[], help="Exact artifact relative path to pull (bypasses filters)")
     pl_p.add_argument("--path", action="append", default=[], help="Relative workspace path to pull into DEST/workspace/")
@@ -257,17 +255,14 @@ def build_parser() -> argparse.ArgumentParser:
     se_p = sub.add_parser("session", parents=[common], help="List or reset opt-in persistent shell sessions")
     se_sub = se_p.add_subparsers(dest="session_action", required=True)
     sl_p = se_sub.add_parser("list", parents=[common], help="List persistent sessions on the host")
-    sl_p.add_argument("--repo", type=Path, default=None, help="Filter sessions to this project workspace")
     sl_p.add_argument("--remote-dir", default="", help="Filter sessions to explicit remote directory")
     sl_p.add_argument("--workspace", default="", help="Workspace ID override")
     sr_p = se_sub.add_parser("reset", parents=[common], help="Reset a named persistent session")
     sr_p.add_argument("name", type=identifier, help="Session name to reset")
-    sr_p.add_argument("--repo", type=Path, default=None, help="Local project path (default: cwd unless --remote-dir)")
     sr_p.add_argument("--remote-dir", default="", help="Explicit remote directory override")
     sr_p.add_argument("--workspace", default="", help="Workspace ID override")
 
     pr_p = sub.add_parser("prune", parents=[common], help="Inspect or remove old terminal run directories")
-    pr_p.add_argument("--repo", type=Path, default=None, help="Optional repo to infer bound host")
     pr_p.add_argument("--days", type=float, default=14.0, help="Remove terminal runs older than this many days")
     pr_p.add_argument("--apply", action="store_true", help="Actually delete old terminal runs (default dry-run)")
     pr_p.add_argument("--verbose", action="store_true", help="Show all skipped_unmanaged entries instead of capping at 20")
@@ -287,10 +282,13 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     args = parser.parse_args(argv)
     config_path = getattr(args, "config", None)
     cli_host = getattr(args, "host", None)
+    cli_repo = getattr(args, "repo", None)
     pretty = bool(getattr(args, "pretty", False))
     act = args.action
     if cli_host is not None and act in ("hosts", "host", "init", "transfer"):
         raise ValueError(f"--host is not supported with `{act}`")
+    if cli_repo is not None and act in ("hosts", "host", "init"):
+        raise ValueError(f"--repo is not supported with `{act}`")
 
     if act == "hosts":
         return svc.op_hosts(config=config_path), pretty, False
@@ -318,7 +316,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         ), pretty, False
     if act == "bind":
         return svc.op_bind(
-            args.repo, scope=args.scope, host=cli_host or "", workspace=args.workspace,
+            cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope, host=cli_host or "", workspace=args.workspace,
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
             clear_gpus=args.clear_gpus, note=args.note,
             paths=args.path, add_paths=args.add_path, remove_paths=args.remove_path,
@@ -326,35 +324,35 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             unset_env=args.unset_env, default=args.default, replace=args.replace, config=config_path,
         ), pretty, False
     if act == "unbind":
-        return svc.op_unbind(args.repo, scope=args.scope, host=cli_host or ""), pretty, False
+        return svc.op_unbind(cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope, host=cli_host or ""), pretty, False
     if act == "config":
         return svc.op_config(
-            repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,
+            repo=_default_repo(cli_repo, args.no_project), host=cli_host, workspace=args.workspace,
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None, no_gpu=args.no_gpu,
             paths=args.path, env_vars=parse_env_items(args.env),
             max_untracked_mib=args.max_untracked_mib, config=config_path,
         ), pretty, False
     if act == "doctor":
         return svc.op_doctor(
-            repo=_default_repo(args.repo, args.no_project), host=cli_host, workspace=args.workspace,
+            repo=_default_repo(cli_repo, args.no_project), host=cli_host, workspace=args.workspace,
             paths=args.path, check_cmds=args.check_cmd, check_paths=args.check_path,
             session=args.session, all_hosts=args.all,
             config=config_path,
         ), pretty, False
     if act == "sync":
         return svc.op_sync(
-            args.repo, host=cli_host, workspace=args.workspace,
+            cli_repo if cli_repo is not None else Path.cwd(), host=cli_host, workspace=args.workspace,
             dry_run=args.dry_run, max_untracked_mib=args.max_untracked_mib, config=config_path,
         ), pretty, False
     if act == "push":
         return svc.op_push(
-            args.source, dest=args.dest, repo=args.repo, host=cli_host,
+            args.source, dest=args.dest, repo=cli_repo if cli_repo is not None else Path.cwd(), host=cli_host,
             target=args.target, workspace=args.workspace, overwrite=args.overwrite,
             compress=args.compress, dry_run=args.dry_run, config=config_path, emit_progress=True,
         ), pretty, False
     if act == "transfer":
         return svc.op_transfer(
-            args.from_host, args.to_host, args.path, repo=args.repo, scope=args.scope,
+            args.from_host, args.to_host, args.path, repo=cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope,
             from_workspace=args.from_workspace, to_workspace=args.to_workspace,
             overwrite=args.overwrite, dry_run=args.dry_run, config=config_path, emit_progress=True,
         ), pretty, False
@@ -363,7 +361,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         if cmd and cmd[0] == "--":
             cmd = cmd[1:]
         out = svc.op_exec(
-            repo=_default_repo(args.repo, args.no_project),
+            repo=_default_repo(cli_repo, args.no_project),
             host=cli_host, workspace=args.workspace, remote_dir=args.remote_dir,
             argv=cmd if cmd else None, shell=args.shell,
             no_sync=args.no_sync, no_project=args.no_project,
@@ -382,10 +380,11 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             raise ValueError("--print-log requires a RUN_ID")
         try:
             out = svc.op_status(
-                run_id=args.run_id, host=cli_host, repo=args.repo, project=args.project,
+                run_id=args.run_id, host=cli_host, repo=cli_repo, project=args.project,
                 wait=args.wait, follow=args.follow, until_done=args.until_done,
                 retry_window=args.retry_window, offset=args.offset,
-                tail_bytes=args.tail_bytes, raw_log=args.raw_log, limit=args.limit,
+                tail_bytes=args.tail_bytes, raw_log=args.raw_log,
+                log_grep=args.grep, log_exclude=args.exclude, limit=args.limit,
                 config=config_path,
             )
         except KeyboardInterrupt:
@@ -394,19 +393,19 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         return out, pretty, bool(args.print_log or args.follow)
     if act == "cancel":
         return svc.op_cancel(
-            args.run_id, host=cli_host, repo=args.repo, grace_sec=args.grace_sec, config=config_path,
+            args.run_id, host=cli_host, repo=cli_repo, grace_sec=args.grace_sec, config=config_path,
         ), pretty, False
     if act == "pull":
         if args.destination is not None:
             rid = identifier(args.target, "run_id")
             dest = args.destination
-            repo_arg = args.repo
+            repo_arg = cli_repo
         else:
             if not args.shared_path:
                 raise ValueError("pull requires RUN_ID and DESTINATION (or DESTINATION with --shared-path)")
             rid = None
             dest = Path(args.target)
-            repo_arg = args.repo if args.repo is not None else Path.cwd()
+            repo_arg = cli_repo if cli_repo is not None else Path.cwd()
         return svc.op_pull(
             rid, dest, host=cli_host, repo=repo_arg,
             max_file_mib=args.max_file_mib, artifacts=args.artifact,
@@ -414,7 +413,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             paths_only=args.paths_only, force=args.force, config=config_path,
         ), pretty, False
     if act == "session":
-        repo_arg = args.repo if args.repo is not None else (
+        repo_arg = cli_repo if cli_repo is not None else (
             None if (args.remote_dir or args.session_action == "list") else Path.cwd()
         )
         return svc.op_session(
@@ -424,13 +423,18 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         ), pretty, False
     if act == "prune":
         return svc.op_prune(
-            host=cli_host, repo=args.repo, days=args.days, apply=args.apply,
+            host=cli_host, repo=cli_repo, days=args.days, apply=args.apply,
             verbose=args.verbose, config=config_path,
         ), pretty, False
     raise ValueError(f"Unsupported action: {act}")
 
 
+def _handle_sigterm(_signum: int, _frame) -> None:
+    raise SystemExit(143)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     if sys.argv[1:2] == ["_service_rpc"]:
         try:
             raise SystemExit(_run_service_rpc())

@@ -641,6 +641,9 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertLess(len(compact_tools), 15000)
             self.assertNotIn("isError=true", mcp.TOOLS_BY_NAME["remote_status"]["description"])
             self.assertIn("isError=true", mcp.TOOLS_BY_NAME["remote_exec"]["description"])
+            cc_desc = mcp.TOOLS_BY_NAME["remote_doctor"]["inputSchema"]["properties"]["check_cmds"]["description"]
+            self.assertIn("Executables", cc_desc)
+            self.assertNotIn("paths", cc_desc.lower())
             with self.assertRaisesRegex(ValueError, "requires 'repo'"):
                 mcp.translate_tool("remote_exec", {"repo": "", "argv": ["ls"]})
             _, ex_empty_repo, _ = mcp.translate_tool("remote_exec", {"repo": "", "no_sync": True, "argv": ["ls"]})
@@ -653,6 +656,9 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 bad_proc = subprocess.run(bad_cli, env=env, capture_output=True, text=True)
                 self.assertNotEqual(bad_proc.returncode, 0)
                 self.assertIn("--host is not supported", bad_proc.stderr)
+            bad_repo_proc = subprocess.run([*cli, "--repo", str(repo), "hosts"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_repo_proc.returncode, 0)
+            self.assertIn("--repo is not supported", bad_repo_proc.stderr)
             self.assertEqual(
                 tools_map_ex := mcp.TOOLS_BY_NAME["remote_exec"]["inputSchema"]["properties"]["timeout_sec"],
                 {"type": "number", "exclusiveMinimum": 0, "description": tools_map_ex["description"]},
@@ -698,6 +704,75 @@ class CliMcpAndE2ETests(unittest.TestCase):
             ).stdout)
             self.assertEqual(st_inferred["host"], "host_b")
             self.assertEqual(st_inferred["status"], "timed_out")
+            self.assertEqual(st_inferred["timeout_sec"], 0.25)
+            # Top-level --repo BEFORE subcommand works seamlessly on status and transfer.
+            st_pre_repo = json.loads(subprocess.run(
+                [*cli, "--host", "host_b", "--repo", str(repo), "status", to_res["run_id"]],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertEqual(st_pre_repo["run_id"], to_res["run_id"])
+            tr_pre_repo = json.loads(subprocess.run(
+                [*cli, "--repo", str(repo), "transfer", "--from-host", "host_a", "--to-host", "host_b",
+                 "--scope", "shared", "--path", "renamed/data.bin", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertTrue(tr_pre_repo["dry_run"])
+
+            # E2E --grep / --exclude log filtering + MCP translate_tool + compact list rows.
+            noisy_ex = json.loads(subprocess.run(
+                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "5", "--shell",
+                 "echo 'step=1 ok'; for i in $(seq 1 40); do echo \"UserWarning: spam $i\"; done; echo 'step=2 done'"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            st_filt = json.loads(subprocess.run(
+                [*cli, "status", noisy_ex["run_id"], "--host", "host_a", "--exclude", "UserWarning", "--grep", "step="],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            self.assertTrue(st_filt["log"]["filtered"])
+            self.assertEqual(st_filt["log"]["matched_lines"], 2)
+            self.assertNotIn("UserWarning", st_filt["log"]["text"])
+            self.assertIn("step=2 done", st_filt["log"]["text"])
+            _, mcp_st_filt, _ = mcp.translate_tool("remote_status", {
+                "run_id": noisy_ex["run_id"], "log_grep": "step=", "log_exclude": "UserWarning",
+            })
+            self.assertEqual((mcp_st_filt["log_grep"], mcp_st_filt["log_exclude"]), ("step=", "UserWarning"))
+            lst_compact = json.loads(subprocess.run(
+                [*cli, "status", "--host", "host_b", "--limit", "5"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            to_row = next(r for r in lst_compact["runs"] if r["run_id"] == to_res["run_id"])
+            self.assertEqual(to_row["timeout_sec"], 0.25)
+            self.assertNotIn("worker_identity", to_row)
+            self.assertNotIn("artifacts_dir", to_row)
+
+            # E2E SIGTERM cleanly exits status --until-done immediately (exit 143) without lingering.
+            long_ex = json.loads(subprocess.run(
+                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "0", "--shell", "sleep 20"],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout)
+            import time as _time
+            try:
+                watch_p = subprocess.Popen(
+                    [*cli, "--host", "host_a", "status", long_ex["run_id"], "--until-done"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    _time.sleep(0.5)
+                    t_sig = _time.monotonic()
+                    watch_p.terminate()
+                    watch_p.wait(timeout=3.0)
+                    self.assertLess(_time.monotonic() - t_sig, 2.5)
+                    self.assertEqual(watch_p.returncode, 143)
+                finally:
+                    if watch_p.poll() is None:
+                        watch_p.kill()
+                        watch_p.wait(timeout=3.0)
+                    if watch_p.stdout is not None:
+                        watch_p.stdout.close()
+                    if watch_p.stderr is not None:
+                        watch_p.stderr.close()
+            finally:
+                subprocess.run([*cli, "cancel", long_ex["run_id"], "--host", "host_a"], env=env, capture_output=True, text=True, check=True)
             self.assertTrue(any((root_b / "cache").glob("worker-*.py")))
             dest_hostless = t / "pulled_hostless"
             pulled_hl = json.loads(subprocess.run(

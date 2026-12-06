@@ -774,15 +774,26 @@ def _is_transient_transport_error(exc: Exception) -> bool:
     return False
 
 
-def _doctor_ssh_call(host_cfg: dict, payload: dict, *, timeout: float = 25) -> dict:
+def _doctor_ssh_call(
+    host_cfg: dict,
+    payload: dict,
+    *,
+    timeout: float = 20,
+    first_timeout: float | None = None,
+) -> dict:
+    deadline = time.monotonic() + float(timeout)
+    t1 = float(first_timeout) if first_timeout is not None else float(timeout)
     try:
-        return ssh_call(host_cfg, "doctor", payload, timeout=timeout, read_only_transport=True)
+        return ssh_call(host_cfg, "doctor", payload, timeout=t1, read_only_transport=True)
     except Exception as exc:
         if not _is_transient_transport_error(exc):
             raise
         if not evict_ssh_control(host_cfg):
             raise
-        return ssh_call(host_cfg, "doctor", payload, timeout=timeout, read_only_transport=True)
+        rem = max(4.0, deadline - time.monotonic())
+        return ssh_call(
+            host_cfg, "doctor", payload, timeout=rem, read_only_transport=True, control_mode="none",
+        )
 
 
 def _prepare_check_paths(specs: list[str] | tuple[str, ...], config_env: dict[str, str]) -> list[str | dict]:
@@ -917,7 +928,7 @@ def _doctor_all_hosts(
         if cli_check_paths:
             doctor_payload["check_paths"] = _prepare_check_paths(cli_check_paths, res_h["config_env"])
         try:
-            doc = _doctor_ssh_call(res_h["host"], doctor_payload, timeout=25)
+            doc = _doctor_ssh_call(res_h["host"], doctor_payload, timeout=12, first_timeout=9.0)
         except Exception as exc:
             out_unreach: dict = {
                 "host": hname,
@@ -1077,7 +1088,7 @@ def op_doctor(
     }
     if check_paths:
         doc_payload["check_paths"] = _prepare_check_paths(list(check_paths), resolved["config_env"])
-    res = _doctor_ssh_call(resolved["host"], doc_payload, timeout=25)
+    res = _doctor_ssh_call(resolved["host"], doc_payload, timeout=20, first_timeout=15.0)
     res["host_origin"] = resolved["host_origin"]
     res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]
@@ -1206,6 +1217,8 @@ def wait_for_status(
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
+    log_grep: str = "",
+    log_exclude: str = "",
     config_path: Path | None = None,
     other_bound_hosts: list[str] | tuple[str, ...] = (),
     return_on_lock_wait_sec: float | None = None,
@@ -1220,6 +1233,10 @@ def wait_for_status(
         "raw_log": raw_log,
         "wait_sec": wait_sec,
     }
+    if log_grep:
+        status_payload["log_grep"] = log_grep
+    if log_exclude:
+        status_payload["log_exclude"] = log_exclude
     if return_on_lock_wait_sec is not None:
         status_payload["return_on_lock_wait_sec"] = return_on_lock_wait_sec
     res = ssh_call(
@@ -1247,6 +1264,8 @@ def wait_until_done(
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
+    log_grep: str = "",
+    log_exclude: str = "",
     config_path: Path | None = None,
 ) -> dict:
     """Wait across bounded chunks with transient SSH retry/backoff until the remote job reaches a terminal state."""
@@ -1258,7 +1277,8 @@ def wait_until_done(
         try:
             res = wait_for_status(
                 host, run_id, poll_sec,
-                offset=offset, tail_bytes=tail_bytes, raw_log=raw_log, config_path=config_path,
+                offset=offset, tail_bytes=tail_bytes, raw_log=raw_log,
+                log_grep=log_grep, log_exclude=log_exclude, config_path=config_path,
             )
             consecutive_errors = 0
             outage_started = None
@@ -1477,18 +1497,6 @@ def op_exec(
                 workdir = synced.get("workdir", workdir)
                 skipped_for_existing_run = bool(synced.get("skipped_for_existing_run"))
                 sync_manifest_sha = str(synced.get("sync_manifest_sha256") or "")
-            elif not no_project:
-                # Validate existing managed workspace ownership WITHOUT creating an unsynced empty workspace.
-                prep = ssh_call(host_cfg, "prepare_workspace", {
-                    "workspace": ws_info,
-                    "shared_dirs": resolved["sync_policy"]["shared"],
-                    "run_id": chosen_run_id,
-                    "for_sync": False,
-                    "create_if_missing": False,
-                }, **rpc)
-                active_warning = prep.get("active_runs_warning", [])
-                workdir = prep["workdir"]
-                shared_dir = prep["shared_dir"]
 
             request: dict = {
                 "host": host_cfg["name"],
@@ -1524,8 +1532,11 @@ def op_exec(
 
             _record_run_host(chosen_run_id, host_cfg["name"], cfg_path, ws_info["project_id"])
             submit_state = "submitting"
+            submit_payload: dict = {"run_id": chosen_run_id, "request": request}
+            if no_sync and not no_project and resolved["sync_policy"]["shared"]:
+                submit_payload["shared_dirs"] = list(resolved["sync_policy"]["shared"])
             try:
-                receipt = ssh_call(host_cfg, "submit", {"run_id": chosen_run_id, "request": request}, **rpc)
+                receipt = ssh_call(host_cfg, "submit", submit_payload, **rpc)
             except Exception as exc:
                 msg = str(exc)
                 if "exited 1: remote-run:" in msg:
@@ -1534,6 +1545,7 @@ def op_exec(
                     f"Submit of {chosen_run_id} on {host_cfg['name']!r} left unconfirmed after transport/timeout error: {exc}. "
                     f"Check status before retrying: {resume}"
                 ) from exc
+            active_warning = list(receipt.pop("active_runs_warning", []) or [])
             submit_state = "submitted"
             if emit_banner:
                 print(f"remote-run: run {chosen_run_id} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)
@@ -1620,6 +1632,8 @@ def op_status(
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
+    log_grep: str = "",
+    log_exclude: str = "",
     limit: int = 20,
     config: str | Path | None = None,
 ) -> dict:
@@ -1631,7 +1645,7 @@ def op_status(
     cfg_path = resolve_config_path(config)
     if not run_id:
         host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
-        if follow or until_done or wait or offset is not None or tail_bytes != 8192 or raw_log:
+        if follow or until_done or wait or offset is not None or tail_bytes != 8192 or raw_log or log_grep or log_exclude:
             raise ValueError("Waiting and log options require a run_id")
         if limit < 1:
             raise ValueError("limit must be positive")
@@ -1643,6 +1657,13 @@ def op_status(
     rid = identifier(run_id, "run_id")
     if project or limit != 20:
         raise ValueError("--project and --limit are for listing runs without a run_id")
+    if log_grep or log_exclude:
+        if follow:
+            raise ValueError("--grep/--exclude cannot be combined with --follow")
+        if raw_log:
+            raise ValueError("--grep/--exclude cannot be combined with --raw-log")
+        if offset is not None:
+            raise ValueError("--grep/--exclude cannot be combined with --offset")
     host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     if until_done:
         if follow or wait:
@@ -1654,6 +1675,8 @@ def op_status(
             offset=offset,
             tail_bytes=tail_bytes,
             raw_log=raw_log,
+            log_grep=log_grep,
+            log_exclude=log_exclude,
             config_path=cfg_path,
         )
     if follow:
@@ -1662,6 +1685,7 @@ def op_status(
         return follow_run(host_cfg, rid, raw_log=raw_log)
     return wait_for_status(
         host_cfg, rid, wait, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log,
+        log_grep=log_grep, log_exclude=log_exclude,
         config_path=cfg_path, other_bound_hosts=_other_bound_hosts(resolved, host_cfg["name"]),
     )
 

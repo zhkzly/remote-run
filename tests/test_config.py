@@ -942,14 +942,17 @@ class ConfigAndBindingsTests(unittest.TestCase):
             '[hosts.alpha]\nssh = "ssh-a"\n[hosts.alpha.gpu]\ndevices = [0]\n'
             '[hosts.beta]\nssh = "ssh-b"\n[hosts.beta.gpu]\ndevices = [0]\n'
         )
-        # _doctor_ssh_call retries ONCE only when evict_ssh_control returns True.
+        # _doctor_ssh_call retries ONCE with control_mode="none" only when evict_ssh_control returns True.
         with (
             mock.patch.object(svc, "ssh_call", side_effect=[TimeoutError("timed out"), {"status": "ready"}]) as mssh,
             mock.patch.object(svc, "evict_ssh_control", return_value=True) as mevict,
         ):
-            res = svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-a"}, {"check_cmds": []})
+            res = svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-a"}, {"check_cmds": []}, timeout=12, first_timeout=9.0)
         self.assertEqual(res["status"], "ready")
         self.assertEqual(mssh.call_count, 2)
+        self.assertEqual(mssh.call_args_list[0].kwargs.get("timeout"), 9.0)
+        self.assertEqual(mssh.call_args_list[1].kwargs.get("control_mode"), "none")
+        self.assertLessEqual(mssh.call_args_list[1].kwargs.get("timeout"), 12.1)
         mevict.assert_called_once()
 
         with (
@@ -1212,6 +1215,50 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs.get("read_only_transport") is True for call in mssh.call_args_list))
         margv.assert_called_once()
         self.assertEqual(margv.call_args.kwargs.get("control_mode"), "reuse")
+
+    def test_no_sync_skips_prepare_workspace_and_run_local_kills_child_on_exit(self):
+        self.hosts_file.write_text('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-host"\n')
+        repo = self.tmp / "repo_nosync"
+        init_git_repo(repo)
+        (repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "demo"\n[workspace]\nshared = ["data"]\n')
+        receipt = {
+            "run_id": "rr-ns-1", "status": "completed", "host": "box", "exit_code": 0,
+            "reused": False, "active_runs_warning": ["rr-prev"],
+        }
+        with (
+            mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)),
+            mock.patch.object(svc, "ssh_call", return_value=dict(receipt)) as mssh,
+        ):
+            out = svc.op_exec(
+                repo=repo, host="box", no_sync=True, argv=["true"], wait=0.0,
+                run_id="rr-ns-1", config=self.hosts_file,
+            )
+        self.assertEqual(mssh.call_count, 1)
+        self.assertEqual(mssh.call_args.args[1], "submit")
+        self.assertEqual(mssh.call_args.args[2]["shared_dirs"], ["data"])
+        self.assertEqual(out["active_runs_warning"], ["rr-prev"])
+
+        # run_local (lease=None) must immediately kill its child on SystemExit/KeyboardInterrupt without hanging.
+        pid_file = self.tmp / "child_pid.txt"
+        t0 = time.monotonic()
+        with self.assertRaises(SystemExit):
+            def _raise_on_sigalrm(_sig, _frame):
+                raise SystemExit(143)
+            old_handler = signal.signal(signal.SIGALRM, _raise_on_sigalrm)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0.25)
+                transport.run_local([
+                    sys.executable, "-c",
+                    f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)",
+                ], timeout=30)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                signal.signal(signal.SIGALRM, old_handler)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        if pid_file.exists():
+            cpid = int(pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(cpid, 0)
 
 
 if __name__ == "__main__":
