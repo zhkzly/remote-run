@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -34,6 +35,8 @@ from remote_worker import (
     write_private_text,
 )
 from remote_run_local.config import (
+    DEFAULT_SHELL,
+    DEFAULT_SSH_MUX,
     default_hosts_config_path,
     delete_binding,
     derive_project_identity,
@@ -50,10 +53,32 @@ from remote_run_local.config import (
     select_host_from_catalog,
     ssh_target,
     update_binding_atomic,
+    validate_host_shell,
+    validate_host_ssh_mux,
     xdg_config_root,
 )
+from remote_run_local import shell as shell_plane
 from remote_run_local.transfer import pull_run_files, push_data, sync_workspace, transfer_between_hosts
-from remote_run_local.transport import evict_ssh_control, local_cache_dir, ssh_call, workspace_lease
+from remote_run_local.transport import (
+    _ssh_auth_hint,
+    evict_ssh_control,
+    local_cache_dir,
+    local_state_dir,
+    ssh_call,
+    workspace_lease,
+)
+
+
+def probe_host_capabilities(*args, **kwargs):
+    return shell_plane.probe_host_capabilities(*args, **kwargs)
+
+
+def shell_doctor_host(*args, **kwargs):
+    return shell_plane.shell_doctor_host(*args, **kwargs)
+
+
+def op_shell(*args, **kwargs):
+    return shell_plane.op_shell(*args, **kwargs)
 
 
 _RUN_INDEX_LIMIT = 500
@@ -294,9 +319,10 @@ def op_host_probe(
     port: int | None = None,
     root: str = "",
     paths: list[str] = (),
+    ssh_mux: str | None = None,
     config: str | Path | None = None,
 ) -> dict:
-    """Strictly read-only probe of an SSH target (OS/WSL2, CPU/RAM, disks, GPUs, base tools) before writing hosts.toml."""
+    """Strictly read-only capability-tiered probe of an SSH target (POSIX shell tier + Windows read-only detection)."""
     cfg_path = resolve_config_path(config)
     clean_target = ssh_target(target, "target")
     if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)):
@@ -306,32 +332,128 @@ def op_host_probe(
     default_base = clean_target.split("@", 1)[1] if "@" in clean_target else clean_target
     suggested_name = sanitize_id(default_base, "server")
 
-    probe_host = {"name": suggested_name, "ssh": clean_target, "port": port, "root": root_cfg, "path": norm_paths, "gpu": None}
-    probe = ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30, read_only_transport=True)
-
     existing_matches: list[str] = []
+    matched_mux: str | None = None
     if cfg_path.is_file():
-        _, existing_hosts = load_hosts_config(cfg_path)
+        try:
+            _, existing_hosts = load_hosts_config(cfg_path)
+        except ValueError:
+            existing_hosts = {}
         for hname, h in existing_hosts.items():
             if h["ssh"] == clean_target and h.get("port") == port:
                 existing_matches.append(hname)
+                if matched_mux is None:
+                    matched_mux = h.get("ssh_mux", DEFAULT_SSH_MUX)
+    effective_mux = (
+        validate_host_ssh_mux(ssh_mux, "ssh_mux")
+        if ssh_mux is not None
+        else (matched_mux or DEFAULT_SSH_MUX)
+    )
 
-    return {
+    probe_host = {
+        "name": suggested_name,
         "ssh": clean_target,
         "port": port,
         "root": root_cfg,
-        "resolved_root": probe["resolved_root"],
-        "root_state": probe.get("root_state", "unknown"),
-        "root_error": probe.get("root_error", ""),
+        "path": norm_paths,
+        "gpu": None,
+        "ssh_mux": effective_mux,
+        "shell": DEFAULT_SHELL,
+    }
+    caps = probe_host_capabilities(
+        probe_host, root_cfg=root_cfg, paths=norm_paths, timeout=15.0,
+    )
+    platform = caps.get("platform", "unknown")
+    tiers = {
+        "ssh": clean_target,
+        "port": port,
+        "root": root_cfg,
+        "resolved_root": caps.get("root_resolved") or root_cfg,
+        "root_state": caps.get("root_state", "unknown"),
+        "root_error": caps.get("root_error", ""),
+        "root_validation": caps.get("root_validation", "shell_advisory"),
         "suggested_name": suggested_name,
         "existing_matches": existing_matches,
-        "tools": probe["tools"],
-        "missing_tools": probe["missing_tools"],
-        "gpus": probe.get("gpus", []),
-        "python_version": probe.get("python_version", ""),
-        "system": probe.get("system", {}),
-        "filesystems": probe.get("filesystems", []),
-        "wsl_nvidia_smi_hint": probe.get("wsl_nvidia_smi_hint", ""),
+        "ssh_mux": effective_mux,
+        "platform": platform,
+        "shell_ready": bool(caps.get("shell_ready")),
+        "managed_ready": bool(caps.get("managed_ready")),
+        "capabilities": caps,
+        "notes": list(caps.get("notes", [])),
+    }
+    if platform == "windows":
+        tools = {t: caps.get("tools", {}).get(t) for t in ("bash", "tmux", "rsync")}
+        return {
+            **tiers,
+            "tools": tools,
+            "missing_tools": [t for t, found in tools.items() if not found],
+            "gpus": [],
+            "python_version": "",
+            "system": {},
+            "filesystems": [],
+            "wsl_nvidia_smi_hint": "",
+            "windows": caps.get("windows", {}),
+            "default_shell_hint": caps.get("default_shell_hint", "unknown"),
+            "available_shells": caps.get("available_shells", {}),
+        }
+    if caps.get("truncated"):
+        tiers["truncated"] = True
+        tiers["complete"] = False
+        if caps.get("error"):
+            tiers["error"] = caps["error"]
+    if caps.get("managed_ready"):
+        probe = ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30, read_only_transport=True)
+        caps = {
+            **caps,
+            "resolved_root": probe["resolved_root"],
+            "root_state": probe.get("root_state", "unknown"),
+            "root_error": probe.get("root_error", ""),
+            "root_validation": "worker_authoritative",
+        }
+        return {
+            "ssh": clean_target,
+            "port": port,
+            "root": root_cfg,
+            "resolved_root": probe["resolved_root"],
+            "root_state": probe.get("root_state", "unknown"),
+            "root_error": probe.get("root_error", ""),
+            "root_validation": "worker_authoritative",
+            "suggested_name": suggested_name,
+            "existing_matches": existing_matches,
+            "tools": probe["tools"],
+            "missing_tools": probe["missing_tools"],
+            "gpus": probe.get("gpus", []),
+            "python_version": probe.get("python_version", ""),
+            "system": probe.get("system", {}),
+            "filesystems": probe.get("filesystems", []),
+            "wsl_nvidia_smi_hint": probe.get("wsl_nvidia_smi_hint", ""),
+            "ssh_mux": effective_mux,
+            "platform": "posix",
+            "shell_ready": bool(caps.get("shell_ready")),
+            "managed_ready": True,
+            "capabilities": caps,
+            "notes": list(caps.get("notes", [])),
+        }
+    tools = {t: caps.get("tools", {}).get(t) for t in ("bash", "tmux", "rsync")}
+    res = caps.get("resources", {})
+    return {
+        **tiers,
+        "tools": tools,
+        "missing_tools": [t for t, found in tools.items() if not found],
+        "gpus": [],
+        "python_version": caps.get("python_version", ""),
+        "system": {
+            "hostname": caps.get("hostname", ""),
+            "user": caps.get("user", ""),
+            "os": caps.get("os_name", ""),
+            "arch": caps.get("arch", ""),
+            "is_wsl2": caps.get("os_family") == "wsl2",
+            "cpu_count": res.get("cpu_count"),
+            "ram_gib": res.get("ram_total_gib"),
+            "home_dir": caps.get("home", ""),
+        },
+        "filesystems": res.get("filesystems", []),
+        "wsl_nvidia_smi_hint": "",
     }
 
 
@@ -354,6 +476,8 @@ def op_host_upsert(
     note: str | None = None,
     default: bool = False,
     replace: bool = False,
+    ssh_mux: str | None = None,
+    shell: str | None = None,
     config: str | Path | None = None,
 ) -> dict:
     """Atomically create or merge-update a host entry in hosts.toml without clobbering unrelated fields."""
@@ -368,6 +492,10 @@ def op_host_upsert(
         raise ValueError("Cannot combine locks_dir and clear_locks_dir")
     if clear_gpus and (locks_dir or clear_locks_dir):
         raise ValueError("Cannot combine clear_gpus with locks_dir/clear_locks_dir")
+    if ssh_mux is not None:
+        validate_host_ssh_mux(ssh_mux, "ssh_mux")
+    if shell is not None:
+        validate_host_shell(shell, "shell")
 
     cfg_path = resolve_config_path(config)
     cfg_path = cfg_path.parent.resolve() / cfg_path.name
@@ -457,6 +585,14 @@ def op_host_upsert(
             "path": new_paths,
             "env": new_env,
             "gpu": new_gpu,
+            "ssh_mux": (
+                ssh_mux if ssh_mux is not None
+                else (base.get("ssh_mux", DEFAULT_SSH_MUX) if base is not None else DEFAULT_SSH_MUX)
+            ),
+            "shell": (
+                shell if shell is not None
+                else (base.get("shell", DEFAULT_SHELL) if base is not None else DEFAULT_SHELL)
+            ),
         }
         chosen_default = host_name if (default or current_default is None) else current_default
         write_private_text(cfg_path, render_hosts_toml(chosen_default, updated_hosts))
@@ -474,6 +610,8 @@ def op_host_upsert(
         "path": saved_entry["path"],
         "env_keys": sorted(saved_entry["env"]),
         "gpu": saved_entry["gpu"],
+        "ssh_mux": saved_entry.get("ssh_mux", DEFAULT_SSH_MUX),
+        "shell": saved_entry.get("shell", DEFAULT_SHELL),
     }
 
 
@@ -486,12 +624,18 @@ def op_init(
     note: str = "",
     default: bool = False,
     force: bool = False,
+    ssh_mux: str | None = None,
+    shell: str | None = None,
     config: str | Path | None = None,
 ) -> dict:
     cfg_path = resolve_config_path(config)
     clean_target = ssh_target(target, "target")
     if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)):
         raise ValueError("--port must be an integer between 1 and 65535")
+    if ssh_mux is not None:
+        validate_host_ssh_mux(ssh_mux, "ssh_mux")
+    if shell is not None:
+        validate_host_shell(shell, "shell")
     default_base = clean_target.split("@", 1)[1] if "@" in clean_target else clean_target
     host_name = identifier(name, "name") if name else sanitize_id(default_base, "server")
     root_cfg = remote_path(root, "root") if root else DEFAULT_REMOTE_ROOT
@@ -501,13 +645,34 @@ def op_init(
         if host_name in existing_hosts and not force:
             raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --force to update")
 
-    probe = op_host_probe(clean_target, port=port, root=root_cfg, config=cfg_path)
-    if probe["missing_tools"]:
+    probe = op_host_probe(clean_target, port=port, root=root_cfg, ssh_mux=ssh_mux, config=cfg_path)
+    caps = probe.get("capabilities", {})
+    platform = probe.get("platform", caps.get("platform", "unknown"))
+    if platform == "windows":
+        hint = probe.get("default_shell_hint", caps.get("default_shell_hint", "unknown"))
+        raise ValueError(
+            "Refusing init for Windows host: managed worker and Direct Shell Plane Windows support "
+            f"is planned for Phase 2 (default_shell_hint={hint}). Probe succeeded read-only; no host was written."
+        )
+    shell_ready = bool(probe.get("shell_ready", caps.get("shell_ready", False)))
+    managed_ready = bool(probe.get("managed_ready", caps.get("managed_ready", False)))
+    warnings: list[str] = []
+    if not shell_ready:
+        missing = probe.get("missing_tools") or caps.get("missing_managed_tools") or []
+        raise ValueError(f"Compute host missing required tool(s): {', '.join(missing) if missing else 'unknown'}")
+    if managed_ready and probe.get("missing_tools"):
         raise ValueError(f"Compute host missing required tool(s): {', '.join(probe['missing_tools'])}")
 
-    observed_gpus = probe.get("gpus", [])
+    observed_gpus = list(probe.get("gpus", [])) if managed_ready else []
     gpu_indices = [g["index"] for g in observed_gpus if isinstance(g.get("index"), int)]
-    init_paths = [probe["wsl_nvidia_smi_hint"]] if probe.get("wsl_nvidia_smi_hint") else []
+    init_paths = [probe["wsl_nvidia_smi_hint"]] if (managed_ready and probe.get("wsl_nvidia_smi_hint")) else []
+    if not managed_ready:
+        missing_managed = caps.get("missing_managed_tools") or probe.get("missing_tools") or []
+        warnings.append(
+            "Shell-only POSIX host: managed worker tooling missing"
+            + (f" ({', '.join(missing_managed)})" if missing_managed else "")
+            + "; host added for direct shell usage (remote_shell) only"
+        )
     up = op_host_upsert(
         host_name,
         ssh=clean_target,
@@ -515,11 +680,13 @@ def op_init(
         clear_port=(port is None and force),
         root=root_cfg,
         gpus=gpu_indices if gpu_indices else None,
-        clear_gpus=(not gpu_indices and force),
+        clear_gpus=((not gpu_indices and force) or (not managed_ready and force)),
         paths=init_paths,
         note=note,
         default=default,
         replace=force,
+        ssh_mux=ssh_mux,
+        shell=shell,
         config=cfg_path,
     )
     return {
@@ -529,13 +696,20 @@ def op_init(
         "ssh": clean_target,
         "port": port,
         "root": root_cfg,
-        "resolved_root": probe["resolved_root"],
+        "resolved_root": probe.get("resolved_root", root_cfg),
         "note": up["note"],
         "gpus": observed_gpus,
-        "tools": probe["tools"],
+        "tools": probe.get("tools", {}),
         "python_version": probe.get("python_version", ""),
         "system": probe.get("system", {}),
         "filesystems": probe.get("filesystems", []),
+        "ssh_mux": up.get("ssh_mux", ssh_mux or DEFAULT_SSH_MUX),
+        "shell": up.get("shell", shell or DEFAULT_SHELL),
+        "platform": platform,
+        "shell_ready": shell_ready,
+        "managed_ready": managed_ready,
+        "warnings": warnings,
+        "capabilities": caps,
     }
 
 
@@ -774,6 +948,90 @@ def _is_transient_transport_error(exc: Exception) -> bool:
     return False
 
 
+_DOCTOR_NO_FALLBACK_MARKERS = (
+    "ssh exited 255",
+    "exited 255:",
+    "host key verification failed",
+    "remote host identification has changed",
+    "bad configuration option",
+    "invalid argument",
+    "no route to host",
+    "connection timed out",
+    "connection refused",
+    "could not resolve",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "control socket",
+    "exited 1: remote-run:",
+)
+
+
+def _doctor_fallback_eligible(exc: Exception) -> bool:
+    """True only for non-transport worker bootstrap failures (never auth/255/clean worker refusal)."""
+    if _is_transient_transport_error(exc):
+        return False
+    if isinstance(exc, (subprocess.TimeoutExpired, OSError, TimeoutError)):
+        return False
+    msg = str(exc).lower()
+    if any(tok in msg for tok in _DOCTOR_NO_FALLBACK_MARKERS):
+        return False
+    if "permission denied" in msg:
+        return "python3" in msg and "publickey" not in msg
+    if "python 3." in msg or "syntaxerror" in msg:
+        return True
+    if "attributeerror" in msg and "file_digest" in msg:
+        return True
+    if re.search(
+        r"python3[^\n]{0,160}(?:not found|command not found|no such file|is not recognized"
+        r"|cannot execute|exec format error)",
+        msg,
+    ):
+        return True
+    return False
+
+
+def _shell_probe_paths_for_resolved(resolved: dict) -> list[str]:
+    host_cfg = resolved["host"]
+    out: list[str] = []
+    for entry in host_cfg.get("path", []):
+        if entry not in out:
+            out.append(entry)
+    for item in resolved.get("path_layers", []):
+        entry = item.get("entry", "")
+        if isinstance(entry, str) and (entry.startswith("/") or entry.startswith("~")) and entry not in out:
+            out.append(entry)
+    return out
+
+
+def _prepare_shell_check_paths(
+    specs: list[str] | tuple[str, ...],
+    config_env: dict[str, str],
+    workspace_info: dict | None = None,
+) -> list[dict]:
+    prepared: list[dict] = []
+    for raw in specs:
+        spec = validate_check_path_spec(raw)
+        if spec.startswith("env:"):
+            body = spec[len("env:"):]
+            var, _, sub = body.partition("/")
+            base_val = config_env.get(var, "")
+            if not base_val:
+                prepared.append({"input": spec, "error": f"env_unset:{var}"})
+                continue
+            try:
+                norm_base = remote_path(base_val, f"env.{var}")
+            except ValueError:
+                prepared.append({"input": spec, "error": f"env_invalid_path:{var}"})
+                continue
+            resolved = join_remote_path(norm_base, sub) if sub else norm_base
+            prepared.append({"input": spec, "resolved": resolved})
+        elif spec.startswith("shared:") or spec.startswith("workspace:"):
+            prepared.append({"input": spec, "error": "managed_workspace_unavailable"})
+        else:
+            prepared.append({"input": spec, "resolved": spec})
+    return prepared
+
+
 def _doctor_ssh_call(
     host_cfg: dict,
     payload: dict,
@@ -930,6 +1188,64 @@ def _doctor_all_hosts(
         try:
             doc = _doctor_ssh_call(res_h["host"], doctor_payload, timeout=12, first_timeout=9.0)
         except Exception as exc:
+            if _doctor_fallback_eligible(exc):
+                try:
+                    shell_doc = shell_doctor_host(
+                        res_h["host"],
+                        root_cfg=res_h["host"].get("root", "~/.local/share/remote-run-v2"),
+                        paths=_shell_probe_paths_for_resolved(res_h),
+                        check_cmds=cli_cmds,
+                        check_paths=_prepare_shell_check_paths(cli_check_paths, res_h["config_env"], ws) if cli_check_paths else [],
+                        timeout=12.0,
+                    )
+                except Exception as fallback_exc:
+                    shell_doc = None
+                    exc = fallback_exc
+                if shell_doc is not None:
+                    caps = shell_doc.get("capabilities", {})
+                    entry_shell: dict = {
+                        "host": hname,
+                        "status": shell_doc.get("status", "checks_failed"),
+                        "bound": bound,
+                        "is_default": is_default,
+                        "host_note": host_note,
+                        "binding_note": binding_note,
+                        "workspace_state": "none",
+                        "is_wsl2": caps.get("os_family") == "wsl2",
+                        "configured_devices": configured_devices,
+                        "resources": shell_doc.get("resources", {}),
+                        "active_run_details": [],
+                        "gpus": [],
+                        "platform": shell_doc.get("platform", "posix"),
+                        "shell_ready": bool(shell_doc.get("shell_ready")),
+                        "managed_ready": bool(shell_doc.get("managed_ready")),
+                        "shell": shell_doc.get("shell", "sh"),
+                        "shell_policy": shell_doc.get("shell_policy", res_h["host"].get("shell", "auto")),
+                        "probe_shell": shell_doc.get("probe_shell", "sh"),
+                        "root_validation": shell_doc.get("root_validation", caps.get("root_validation", "shell_advisory")),
+                        "capabilities": caps,
+                        "missing_managed_tools": list(shell_doc.get("missing_managed_tools", [])),
+                        "notes": list(shell_doc.get("notes", [])),
+                    }
+                    if bound_gpus:
+                        entry_shell["bound_gpus"] = bound_gpus
+                    if shell_doc.get("commands"):
+                        entry_shell["commands"] = shell_doc["commands"]
+                    if shell_doc.get("failed_commands"):
+                        entry_shell["failed_commands"] = shell_doc["failed_commands"]
+                    if shell_doc.get("path_checks"):
+                        entry_shell["path_checks"] = shell_doc["path_checks"]
+                    if shell_doc.get("missing_paths"):
+                        entry_shell["missing_paths"] = shell_doc["missing_paths"]
+                    if shell_doc.get("error"):
+                        entry_shell["error"] = shell_doc["error"]
+                    if shell_doc.get("truncated"):
+                        entry_shell["truncated"] = True
+                        entry_shell["complete"] = False
+                    if shell_doc.get("windows"):
+                        entry_shell["windows"] = shell_doc["windows"]
+                        entry_shell["default_shell_hint"] = shell_doc.get("default_shell_hint", "unknown")
+                    return entry_shell
             out_unreach: dict = {
                 "host": hname,
                 "status": "unreachable",
@@ -1035,7 +1351,7 @@ def _doctor_all_hosts(
         out["project_id"] = caller_project_id
     if caller_workspace_id:
         out["workspace_id"] = caller_workspace_id
-    if not any(e["status"] == "ready" for e in summaries):
+    if not any(e["status"] in ("ready", "shell_ready") for e in summaries):
         out["_exec_failed"] = True
     return out
 
@@ -1088,7 +1404,19 @@ def op_doctor(
     }
     if check_paths:
         doc_payload["check_paths"] = _prepare_check_paths(list(check_paths), resolved["config_env"])
-    res = _doctor_ssh_call(resolved["host"], doc_payload, timeout=20, first_timeout=15.0)
+    try:
+        res = _doctor_ssh_call(resolved["host"], doc_payload, timeout=20, first_timeout=15.0)
+    except Exception as exc:
+        if not _doctor_fallback_eligible(exc):
+            raise
+        res = shell_doctor_host(
+            resolved["host"],
+            root_cfg=resolved["host"].get("root", "~/.local/share/remote-run-v2"),
+            paths=_shell_probe_paths_for_resolved(resolved),
+            check_cmds=list(check_cmds),
+            check_paths=_prepare_shell_check_paths(list(check_paths), resolved["config_env"], ws) if check_paths else [],
+            timeout=15.0,
+        )
     res["host_origin"] = resolved["host_origin"]
     res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]
@@ -1776,11 +2104,23 @@ def op_session(
     repo: str | Path | None = None,
     workspace: str = "",
     remote_dir: str = "",
+    scope: str = "worker",
     config: str | Path | None = None,
 ) -> dict:
     if action not in ("list", "reset"):
         raise ValueError(f"Unsupported session action: {action!r}")
+    if scope not in ("worker", "shell"):
+        raise ValueError("session scope must be 'worker' or 'shell'")
     cfg_path = resolve_config_path(config)
+    if scope == "shell":
+        default_host, hosts = load_hosts_config(cfg_path)
+        host_cfg, _ = select_host_from_catalog(default_host, hosts, cli_host=host)
+        config_id = shell_plane.shell_config_id(cfg_path)
+        if action == "list":
+            return shell_plane.list_shell_sessions(host_cfg, config_id, cfg_path)
+        if not name:
+            raise ValueError("session reset requires a session name")
+        return shell_plane.reset_shell_session(host_cfg, config_id, name, cfg_path)
     wdir = ""
     if remote_dir:
         wdir = remote_path(remote_dir, "remote_dir")
@@ -1830,6 +2170,7 @@ OPERATIONS = {
     "push": op_push,
     "transfer": op_transfer,
     "exec": op_exec,
+    "shell": op_shell,
     "status": op_status,
     "cancel": op_cancel,
     "pull": op_pull,

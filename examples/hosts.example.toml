@@ -11,6 +11,8 @@ ssh = "linux-builder"                         # ~/.ssh/config alias or "user@hos
 # root = "~/.local/share/remote-run-v2"       # Optional remote state root
 # note = "CPU-only 16-core Linux builder"     # Optional single-line machine profile note
 # path = ["~/.local/bin", "~/.cargo/bin"]     # Optional machine-wide shared PATH entries
+# ssh_mux = "managed"                         # managed | config (honor ~/.ssh/config for 2FA/HPC) | off
+# shell = "auto"                              # Direct Shell Plane: auto (bash -> /bin/sh) | bash | sh
 
 # [hosts.builder.env]                         # Optional machine-wide shared env vars (e.g. caches)
 # CARGO_HOME = "/srv/cache/cargo"

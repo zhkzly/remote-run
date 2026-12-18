@@ -635,10 +635,10 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertFalse((dest_run_sh / "state.json").exists())
             self.assertFalse((dest_run_sh / "run.log").exists())
 
-            # 7. MCP schema count=16, compressed size <15000 B, validation fixes, --timeout, hostless status/pull, and doctor --all --check-path.
-            self.assertEqual(len(mcp.TOOLS), 16)
+            # 7. MCP schema count=17, compact size <=16000 B, validation fixes, --timeout, hostless status/pull, and doctor --all --check-path.
+            self.assertEqual(len(mcp.TOOLS), 17)
             compact_tools = json.dumps(mcp.TOOLS, separators=(",", ":"))
-            self.assertLess(len(compact_tools), 15000)
+            self.assertLessEqual(len(compact_tools.encode("utf-8")), 16000)
             self.assertNotIn("isError=true", mcp.TOOLS_BY_NAME["remote_status"]["description"])
             self.assertIn("isError=true", mcp.TOOLS_BY_NAME["remote_exec"]["description"])
             cc_desc = mcp.TOOLS_BY_NAME["remote_doctor"]["inputSchema"]["properties"]["check_cmds"]["description"]
@@ -1027,7 +1027,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 cwd=t, input=mcp_reqs, env=pkg_env, capture_output=True, text=True, check=True,
             )
             mres = {json.loads(line)["id"]: json.loads(line) for line in mcp_installed.stdout.splitlines() if line.strip()}
-            self.assertEqual(len(mres[2]["result"]["tools"]), 16)
+            self.assertEqual(len(mres[2]["result"]["tools"]), 17)
             self.assertEqual(mres[3]["result"]["structuredContent"]["default_host"], "host_a")
 
 

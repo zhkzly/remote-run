@@ -58,6 +58,9 @@ def _run_service_rpc() -> int:
         raise ValueError("Service RPC 'params' must be a JSON object")
     out = svc.dispatch_operation(op, params)
     exec_failed = isinstance(out, dict) and bool(out.pop("_exec_failed", False))
+    if isinstance(out, dict):
+        out.pop("_stdout_raw_b64", None)
+        out.pop("_stderr_raw_b64", None)
     print(json.dumps(out, ensure_ascii=False))
     return 2 if exec_failed else 0
 
@@ -98,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     hp_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
     hp_p.add_argument("--root", default="", help=f"Candidate remote state root to inspect (default: {DEFAULT_REMOTE_ROOT})")
     hp_p.add_argument("--path", action="append", default=[], help="Extra remote PATH entries for probing (repeatable)")
+    hp_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy for this probe (default: matching configured host or managed)")
 
     hu_p = host_sub.add_parser("upsert", parents=[common_no_host], help="Create or merge-update a host entry in hosts.toml")
     hu_p.add_argument("name", help="Host alias in hosts.toml")
@@ -117,6 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     hu_p.add_argument("--unset-env", action="append", default=[], help="Remove a host-wide env key (repeatable)")
     hu_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     hu_p.add_argument("--replace", action="store_true", help="Replace existing host entry instead of merging")
+    hu_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy: managed (default), config (honor ~/.ssh/config), off")
+    hu_p.add_argument("--shell", choices=("auto", "bash", "sh"), default=None, help="Direct shell interpreter policy: auto (default), bash, sh")
 
     init_p = sub.add_parser("init", parents=[common_no_host], help="Probe an SSH target and add it to hosts.toml")
     init_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
@@ -126,6 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--note", default="", help="Short machine profile note")
     init_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing host entry")
+    init_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy: managed (default), config (honor ~/.ssh/config), off")
+    init_p.add_argument("--shell", choices=("auto", "bash", "sh"), default=None, help="Direct shell interpreter policy: auto (default), bash, sh")
 
     bind_p = sub.add_parser("bind", parents=[common], help="Bind a local repo or checkout to one or more remote hosts")
     bind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout",
@@ -209,6 +217,16 @@ def build_parser() -> argparse.ArgumentParser:
     ex_p.add_argument("--timeout", type=float, default=None, help="Max remote child runtime in seconds after lock acquisition before SIGTERM->SIGKILL")
     ex_p.add_argument("command", nargs=argparse.REMAINDER, help="Command argv after '--' (e.g. -- cargo test)")
 
+    sh_p = sub.add_parser("shell", parents=[common_no_host], help="Direct host-shell command (no sync, no managed root, no remote worker)")
+    sh_p.add_argument("--host", default=argparse.SUPPRESS, help="Host alias from hosts.toml (default: default_host)")
+    sh_p.add_argument("--session", default="", help="Opt-in persistent shell session name")
+    sh_p.add_argument("--cwd", default=None, help="Explicit remote working directory (absolute or ~/...)")
+    sh_p.add_argument("--timeout", type=float, default=60.0, help="Hard wall-clock timeout in seconds (default 60)")
+    sh_p.add_argument("--max-output-bytes", type=int, default=32768, help="Bounded head+tail bytes per stream (256-262144, default 32768)")
+    sh_p.add_argument("--env", action="append", default=[], help="Extra literal KEY=VALUE env var for this invocation (repeatable)")
+    sh_p.add_argument("--json", action="store_true", help="Print JSON envelope instead of raw stdout/stderr")
+    sh_p.add_argument("command", help="Single shell command string to evaluate (quote it locally; use '--' before commands starting with '-')")
+
     st_p = sub.add_parser("status", parents=[common], help="Inspect run status/log, or list recent runs")
     st_p.add_argument("run_id", nargs="?", type=identifier, help="Run ID to inspect (omit to list recent runs)")
     st_p.add_argument("--project", default="", help="Filter listed runs by project_id")
@@ -257,10 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     sl_p = se_sub.add_parser("list", parents=[common], help="List persistent sessions on the host")
     sl_p.add_argument("--remote-dir", default="", help="Filter sessions to explicit remote directory")
     sl_p.add_argument("--workspace", default="", help="Workspace ID override")
+    sl_p.add_argument("--scope", choices=("worker", "shell"), default="worker", help="Session plane: 'worker' (managed tmux sessions) or 'shell' (local direct-shell continuity)")
     sr_p = se_sub.add_parser("reset", parents=[common], help="Reset a named persistent session")
     sr_p.add_argument("name", type=identifier, help="Session name to reset")
     sr_p.add_argument("--remote-dir", default="", help="Explicit remote directory override")
     sr_p.add_argument("--workspace", default="", help="Workspace ID override")
+    sr_p.add_argument("--scope", choices=("worker", "shell"), default="worker", help="Session plane: 'worker' (managed tmux sessions) or 'shell' (local direct-shell continuity)")
 
     pr_p = sub.add_parser("prune", parents=[common], help="Inspect or remove old terminal run directories")
     pr_p.add_argument("--days", type=float, default=14.0, help="Remove terminal runs older than this many days")
@@ -277,6 +297,18 @@ def _default_repo(explicit: Path | None, no_project: bool) -> Path | None:
     return Path.cwd()
 
 
+def _shell_cli_exit(out: dict) -> int:
+    status = out.get("status")
+    if status == "completed":
+        ec = out.get("exit_code")
+        if isinstance(ec, int) and not isinstance(ec, bool) and 0 <= ec <= 255:
+            return ec
+        return 1
+    if status == "timed_out":
+        return 124
+    return 1
+
+
 def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -287,7 +319,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     act = args.action
     if cli_host is not None and act in ("hosts", "host", "init", "transfer"):
         raise ValueError(f"--host is not supported with `{act}`")
-    if cli_repo is not None and act in ("hosts", "host", "init"):
+    if cli_repo is not None and act in ("hosts", "host", "init", "shell"):
         raise ValueError(f"--repo is not supported with `{act}`")
 
     if act == "hosts":
@@ -295,7 +327,8 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     if act == "host":
         if args.host_action == "probe":
             return svc.op_host_probe(
-                args.target, port=args.port, root=args.root, paths=args.path, config=config_path,
+                args.target, port=args.port, root=args.root, paths=args.path,
+                ssh_mux=args.ssh_mux, config=config_path,
             ), pretty, False
         if args.host_action == "upsert":
             return svc.op_host_upsert(
@@ -307,12 +340,14 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
                 paths=args.path, add_paths=args.add_path, remove_paths=args.remove_path,
                 env_vars=parse_env_items(args.env) if args.env else None,
                 unset_env=args.unset_env, note=args.note,
-                default=args.default, replace=args.replace, config=config_path,
+                default=args.default, replace=args.replace,
+                ssh_mux=args.ssh_mux, shell=args.shell, config=config_path,
             ), pretty, False
     if act == "init":
         return svc.op_init(
             args.target, name=args.name, port=args.port, root=args.root,
-            note=args.note, default=args.default, force=args.force, config=config_path,
+            note=args.note, default=args.default, force=args.force,
+            ssh_mux=args.ssh_mux, shell=args.shell, config=config_path,
         ), pretty, False
     if act == "bind":
         return svc.op_bind(
@@ -375,6 +410,32 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             config=config_path, emit_banner=True,
         )
         return out, pretty, bool(args.print_log or args.follow)
+    if act == "shell":
+        try:
+            out = svc.op_shell(
+                args.command, host=cli_host, session=args.session,
+                cwd=args.cwd, timeout_sec=args.timeout,
+                max_output_bytes=args.max_output_bytes,
+                env_vars=parse_env_items(args.env),
+                config=config_path,
+                include_raw=not args.json,
+            )
+        except (ValueError, KeyError, OSError, RuntimeError, OverflowError) as error:
+            if not args.json:
+                raise
+            out = {"status": "invalid_request", "error": str(error)}
+            out["_cli_exit_code"] = 1
+            return out, pretty, False
+        raw_stdout = out.pop("_stdout_raw_b64", None)
+        raw_stderr = out.pop("_stderr_raw_b64", None)
+        out["_cli_exit_code"] = _shell_cli_exit(out)
+        if not args.json:
+            out["_shell_raw"] = True
+            if raw_stdout is not None:
+                out["_shell_stdout_b64"] = raw_stdout
+            if raw_stderr is not None:
+                out["_shell_stderr_b64"] = raw_stderr
+        return out, pretty, False
     if act == "status":
         if not args.run_id and args.print_log:
             raise ValueError("--print-log requires a RUN_ID")
@@ -413,13 +474,17 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             paths_only=args.paths_only, force=args.force, config=config_path,
         ), pretty, False
     if act == "session":
-        repo_arg = cli_repo if cli_repo is not None else (
-            None if (args.remote_dir or args.session_action == "list") else Path.cwd()
-        )
+        scope = getattr(args, "scope", "worker")
+        if scope == "shell":
+            repo_arg = None
+        else:
+            repo_arg = cli_repo if cli_repo is not None else (
+                None if (args.remote_dir or args.session_action == "list") else Path.cwd()
+            )
         return svc.op_session(
             args.session_action, name=getattr(args, "name", ""),
             host=cli_host, repo=repo_arg, workspace=args.workspace,
-            remote_dir=args.remote_dir, config=config_path,
+            remote_dir=args.remote_dir, scope=scope, config=config_path,
         ), pretty, False
     if act == "prune":
         return svc.op_prune(
@@ -433,6 +498,51 @@ def _handle_sigterm(_signum: int, _frame) -> None:
     raise SystemExit(143)
 
 
+def _write_stream_bytes(stream, data: bytes) -> None:
+    if hasattr(stream, "buffer"):
+        stream.buffer.write(data)
+        stream.buffer.flush()
+    else:
+        stream.write(data.decode("utf-8", "replace"))
+        stream.flush()
+
+
+def _emit_shell_raw(out: dict) -> None:
+    stdout_b64 = out.pop("_shell_stdout_b64", None)
+    stderr_b64 = out.pop("_shell_stderr_b64", None)
+    out.pop("_exec_failed", None)
+    if stdout_b64 is not None:
+        stdout_bytes = base64.b64decode(stdout_b64)
+    else:
+        stdout_bytes = str(out.get("stdout", "")).encode("utf-8", "replace")
+    if stderr_b64 is not None:
+        stderr_bytes = base64.b64decode(stderr_b64)
+    else:
+        stderr_bytes = str(out.get("stderr", "")).encode("utf-8", "replace")
+    notes: list[str] = []
+    for warning in out.get("warnings") or []:
+        notes.append(f"remote-run: warning: {warning}")
+    out_om = out.get("stdout_omitted_bytes", 0) or 0
+    err_om = out.get("stderr_omitted_bytes", 0) or 0
+    if out_om or err_om:
+        notes.append(
+            f"remote-run: output truncated to {out.get('max_output_bytes', 32768)} bytes per stream "
+            f"(stdout omitted {out_om} bytes, stderr omitted {err_om} bytes)"
+        )
+    status = out.get("status")
+    error = out.get("error")
+    if status != "completed" and isinstance(error, str) and error:
+        if error not in str(out.get("stderr", "")):
+            notes.append(f"remote-run: {error}")
+    if notes:
+        if stderr_bytes and not stderr_bytes.endswith(b"\n"):
+            stderr_bytes += b"\n"
+        stderr_bytes += ("\n".join(notes) + "\n").encode("utf-8", "replace")
+    _write_stream_bytes(sys.stdout, stdout_bytes)
+    if stderr_bytes:
+        _write_stream_bytes(sys.stderr, stderr_bytes)
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     if sys.argv[1:2] == ["_service_rpc"]:
@@ -444,6 +554,13 @@ def main() -> None:
 
     try:
         out, pretty, print_log = cli()
+        cli_exit = out.pop("_cli_exit_code", None) if isinstance(out, dict) else None
+        if isinstance(out, dict) and out.pop("_shell_raw", False):
+            _emit_shell_raw(out)
+            raise SystemExit(cli_exit if cli_exit is not None else 1)
+        if isinstance(out, dict):
+            out.pop("_stdout_raw_b64", None)
+            out.pop("_stderr_raw_b64", None)
         exec_failed = isinstance(out, dict) and bool(out.pop("_exec_failed", False))
         if print_log and isinstance(out, dict) and "log" in out:
             log_obj = out.pop("log")
@@ -461,6 +578,8 @@ def main() -> None:
             print(json.dumps(out, ensure_ascii=False, indent=2 if pretty else None), file=sys.stderr)
         else:
             print(json.dumps(out, ensure_ascii=False, indent=2 if pretty else None))
+        if cli_exit is not None:
+            raise SystemExit(cli_exit)
         if exec_failed:
             raise SystemExit(2)
     except (ValueError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError) as error:

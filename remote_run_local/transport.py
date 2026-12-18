@@ -3,17 +3,22 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 import base64
+from collections import deque
 import functools
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import select
+import selectors
 import shlex
+import signal
 import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 import remote_worker
@@ -32,6 +37,12 @@ SSH_BASE = [
 def local_cache_dir(name: str) -> Path:
     raw = os.environ.get("XDG_CACHE_HOME", "")
     base = Path(raw).resolve() if (raw and os.path.isabs(raw)) else (Path.home().resolve() / ".cache")
+    return base / "remote-run" / name
+
+
+def local_state_dir(name: str) -> Path:
+    raw = os.environ.get("XDG_STATE_HOME", "")
+    base = Path(raw).resolve() if (raw and os.path.isabs(raw)) else (Path.home().resolve() / ".local" / "state")
     return base / "remote-run" / name
 
 
@@ -63,7 +74,16 @@ def build_ssh_argv(
         raise ValueError(f"Invalid control_mode: {control_mode!r}")
     argv = list(SSH_BASE)
     used_control = False
-    if control_mode != "none" and os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") != "0":
+    ssh_mux = host.get("ssh_mux", "managed")
+    if ssh_mux not in ("managed", "config", "off"):
+        raise ValueError(f"Invalid host ssh_mux: {ssh_mux!r}")
+    if os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") == "0" or ssh_mux == "off":
+        argv.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+        used_control = True
+    elif ssh_mux == "config":
+        # Honor the user's ~/.ssh/config completely (2FA/HPC user-managed ControlMaster).
+        used_control = True
+    elif control_mode != "none":
         ctl_dir = local_cache_dir("ssh")
         ctl_spec = _escaped_ctl_path(ctl_dir)
         if ctl_spec is not None:
@@ -91,6 +111,8 @@ def build_ssh_argv(
 
 def evict_ssh_control(host: dict) -> bool:
     """Best-effort eviction of a potentially stale SSH ControlMaster socket for this host."""
+    if host.get("ssh_mux", "managed") != "managed":
+        return False
     if os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") == "0":
         return False
     target = host.get("ssh")
@@ -132,19 +154,24 @@ def _ssh_auth_hint(argv: list[str], returncode: int, detail: str) -> str:
     lower = detail.lower()
     if "permission denied" not in lower or "publickey" not in lower:
         return ""
+    mux_hint = (
+        ' If this host uses 2FA/HPC login, set ssh_mux = "config" in hosts.toml and '
+        "pre-establish your own ControlMaster (for example `ssh -M -S ... -fN <target>`), "
+        "then let OpenSSH reuse it from ~/.ssh/config."
+    )
     sock = os.environ.get("SSH_AUTH_SOCK", "")
     if not sock:
         return (
             " [Hint: SSH_AUTH_SOCK is unset in this process. If running via an MCP client such as Codex, "
             "add `env_vars = [\"SSH_AUTH_SOCK\"]` to `[mcp_servers.remote-run]` in ~/.codex/config.toml, "
-            "or configure an unencrypted IdentityFile in ~/.ssh/config.]"
+            "or configure an unencrypted IdentityFile in ~/.ssh/config." + mux_hint + "]"
         )
     if not os.path.exists(sock) or not _unix_socket_connectable(sock):
         return (
             " [Hint: SSH_AUTH_SOCK points to a missing or unreachable socket. Refresh your ssh-agent or "
-            "configure IdentityFile in ~/.ssh/config.]"
+            "configure IdentityFile in ~/.ssh/config." + mux_hint + "]"
         )
-    return ""
+    return f" [Hint:{mux_hint}]"
 
 
 def run_local(
@@ -236,6 +263,354 @@ def run_local(
         raise RuntimeError(f"{argv[0]} exited {completed.returncode}: {detail[-1500:]}{hint}")
     out_text = completed.stdout if isinstance(completed.stdout, str) else completed.stdout.decode(errors="replace")
     return out_text.strip() if trim else out_text
+
+
+def _elision_marker(omitted: int) -> bytes:
+    return f"\n... [remote-run: omitted {omitted} bytes] ...\n".encode("ascii")
+
+
+def _utf8_head_trim(data: bytes) -> bytes:
+    """Drop a trailing incomplete UTF-8 sequence so middle elision never splits a code point."""
+    n = len(data)
+    if not n:
+        return data
+    i = n
+    while i > 0 and n - i < 3 and (data[i - 1] & 0xC0) == 0x80:
+        i -= 1
+    if i == 0:
+        return data
+    lead = data[i - 1]
+    if lead < 0x80:
+        return data
+    if 0xC0 <= lead < 0xE0:
+        need = 2
+    elif 0xE0 <= lead < 0xF0:
+        need = 3
+    elif 0xF0 <= lead < 0xF8:
+        need = 4
+    else:
+        return data
+    if n - (i - 1) < need:
+        return data[:i - 1]
+    return data
+
+
+def _utf8_tail_trim(data: bytes) -> bytes:
+    """Drop leading orphan continuation bytes left at the start of an elided tail."""
+    i = 0
+    n = len(data)
+    while i < n and i < 3 and (data[i] & 0xC0) == 0x80:
+        i += 1
+    return data[i:]
+
+
+class _BoundedStream:
+    """Head+tail byte collector with exact byte totals and bounded memory."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max = max_bytes
+        self.head_cap = max_bytes // 2
+        self.tail_cap = max_bytes - self.head_cap
+        self.head = bytearray()
+        self.tail: deque[bytes] = deque()
+        self.tail_bytes = 0
+        self.total = 0
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        self.total += len(data)
+        if len(self.head) < self.head_cap:
+            take = self.head_cap - len(self.head)
+            self.head.extend(data[:take])
+            data = data[take:]
+        if not data:
+            return
+        if len(data) >= self.tail_cap:
+            self.tail.clear()
+            self.tail.append(bytes(data[-self.tail_cap:]))
+            self.tail_bytes = self.tail_cap
+            return
+        self.tail.append(bytes(data))
+        self.tail_bytes += len(data)
+        while self.tail_bytes > self.tail_cap:
+            excess = self.tail_bytes - self.tail_cap
+            first = self.tail[0]
+            if len(first) <= excess:
+                self.tail.popleft()
+                self.tail_bytes -= len(first)
+            else:
+                self.tail[0] = first[excess:]
+                self.tail_bytes -= excess
+
+    def render(self) -> tuple[bytes, int, bool]:
+        tail = b"".join(self.tail)
+        if self.total <= self.max:
+            return bytes(self.head) + tail, 0, False
+        head_b = _utf8_head_trim(bytes(self.head))
+        tail_b = _utf8_tail_trim(tail)
+        omitted = max(0, self.total - len(head_b) - len(tail_b))
+        marker = _elision_marker(omitted)
+        while len(head_b) + len(marker) + len(tail_b) > self.max and head_b:
+            over = len(head_b) + len(marker) + len(tail_b) - self.max
+            cut = min(over, len(head_b))
+            head_b = _utf8_head_trim(head_b[:len(head_b) - cut])
+            omitted = max(0, self.total - len(head_b) - len(tail_b))
+            marker = _elision_marker(omitted)
+        while len(head_b) + len(marker) + len(tail_b) > self.max and tail_b:
+            over = len(head_b) + len(marker) + len(tail_b) - self.max
+            tail_b = _utf8_tail_trim(tail_b[min(over, len(tail_b)):])
+            omitted = max(0, self.total - len(head_b) - len(tail_b))
+            marker = _elision_marker(omitted)
+        return head_b + marker + tail_b, omitted, True
+
+
+def _terminate_process_group(proc: subprocess.Popen, *, grace: float = 0.25) -> None:
+    """Kill the local SSH client process group only while the child is unreaped.
+
+    This targets the local ``ssh`` process group (and any local proxy children); it does
+    not reach remote process groups. Once ``proc.poll()`` reports exit the PID has been
+    reaped and may be recycled, so signals are never sent after that point.
+    """
+    if proc.poll() is None:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+    if proc.poll() is None:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1.0)
+
+
+def ssh_run_stream(
+    host: dict,
+    remote_command: str,
+    *,
+    stdin_bytes: bytes = b"",
+    timeout_sec: float = 60.0,
+    max_output_bytes: int = 32768,
+    on_stdout=None,
+    lease=None,
+    control_mode: str = "auto",
+) -> dict:
+    """Bounded raw-SSH streaming runner that never raises on non-zero remote exit.
+
+    The optional ``on_stdout`` callback/parser receives every raw stdout chunk. It
+    may return transformed bytes for user output collection, or ``True`` (or set
+    ``.done = True``) to signal trailer-complete: user stdout collection stops and
+    stderr continues to drain for a short grace period (bounded by
+    ``min(0.15, remaining_deadline)``) while waiting for natural ``ssh`` exit. Only
+    if the local ``ssh`` client is still alive after that grace (for example a
+    background ``sleep 30 &`` holding pipes open), or on timeout/lease error, is
+    the local SSH client process group terminated. Timeout guarantees only a hard
+    local wall-clock deadline and termination of the local SSH client group:
+    channel close gives a best-effort remote SIGHUP, and detached/nohup remote
+    processes may survive. Use managed ``remote_exec --timeout`` when enforced
+    remote PGID cleanup is required.
+
+    The writer thread has sole ownership of ``proc.stdin`` (including closing it);
+    the main thread reaps the child before joining the writer so a blocked write
+    unblocks with EPIPE.
+    """
+    if not isinstance(remote_command, str) or not remote_command or any(ord(c) < 32 for c in remote_command):
+        raise ValueError("remote_command must be a non-empty single-line string")
+    if not isinstance(stdin_bytes, (bytes, bytearray)):
+        raise ValueError("stdin_bytes must be bytes")
+    if (
+        isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec) or timeout_sec <= 0
+    ):
+        raise ValueError("timeout_sec must be a finite positive number of seconds")
+    if (
+        isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int)
+        or not (256 <= max_output_bytes <= 262144)
+    ):
+        raise ValueError("max_output_bytes must be an integer between 256 and 262144")
+    argv = [*build_ssh_argv(host, control_mode=control_mode), host["ssh"], remote_command]
+    out_collector = _BoundedStream(max_output_bytes)
+    err_collector = _BoundedStream(max_output_bytes)
+    started = time.monotonic()
+    deadline = started + float(timeout_sec)
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        bufsize=0,
+    )
+    stdin_payload = bytes(stdin_bytes)
+    stdin_fd = proc.stdin.fileno() if proc.stdin is not None else None
+
+    def _writer() -> None:
+        try:
+            if stdin_fd is not None:
+                view = memoryview(stdin_payload)
+                while view:
+                    try:
+                        written = os.write(stdin_fd, view)
+                    except (BrokenPipeError, OSError, ValueError):
+                        break
+                    if written <= 0:
+                        break
+                    view = view[written:]
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            if proc.stdin is not None:
+                with suppress(BrokenPipeError, OSError, ValueError):
+                    proc.stdin.close()
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+
+    selector = selectors.DefaultSelector()
+    assert proc.stdout is not None and proc.stderr is not None
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    open_streams = {"stdout": True, "stderr": True}
+    timed_out = False
+    stopped_early = False
+    grace_deadline: float | None = None
+    lease_error: BaseException | None = None
+
+    def _feed_stdout(data: bytes) -> None:
+        nonlocal stopped_early
+        if on_stdout is None:
+            out_collector.feed(data)
+            return
+        handler = on_stdout
+        result = handler.feed(data) if hasattr(handler, "feed") else handler(data)
+        if isinstance(result, (bytes, bytearray)):
+            out_collector.feed(bytes(result))
+        elif result is True:
+            out_collector.feed(data)
+            stopped_early = True
+        elif result is False or result is None:
+            out_collector.feed(data)
+        if getattr(handler, "done", False):
+            stopped_early = True
+
+    try:
+        while True:
+            if lease is not None:
+                try:
+                    lease()
+                except BaseException as exc:  # noqa: BLE001 - cleanup must still run
+                    lease_error = exc
+                    break
+            now = time.monotonic()
+            effective_deadline = deadline
+            if stopped_early and grace_deadline is not None:
+                effective_deadline = min(deadline, grace_deadline)
+            if now >= effective_deadline:
+                if not stopped_early:
+                    timed_out = True
+                break
+            events = selector.select(min(0.2, effective_deadline - now))
+            for key, _mask in events:
+                stream = key.fileobj
+                tag = key.data
+                for _ in range(16):
+                    try:
+                        chunk = os.read(stream.fileno(), 65536)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        with suppress(Exception):
+                            selector.unregister(stream)
+                        open_streams[tag] = False
+                        break
+                    if tag == "stdout":
+                        if not stopped_early:
+                            _feed_stdout(chunk)
+                            if stopped_early:
+                                grace_deadline = min(deadline, time.monotonic() + 0.15)
+                                break
+                    else:
+                        err_collector.feed(chunk)
+            if not open_streams["stdout"] and not open_streams["stderr"]:
+                break
+        if not timed_out and not stopped_early and lease_error is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        with suppress(Exception):
+            selector.close()
+        if timed_out or lease_error is not None:
+            _terminate_process_group(proc)
+        elif stopped_early:
+            if proc.poll() is None:
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.05)
+            for tag, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                if stream is None or not open_streams.get(tag, False):
+                    continue
+                for _ in range(16):
+                    try:
+                        chunk = os.read(stream.fileno(), 65536)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not chunk:
+                        open_streams[tag] = False
+                        break
+                    if tag == "stderr":
+                        err_collector.feed(chunk)
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+        else:
+            if proc.poll() is None:
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+        writer.join(timeout=1.0)
+        if not writer.is_alive() and proc.stdin is not None:
+            with suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.close()
+        for stream in (proc.stdout, proc.stderr):
+            with suppress(OSError):
+                if stream is not None:
+                    stream.close()
+
+    if on_stdout is not None and hasattr(on_stdout, "finish"):
+        try:
+            extra = on_stdout.finish()
+        except Exception:  # noqa: BLE001 - parser must not turn a transport result into a crash
+            extra = b""
+        if isinstance(extra, (bytes, bytearray)):
+            out_collector.feed(bytes(extra))
+
+    stdout_b, stdout_omitted, stdout_truncated = out_collector.render()
+    stderr_b, stderr_omitted, stderr_truncated = err_collector.render()
+    result = {
+        "argv": argv,
+        "returncode": proc.returncode,
+        "stdout": stdout_b,
+        "stderr": stderr_b,
+        "stdout_bytes": out_collector.total,
+        "stderr_bytes": err_collector.total,
+        "stdout_omitted_bytes": stdout_omitted,
+        "stderr_omitted_bytes": stderr_omitted,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+        "timed_out": timed_out,
+        "stopped_early": stopped_early,
+        "duration_sec": round(time.monotonic() - started, 4),
+    }
+    if lease_error is not None:
+        result["lease_error"] = lease_error
+    return result
 
 
 @functools.lru_cache(maxsize=1)

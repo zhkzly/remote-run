@@ -27,8 +27,25 @@ from remote_worker import (
 )
 
 HOST_TOP_KEYS = {"schema_version", "default_host", "hosts"}
-HOST_ENTRY_KEYS = {"ssh", "port", "root", "path", "env", "gpu", "note"}
+HOST_ENTRY_KEYS = {"ssh", "port", "root", "path", "env", "gpu", "note", "ssh_mux", "shell"}
 HOST_GPU_KEYS = {"devices", "locks_dir"}
+
+HOST_SSH_MUX_VALUES = ("managed", "config", "off")
+HOST_SHELL_VALUES = ("auto", "bash", "sh")
+DEFAULT_SSH_MUX = "managed"
+DEFAULT_SHELL = "auto"
+
+
+def validate_host_ssh_mux(value: object, label: str = "ssh_mux") -> str:
+    if not isinstance(value, str) or value not in HOST_SSH_MUX_VALUES:
+        raise ValueError(f"{label} must be one of {', '.join(HOST_SSH_MUX_VALUES)} (got {value!r})")
+    return value
+
+
+def validate_host_shell(value: object, label: str = "shell") -> str:
+    if not isinstance(value, str) or value not in HOST_SHELL_VALUES:
+        raise ValueError(f"{label} must be one of {', '.join(HOST_SHELL_VALUES)} (got {value!r})")
+    return value
 
 PROJECT_TOP_KEYS = {"schema_version", "project", "path", "env", "workspace", "sync", "pull"}
 PROJECT_WORKSPACE_KEYS = {"shared"}
@@ -224,6 +241,12 @@ def load_hosts_config(path: Path) -> tuple[str | None, dict[str, dict]]:
         host_note = raw.get("note", "")
         if not isinstance(host_note, str) or any(ord(c) < 32 for c in host_note):
             raise ValueError(f"hosts.{hname}.note must be a single-line string without control chars")
+        ssh_mux = validate_host_ssh_mux(
+            raw.get("ssh_mux", DEFAULT_SSH_MUX), f"hosts.{hname}.ssh_mux",
+        )
+        host_shell = validate_host_shell(
+            raw.get("shell", DEFAULT_SHELL), f"hosts.{hname}.shell",
+        )
         parsed[hname] = {
             "name": hname,
             "ssh": ssh,
@@ -233,6 +256,8 @@ def load_hosts_config(path: Path) -> tuple[str | None, dict[str, dict]]:
             "path": host_path,
             "env": host_env,
             "gpu": gpu_cfg,
+            "ssh_mux": ssh_mux,
+            "shell": host_shell,
         }
 
     default_host = cfg.get("default_host")
@@ -260,6 +285,10 @@ def render_hosts_toml(default_host: str | None, hosts: dict[str, dict]) -> str:
             lines.append(f"note = {toml_string(h['note'])}")
         if h.get("path"):
             lines.append(f"path = {toml_str_list(h['path'])}")
+        if h.get("ssh_mux", DEFAULT_SSH_MUX) != DEFAULT_SSH_MUX:
+            lines.append(f"ssh_mux = {toml_string(validate_host_ssh_mux(h['ssh_mux'], f'hosts.{hname}.ssh_mux'))}")
+        if h.get("shell", DEFAULT_SHELL) != DEFAULT_SHELL:
+            lines.append(f"shell = {toml_string(validate_host_shell(h['shell'], f'hosts.{hname}.shell'))}")
         lines.append("")
         if h.get("env"):
             lines.append(f"[hosts.{hk}.env]")
@@ -1033,6 +1062,8 @@ def redact_config_view(resolved: dict) -> dict:
             "port": host["port"],
             "root": host["root"],
             "note": host.get("note", ""),
+            "ssh_mux": host.get("ssh_mux", DEFAULT_SSH_MUX),
+            "shell": host.get("shell", DEFAULT_SHELL),
             "gpu_devices": host["gpu"]["devices"] if host["gpu"] else [],
         },
         "workspace": resolved["workspace"],
