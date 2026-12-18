@@ -10,8 +10,12 @@ import re
 import subprocess
 import tomllib
 
-from remote_worker import (
+from remote_run_local.core import (
     DEFAULT_REMOTE_ROOT,
+    DEFAULT_SHELL,
+    DEFAULT_SSH_MUX,
+    HOST_SHELL_VALUES,
+    HOST_SSH_MUX_VALUES,
     SCHEMA_VERSION,
     check_directory_chain,
     check_env_map,
@@ -21,6 +25,8 @@ from remote_worker import (
     rel_path,
     remote_path,
     validate_gpu_indices,
+    validate_host_shell,
+    validate_host_ssh_mux,
     validate_path_entry,
     validate_pattern,
     write_private_text,
@@ -30,23 +36,6 @@ HOST_TOP_KEYS = {"schema_version", "default_host", "hosts"}
 HOST_ENTRY_KEYS = {"ssh", "port", "root", "path", "env", "gpu", "note", "ssh_mux", "shell"}
 HOST_GPU_KEYS = {"devices", "locks_dir"}
 
-HOST_SSH_MUX_VALUES = ("managed", "config", "off")
-HOST_SHELL_VALUES = ("auto", "bash", "sh")
-DEFAULT_SSH_MUX = "managed"
-DEFAULT_SHELL = "auto"
-
-
-def validate_host_ssh_mux(value: object, label: str = "ssh_mux") -> str:
-    if not isinstance(value, str) or value not in HOST_SSH_MUX_VALUES:
-        raise ValueError(f"{label} must be one of {', '.join(HOST_SSH_MUX_VALUES)} (got {value!r})")
-    return value
-
-
-def validate_host_shell(value: object, label: str = "shell") -> str:
-    if not isinstance(value, str) or value not in HOST_SHELL_VALUES:
-        raise ValueError(f"{label} must be one of {', '.join(HOST_SHELL_VALUES)} (got {value!r})")
-    return value
-
 PROJECT_TOP_KEYS = {"schema_version", "project", "path", "env", "workspace", "sync", "pull"}
 PROJECT_WORKSPACE_KEYS = {"shared"}
 PROJECT_SYNC_KEYS = {"exclude", "preserve", "max_untracked_mib"}
@@ -55,14 +44,39 @@ PROJECT_PULL_KEYS = {"max_file_mib", "exclude"}
 REPO_BINDING_TOP_KEYS = {"schema_version", "default_host", "hosts"}
 CHECKOUT_BINDING_TOP_KEYS = {"schema_version", "default_host", "workspace", "hosts"}
 BINDING_HOST_SLOT_KEYS = {"host_endpoint", "gpus", "note", "path", "env"}
-LEGACY_REPO_BINDING_KEYS = {"schema_version", "host", "host_endpoint", "gpus", "note", "path", "env"}
-LEGACY_CHECKOUT_BINDING_KEYS = {"schema_version", "host", "host_endpoint", "workspace", "gpus", "note", "path", "env"}
 
 
 def host_endpoint_id(host: dict) -> str:
     """Stable endpoint identity so bindings never cross different SSH targets/roots sharing an alias."""
     port_s = str(host["port"]) if host.get("port") else ""
     return f"{host['ssh']}|{port_s}|{host['root']}"
+
+
+def slot_has_host_fields(slot: dict) -> bool:
+    return bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
+
+
+def slot_endpoint_ok(slot: dict | None, host_ep: str, *, in_catalog: bool = True) -> bool:
+    """Canonical endpoint-pin compatibility check for a binding host slot."""
+    if slot is None or not in_catalog:
+        return False
+    if slot_has_host_fields(slot):
+        return slot.get("host_endpoint") == host_ep
+    return not slot.get("host_endpoint") or slot.get("host_endpoint") == host_ep
+
+
+def match_binding_slot(slot: dict | None, host_name: str, host_ep: str) -> tuple[dict | None, str]:
+    """Return (matched_slot, reason) for one binding slot against the selected catalog host."""
+    if slot is None:
+        return None, ""
+    if slot_has_host_fields(slot) and slot.get("host_endpoint") != host_ep:
+        return None, (
+            f"host {host_name!r} endpoint does not match binding "
+            f"(re-run `remote-run bind --host {host_name}`)"
+        )
+    if slot.get("host_endpoint") and slot["host_endpoint"] != host_ep:
+        return None, f"host {host_name!r} endpoint changed since binding was saved"
+    return slot, ""
 
 
 def xdg_config_root() -> Path:
@@ -115,15 +129,9 @@ def check_schema_version(mapping: dict, label: str) -> None:
         raise ValueError(f"{label} requires integer schema_version = {SCHEMA_VERSION}")
     version = mapping["schema_version"]
     if type(version) is not int or version != SCHEMA_VERSION:
-        hint = (
-            " Migrate to schema_version = 2 (move host/env/gpu settings to `remote-run bind --scope repo`) "
-            "or remove legacy .remote-run.toml."
-            if version == 1
-            else ""
-        )
         raise ValueError(
             f"{label} schema_version must be integer {SCHEMA_VERSION} (got {version!r}; "
-            f"v1 configs are not supported in remote-run v2).{hint}"
+            f"v1 configs are not supported in remote-run v2)."
         )
 
 
@@ -286,9 +294,9 @@ def render_hosts_toml(default_host: str | None, hosts: dict[str, dict]) -> str:
         if h.get("path"):
             lines.append(f"path = {toml_str_list(h['path'])}")
         if h.get("ssh_mux", DEFAULT_SSH_MUX) != DEFAULT_SSH_MUX:
-            lines.append(f"ssh_mux = {toml_string(validate_host_ssh_mux(h['ssh_mux'], f'hosts.{hname}.ssh_mux'))}")
+            lines.append(f"ssh_mux = {toml_string(h['ssh_mux'])}")
         if h.get("shell", DEFAULT_SHELL) != DEFAULT_SHELL:
-            lines.append(f"shell = {toml_string(validate_host_shell(h['shell'], f'hosts.{hname}.shell'))}")
+            lines.append(f"shell = {toml_string(h['shell'])}")
         lines.append("")
         if h.get("env"):
             lines.append(f"[hosts.{hk}.env]")
@@ -525,34 +533,6 @@ def load_binding(scope: str, key: str) -> dict:
     label = str(path)
     check_schema_version(raw, label)
 
-    has_canonical = "hosts" in raw or "default_host" in raw
-    has_legacy = any(k in raw for k in ("host", "host_endpoint", "gpus", "note", "path", "env"))
-    if has_canonical and has_legacy:
-        raise ValueError(f"{label} mixes legacy flat binding keys with per-host [hosts.<name>] keys")
-
-    if has_legacy:
-        allowed_legacy = LEGACY_REPO_BINDING_KEYS if scope == "repo" else LEGACY_CHECKOUT_BINDING_KEYS
-        check_keys(raw, allowed_legacy, label)
-        host = identifier(raw["host"], f"{label} host") if "host" in raw else ""
-        workspace = identifier(raw["workspace"], f"{label} workspace") if "workspace" in raw else ""
-        slot_raw = {k: raw[k] for k in BINDING_HOST_SLOT_KEYS if k in raw}
-        has_host_fields = any(k in slot_raw for k in ("gpus", "path", "env", "note"))
-        if has_host_fields and (not host or not slot_raw.get("host_endpoint")):
-            raise ValueError(
-                f"{label} sets host-specific fields (gpus/path/env/note) and requires both 'host' and 'host_endpoint'"
-            )
-        hosts_map: dict[str, dict] = {}
-        if host:
-            hosts_map[host] = _parse_binding_slot(slot_raw, f"{label} [{host}]")
-        return {
-            "present": True,
-            "scope": scope,
-            "file": str(path),
-            "default_host": host,
-            "workspace": workspace,
-            "hosts": hosts_map,
-        }
-
     allowed_top = REPO_BINDING_TOP_KEYS if scope == "repo" else CHECKOUT_BINDING_TOP_KEYS
     check_keys(raw, allowed_top, label)
     default_host = identifier(raw["default_host"], f"{label} default_host") if "default_host" in raw else ""
@@ -760,124 +740,56 @@ def resolve_workspace_info(
     }
 
 
-def resolve_effective_config(
-    config_path: Path,
-    *,
-    repo_dir: Path | None = None,
-    cli_host: str | None = None,
-    workspace_override: str = "",
-    cli_gpus: list[int] | None = None,
-    cli_no_gpu: bool = False,
-    cli_paths: list[str] = (),
-    cli_env: dict[str, str] = None,
-    max_untracked_mib: int | None = None,
-    inspect_dirty: bool = False,
-    inspect_git_refs: bool = True,
-    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None = None,
-    _preloaded_repo: tuple[dict, dict, dict, dict] | None = None,
-) -> dict:
-    """Resolve and merge all 4 hierarchy levels with complete per-field provenance."""
-    if cli_no_gpu and cli_gpus is not None:
-        raise ValueError("Cannot combine --no-gpu with --gpus")
-    if _preloaded_catalog is not None:
-        default_host, hosts = _preloaded_catalog
-    else:
-        default_host, hosts = load_hosts_config(config_path)
-
-    if _preloaded_repo is not None:
-        repo_ctx, proj_cfg, repo_bind, checkout_bind = _preloaded_repo
-    elif repo_dir is not None:
-        repo_ctx = resolve_repo_context(repo_dir)
-        proj_cfg = load_project_config(repo_ctx["repo_root"])
-        repo_bind = load_binding("repo", repo_ctx["repo_binding_key"])
-        checkout_bind = load_binding("checkout", repo_ctx["checkout_binding_key"])
-    else:
-        repo_ctx = None
-        proj_cfg = empty_project_config()
-        repo_bind = empty_binding("repo")
-        checkout_bind = empty_binding("checkout")
-
-    host, host_origin = select_host_from_catalog(
-        default_host, hosts,
-        cli_host=cli_host,
-        checkout_host=checkout_bind["default_host"] or None,
-        repo_host=repo_bind["default_host"] or None,
-    )
-    gpu_managed = host["gpu"] is not None
-
-    # Bindings only contribute host-bound fields when targeting a slot for the SAME host alias AND endpoint identity!
+def _select_matching_slots(
+    repo_bind: dict,
+    checkout_bind: dict,
+    host: dict,
+) -> tuple[dict | None, bool, dict | None, bool, list[dict]]:
     target_ep = host_endpoint_id(host)
     skipped_bindings: list[dict] = []
 
-    def _match_binding_slot(b: dict) -> tuple[dict | None, dict | None]:
-        if not b["present"]:
-            return None, None
-        bhosts = b.get("hosts") or {}
+    def match_one(binding: dict) -> tuple[dict | None, bool, dict | None]:
+        if not binding["present"]:
+            return None, False, None
+        bhosts = binding.get("hosts") or {}
         if not bhosts:
-            return None, None
+            return None, False, None
         hname = host["name"]
         if hname in bhosts:
-            slot = bhosts[hname]
-            has_host_bound = bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
-            if has_host_bound and slot.get("host_endpoint") != target_ep:
-                return None, {
-                    "scope": b["scope"],
-                    "file": b["file"],
+            slot, reason = match_binding_slot(bhosts[hname], hname, target_ep)
+            if slot is None:
+                return None, False, {
+                    "scope": binding["scope"],
+                    "file": binding["file"],
                     "bound_host": hname,
-                    "reason": f"host {hname!r} endpoint does not match binding (re-run `remote-run bind --host {hname}`)",
+                    "reason": reason,
                 }
-            if slot.get("host_endpoint") and slot["host_endpoint"] != target_ep:
-                return None, {
-                    "scope": b["scope"],
-                    "file": b["file"],
-                    "bound_host": hname,
-                    "reason": f"host {hname!r} endpoint changed since binding was saved",
-                }
-            return slot, None
-        return None, {
-            "scope": b["scope"],
-            "file": b["file"],
+            return slot, True, None
+        return None, False, {
+            "scope": binding["scope"],
+            "file": binding["file"],
             "bound_hosts": sorted(bhosts),
-            "reason": f"selected host {hname!r} has no {b['scope']} binding slot (bound: {', '.join(sorted(bhosts))})",
+            "reason": f"selected host {hname!r} has no {binding['scope']} binding slot (bound: {', '.join(sorted(bhosts))})",
         }
 
-    repo_slot, repo_skip = _match_binding_slot(repo_bind)
-    repo_bind_active = repo_slot is not None
+    repo_slot, repo_active, repo_skip = match_one(repo_bind)
     if repo_skip is not None:
         skipped_bindings.append(repo_skip)
-    checkout_slot, co_skip = _match_binding_slot(checkout_bind)
-    checkout_bind_active = checkout_slot is not None
-    if co_skip is not None:
-        skipped_bindings.append(co_skip)
+    checkout_slot, checkout_active, checkout_skip = match_one(checkout_bind)
+    if checkout_skip is not None:
+        skipped_bindings.append(checkout_skip)
+    return repo_slot, repo_active, checkout_slot, checkout_active, skipped_bindings
 
-    # Workspace resolution: checkout binding's workspace is checkout-scoped (portable across hosts).
-    ws_info = (
-        resolve_workspace_info(
-            repo_ctx, proj_cfg, host,
-            workspace_override=workspace_override,
-            checkout_workspace=checkout_bind["workspace"] if checkout_bind["present"] else "",
-            inspect_dirty=inspect_dirty,
-            inspect_git_refs=inspect_git_refs,
-        )
-        if repo_ctx is not None
-        else None
-    )
 
-    # Validate invocation PATH & env.
-    norm_cli_paths = [
-        validate_path_entry(p, "invocation.path", allow_relative=repo_ctx is not None)
-        for p in cli_paths
-    ]
-    norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=gpu_managed)
-
-    # Validate project/binding env against GPU-managed host constraint.
-    if gpu_managed:
-        check_env_map(proj_cfg["env"], ".remote-run.toml [env]", reject_reserved=True, gpu_managed=True)
-        if repo_slot is not None:
-            check_env_map(repo_slot["env"], "repo binding [env]", reject_reserved=True, gpu_managed=True)
-        if checkout_slot is not None:
-            check_env_map(checkout_slot["env"], "checkout binding [env]", reject_reserved=True, gpu_managed=True)
-
+def _merge_path_and_env_layers(
+    *,
+    norm_cli_paths: list[str],
+    checkout_slot: dict | None,
+    repo_slot: dict | None,
+    proj_cfg: dict,
+    host: dict,
+    norm_cli_env: dict[str, str],
+) -> tuple[list[dict], dict[str, str], dict[str, str], str, str]:
     # PATH layers ordered highest -> lowest priority:
     # invocation -> checkout_binding -> repo_binding -> project -> host -> (ssh_base on worker)
     path_layers: list[dict] = []
@@ -916,8 +828,17 @@ def resolve_effective_config(
         note, note_origin = checkout_slot["note"], "checkout_binding"
     elif repo_slot is not None and repo_slot["note"]:
         note, note_origin = repo_slot["note"], "repo_binding"
+    return path_layers, config_env, env_origins, note, note_origin
 
-    # GPU selection: --no-gpu / --gpus -> checkout_binding -> repo_binding -> [] (CPU default)
+
+def _select_gpus(
+    *,
+    cli_no_gpu: bool,
+    cli_gpus: list[int] | None,
+    checkout_slot: dict | None,
+    repo_slot: dict | None,
+    host: dict,
+) -> tuple[list[int], str]:
     if cli_no_gpu:
         gpus, gpus_origin = [], "cli_no_gpu"
     elif cli_gpus is not None:
@@ -928,7 +849,7 @@ def resolve_effective_config(
         gpus, gpus_origin = list(repo_slot["gpus"]), "repo_binding"
     else:
         gpus, gpus_origin = [], "default_cpu"
-
+    gpu_managed = host["gpu"] is not None
     if gpus and not gpu_managed:
         raise ValueError(f"Host {host['name']!r} has no [gpu] configured; cannot request GPUs {gpus}")
     if gpus and gpu_managed:
@@ -938,6 +859,186 @@ def resolve_effective_config(
                 raise ValueError(
                     f"Requested GPU {idx} (from {gpus_origin}) is not in hosts.{host['name']}.gpu.devices {declared}"
                 )
+    return gpus, gpus_origin
+
+
+def _build_bound_hosts_summary(
+    *,
+    hosts: dict[str, dict],
+    repo_bind: dict,
+    checkout_bind: dict,
+    repo_ctx: dict | None,
+    selected_host: dict,
+) -> dict[str, dict]:
+    bound_hosts: dict[str, dict] = {}
+    if repo_ctx is None:
+        return bound_hosts
+    all_bound = sorted(set(repo_bind["hosts"]) | set(checkout_bind["hosts"]))
+    effective_default = checkout_bind["default_host"] or repo_bind["default_host"]
+    for hname in all_bound:
+        in_catalog = hname in hosts
+        cat_host = hosts.get(hname)
+        cat_ep = host_endpoint_id(cat_host) if cat_host is not None else ""
+        r_slot = repo_bind["hosts"].get(hname)
+        c_slot = checkout_bind["hosts"].get(hname)
+        scopes: list[str] = []
+        active_scopes: list[str] = []
+        ep_ok = in_catalog
+        eff_gpus = None
+        eff_note = ""
+        eff_paths: list[str] = []
+        eff_env_keys: set[str] = set()
+        if r_slot is not None:
+            scopes.append("repo")
+            if slot_endpoint_ok(r_slot, cat_ep, in_catalog=in_catalog):
+                active_scopes.append("repo")
+                eff_gpus = list(r_slot["gpus"]) if r_slot["gpus"] is not None else None
+                eff_note = r_slot["note"]
+                eff_paths = list(r_slot["path"])
+                eff_env_keys.update(r_slot["env"])
+            else:
+                ep_ok = False
+        if c_slot is not None:
+            scopes.append("checkout")
+            if slot_endpoint_ok(c_slot, cat_ep, in_catalog=in_catalog):
+                active_scopes.append("checkout")
+                if c_slot["gpus"] is not None:
+                    eff_gpus = list(c_slot["gpus"])
+                if c_slot["note"]:
+                    eff_note = c_slot["note"]
+                eff_paths = [*c_slot["path"], *eff_paths]
+                eff_env_keys.update(c_slot["env"])
+            else:
+                ep_ok = False
+        bound_hosts[hname] = {
+            "scopes": scopes,
+            "active_scopes": active_scopes,
+            "active": bool(active_scopes),
+            "in_catalog": in_catalog,
+            "endpoint_ok": ep_ok,
+            "is_default": hname == effective_default,
+            "is_selected": hname == selected_host["name"],
+            "host_note": cat_host["note"] if cat_host is not None else "",
+            "gpu_devices": cat_host["gpu"]["devices"] if (cat_host is not None and cat_host["gpu"]) else [],
+            "gpus": eff_gpus,
+            "note": eff_note,
+            "path": eff_paths,
+            "env_keys": sorted(eff_env_keys),
+        }
+    return bound_hosts
+
+
+def _reject_gpu_managed_cuda_env(mapping: dict[str, str], label: str) -> None:
+    if "CUDA_VISIBLE_DEVICES" in mapping:
+        raise ValueError(
+            f"{label} cannot set CUDA_VISIBLE_DEVICES on a GPU-managed host; use --gpus / --no-gpu"
+        )
+
+
+def _load_effective_layers(
+    config_path: Path,
+    repo_dir: Path | None,
+    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None,
+    _preloaded_repo: tuple[dict, dict, dict, dict] | None,
+) -> tuple[str | None, dict[str, dict], dict | None, dict, dict, dict]:
+    if _preloaded_catalog is not None:
+        default_host, hosts = _preloaded_catalog
+    else:
+        default_host, hosts = load_hosts_config(config_path)
+    if _preloaded_repo is not None:
+        repo_ctx, proj_cfg, repo_bind, checkout_bind = _preloaded_repo
+    elif repo_dir is not None:
+        repo_ctx = resolve_repo_context(repo_dir)
+        proj_cfg = load_project_config(repo_ctx["repo_root"])
+        repo_bind = load_binding("repo", repo_ctx["repo_binding_key"])
+        checkout_bind = load_binding("checkout", repo_ctx["checkout_binding_key"])
+    else:
+        repo_ctx = None
+        proj_cfg = empty_project_config()
+        repo_bind = empty_binding("repo")
+        checkout_bind = empty_binding("checkout")
+    return default_host, hosts, repo_ctx, proj_cfg, repo_bind, checkout_bind
+
+
+def resolve_effective_config(
+    config_path: Path,
+    *,
+    repo_dir: Path | None = None,
+    cli_host: str | None = None,
+    workspace_override: str = "",
+    cli_gpus: list[int] | None = None,
+    cli_no_gpu: bool = False,
+    cli_paths: list[str] = (),
+    cli_env: dict[str, str] = None,
+    max_untracked_mib: int | None = None,
+    inspect_dirty: bool = False,
+    inspect_git_refs: bool = True,
+    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None = None,
+    _preloaded_repo: tuple[dict, dict, dict, dict] | None = None,
+) -> dict:
+    """Resolve and merge all 4 hierarchy levels with complete per-field provenance."""
+    if cli_no_gpu and cli_gpus is not None:
+        raise ValueError("Cannot combine --no-gpu with --gpus")
+    default_host, hosts, repo_ctx, proj_cfg, repo_bind, checkout_bind = _load_effective_layers(
+        config_path, repo_dir, _preloaded_catalog, _preloaded_repo,
+    )
+
+    host, host_origin = select_host_from_catalog(
+        default_host, hosts,
+        cli_host=cli_host,
+        checkout_host=checkout_bind["default_host"] or None,
+        repo_host=repo_bind["default_host"] or None,
+    )
+    gpu_managed = host["gpu"] is not None
+
+    # Bindings only contribute host-bound fields when targeting a slot for the SAME host alias AND endpoint identity!
+    repo_slot, repo_bind_active, checkout_slot, checkout_bind_active, skipped_bindings = _select_matching_slots(
+        repo_bind, checkout_bind, host,
+    )
+
+    # Workspace resolution: checkout binding's workspace is checkout-scoped (portable across hosts).
+    ws_info = (
+        resolve_workspace_info(
+            repo_ctx, proj_cfg, host,
+            workspace_override=workspace_override,
+            checkout_workspace=checkout_bind["workspace"] if checkout_bind["present"] else "",
+            inspect_dirty=inspect_dirty,
+            inspect_git_refs=inspect_git_refs,
+        )
+        if repo_ctx is not None
+        else None
+    )
+
+    # Validate invocation PATH & env.
+    norm_cli_paths = [
+        validate_path_entry(p, "invocation.path", allow_relative=repo_ctx is not None)
+        for p in cli_paths
+    ]
+    norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=gpu_managed)
+
+    # Project/binding envs were fully validated on load; only enforce the GPU-managed host constraint here.
+    if gpu_managed:
+        _reject_gpu_managed_cuda_env(proj_cfg["env"], ".remote-run.toml [env]")
+        if repo_slot is not None:
+            _reject_gpu_managed_cuda_env(repo_slot["env"], "repo binding [env]")
+        if checkout_slot is not None:
+            _reject_gpu_managed_cuda_env(checkout_slot["env"], "checkout binding [env]")
+
+    path_layers, config_env, env_origins, note, note_origin = _merge_path_and_env_layers(
+        norm_cli_paths=norm_cli_paths,
+        checkout_slot=checkout_slot,
+        repo_slot=repo_slot,
+        proj_cfg=proj_cfg,
+        host=host,
+        norm_cli_env=norm_cli_env,
+    )
+    gpus, gpus_origin = _select_gpus(
+        cli_no_gpu=cli_no_gpu,
+        cli_gpus=cli_gpus,
+        checkout_slot=checkout_slot,
+        repo_slot=repo_slot,
+        host=host,
+    )
 
     eff_max_untracked = (
         max_untracked_mib if max_untracked_mib is not None else proj_cfg["sync"]["max_untracked_mib"]
@@ -955,70 +1056,13 @@ def resolve_effective_config(
         "max_file_mib": proj_cfg["pull"]["max_file_mib"],
         "exclude": list(proj_cfg["pull"]["exclude"]),
     }
-
-    bound_hosts: dict[str, dict] = {}
-    if repo_ctx is not None:
-        all_bound = sorted(set(repo_bind["hosts"]) | set(checkout_bind["hosts"]))
-        effective_default = checkout_bind["default_host"] or repo_bind["default_host"]
-
-        def _slot_endpoint_ok(slot: dict, in_cat: bool, cat_ep: str) -> bool:
-            if not in_cat:
-                return False
-            has_host_bound = bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
-            if has_host_bound:
-                return slot.get("host_endpoint") == cat_ep
-            return not slot.get("host_endpoint") or slot["host_endpoint"] == cat_ep
-
-        for hname in all_bound:
-            in_catalog = hname in hosts
-            cat_host = hosts.get(hname)
-            cat_ep = host_endpoint_id(cat_host) if cat_host is not None else ""
-            r_slot = repo_bind["hosts"].get(hname)
-            c_slot = checkout_bind["hosts"].get(hname)
-            scopes: list[str] = []
-            active_scopes: list[str] = []
-            ep_ok = in_catalog
-            eff_gpus = None
-            eff_note = ""
-            eff_paths: list[str] = []
-            eff_env_keys: set[str] = set()
-            if r_slot is not None:
-                scopes.append("repo")
-                if _slot_endpoint_ok(r_slot, in_catalog, cat_ep):
-                    active_scopes.append("repo")
-                    eff_gpus = list(r_slot["gpus"]) if r_slot["gpus"] is not None else None
-                    eff_note = r_slot["note"]
-                    eff_paths = list(r_slot["path"])
-                    eff_env_keys.update(r_slot["env"])
-                else:
-                    ep_ok = False
-            if c_slot is not None:
-                scopes.append("checkout")
-                if _slot_endpoint_ok(c_slot, in_catalog, cat_ep):
-                    active_scopes.append("checkout")
-                    if c_slot["gpus"] is not None:
-                        eff_gpus = list(c_slot["gpus"])
-                    if c_slot["note"]:
-                        eff_note = c_slot["note"]
-                    eff_paths = [*c_slot["path"], *eff_paths]
-                    eff_env_keys.update(c_slot["env"])
-                else:
-                    ep_ok = False
-            bound_hosts[hname] = {
-                "scopes": scopes,
-                "active_scopes": active_scopes,
-                "active": bool(active_scopes),
-                "in_catalog": in_catalog,
-                "endpoint_ok": ep_ok,
-                "is_default": hname == effective_default,
-                "is_selected": hname == host["name"],
-                "host_note": cat_host["note"] if cat_host is not None else "",
-                "gpu_devices": cat_host["gpu"]["devices"] if (cat_host is not None and cat_host["gpu"]) else [],
-                "gpus": eff_gpus,
-                "note": eff_note,
-                "path": eff_paths,
-                "env_keys": sorted(eff_env_keys),
-            }
+    bound_hosts = _build_bound_hosts_summary(
+        hosts=hosts,
+        repo_bind=repo_bind,
+        checkout_bind=checkout_bind,
+        repo_ctx=repo_ctx,
+        selected_host=host,
+    )
 
     return {
         "config_path": str(config_path),

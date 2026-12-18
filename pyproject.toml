@@ -17,5 +17,5 @@ remote-run = "remote_run:main"
 remote-run-mcp = "remote_run_mcp:main"
 
 [tool.setuptools]
-py-modules = ["remote_run", "remote_run_mcp", "remote_worker"]
-packages = ["remote_run_local"]
+py-modules = ["remote_run", "remote_run_mcp"]
+packages = ["remote_run_local", "remote_run_local.worker", "remote_run_local.shell", "remote_run_local.service"]

@@ -14,6 +14,7 @@ import threading
 import time
 
 from remote_run_local import __version__
+from remote_run_local.core import HOST_SHELL_VALUES, HOST_SSH_MUX_VALUES, MAX_SHELL_COMMAND_BYTES
 
 CLI = str(Path(__file__).resolve().parent / "remote_run.py")
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2024-11-05")
@@ -21,32 +22,39 @@ STDOUT_LOCK = threading.Lock()
 CONTROL_TOOLS = {"remote_hosts", "remote_cancel"}
 MAX_PENDING = 32
 MAX_REQUEST_BYTES = 1024 * 1024
-MAX_SHELL_COMMAND_BYTES = 64 * 1024
 REQUEST = threading.local()
+
+_P_CONFIG = {"type": "string"}
+_P_REPO = {"type": "string"}
+_P_HOST = {"type": "string"}
+_P_WS = {"type": "string"}
+_P_GPUS = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+_P_PATHS = {"type": "array", "items": {"type": "string"}}
+_P_ENV = {"type": "object", "additionalProperties": {"type": "string"}}
 
 TOOLS = [
     {
         "name": "remote_hosts",
-        "description": "List configured hosts (`configured=false` if none).",
+        "description": "List configured hosts.",
         "inputSchema": {
             "type": "object",
-            "properties": {"config": {"type": "string", "description": "hosts.toml"}},
+            "properties": {"config": _P_CONFIG},
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "remote_host_probe",
-        "description": "Read-only SSH probe (shell tier, tools, resources, Windows).",
+        "description": "Read-only SSH probe.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "SSH alias or user@host"},
-                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "SSH port"},
-                "root": {"type": "string", "description": "Candidate remote root"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
-                "ssh_mux": {"type": "string", "enum": ["managed", "config", "off"], "description": "SSH mux policy (def: matched host/managed)"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "target": {"type": "string"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "root": {"type": "string"},
+                "paths": _P_PATHS,
+                "ssh_mux": {"type": "string", "enum": ["managed", "config", "off"], "description": "SSH mux policy"},
+                "config": _P_CONFIG,
             },
             "required": ["target"],
             "additionalProperties": False,
@@ -59,26 +67,26 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Host alias"},
-                "ssh": {"type": "string", "description": "SSH target (req on create)"},
+                "name": {"type": "string"},
+                "ssh": {"type": "string", "description": "Req on create"},
                 "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                 "clear_port": {"type": "boolean"},
-                "root": {"type": "string", "description": "Remote state root"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "GPU indices"},
+                "root": {"type": "string"},
+                "gpus": _P_GPUS,
                 "clear_gpus": {"type": "boolean"},
-                "locks_dir": {"type": "string", "description": "GPU locks dir"},
+                "locks_dir": {"type": "string"},
                 "clear_locks_dir": {"type": "boolean"},
-                "note": {"type": "string", "description": "Machine note"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH"},
-                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH"},
-                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret env"},
+                "note": {"type": "string"},
+                "paths": _P_PATHS,
+                "add_paths": {**_P_PATHS, "description": "Append PATH"},
+                "remove_paths": {**_P_PATHS, "description": "Remove PATH"},
+                "env_vars": _P_ENV,
                 "unset_env": {"type": "array", "items": {"type": "string"}},
                 "default": {"type": "boolean"},
                 "replace": {"type": "boolean"},
                 "ssh_mux": {"type": "string", "enum": ["managed", "config", "off"], "description": "SSH mux policy"},
                 "shell": {"type": "string", "enum": ["auto", "bash", "sh"], "description": "Shell policy"},
-                "config": {"type": "string"},
+                "config": _P_CONFIG,
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -91,21 +99,21 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
+                "repo": _P_REPO,
                 "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Default 'checkout'"},
-                "host": {"type": "string"},
-                "workspace": {"type": "string", "description": "Workspace ID (checkout only)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                "host": _P_HOST,
+                "workspace": {**_P_WS, "description": "Checkout only"},
+                "gpus": _P_GPUS,
                 "clear_gpus": {"type": "boolean"},
-                "note": {"type": "string", "description": "Project env/data note"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Replace PATH"},
-                "add_paths": {"type": "array", "items": {"type": "string"}, "description": "Append PATH"},
-                "remove_paths": {"type": "array", "items": {"type": "string"}, "description": "Remove PATH"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Non-secret env"},
+                "note": {"type": "string"},
+                "paths": _P_PATHS,
+                "add_paths": {**_P_PATHS, "description": "Append PATH"},
+                "remove_paths": {**_P_PATHS, "description": "Remove PATH"},
+                "env_vars": _P_ENV,
                 "unset_env": {"type": "array", "items": {"type": "string"}},
                 "default": {"type": "boolean"},
                 "replace": {"type": "boolean"},
-                "config": {"type": "string"},
+                "config": _P_CONFIG,
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -118,9 +126,9 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
+                "repo": _P_REPO,
                 "scope": {"type": "string", "enum": ["checkout", "repo"], "description": "Default 'checkout'"},
-                "host": {"type": "string"},
+                "host": _P_HOST,
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -133,15 +141,15 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
-                "host": {"type": "string"},
-                "workspace": {"type": "string"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                "repo": _P_REPO,
+                "host": _P_HOST,
+                "workspace": _P_WS,
+                "gpus": _P_GPUS,
                 "no_gpu": {"type": "boolean"},
-                "paths": {"type": "array", "items": {"type": "string"}},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}},
+                "paths": _P_PATHS,
+                "env_vars": _P_ENV,
                 "max_untracked_mib": {"type": "integer", "minimum": 0},
-                "config": {"type": "string"},
+                "config": _P_CONFIG,
             },
             "additionalProperties": False,
         },
@@ -149,19 +157,19 @@ TOOLS = [
     },
     {
         "name": "remote_doctor",
-        "description": "Read-only SSH/tools/checks/resources/GPU doctor (`all_hosts` fleet; shell hosts -> shell_ready).",
+        "description": "Read-only SSH/tools/checks/resources/GPU doctor (`all_hosts` fleet).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
-                "host": {"type": "string", "description": "Host alias"},
-                "workspace": {"type": "string", "description": "Workspace ID"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
+                "repo": _P_REPO,
+                "host": _P_HOST,
+                "workspace": _P_WS,
+                "paths": _P_PATHS,
                 "check_cmds": {"type": "array", "items": {"type": "string"}, "description": "Executables to verify"},
-                "check_paths": {"type": "array", "items": {"type": "string"}, "description": "shared:, workspace:, env:, /..., ~/..."},
-                "session": {"type": "string", "description": "Session (saved cwd)"},
-                "all_hosts": {"type": "boolean", "description": "Probe all hosts"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "check_paths": {"type": "array", "items": {"type": "string"}, "description": "shared:,workspace:,env:,/...,~/..."},
+                "session": {"type": "string"},
+                "all_hosts": {"type": "boolean"},
+                "config": _P_CONFIG,
             },
             "additionalProperties": False,
         },
@@ -173,12 +181,12 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
-                "host": {"type": "string", "description": "Host alias"},
-                "workspace": {"type": "string", "description": "Workspace ID"},
+                "repo": _P_REPO,
+                "host": _P_HOST,
+                "workspace": _P_WS,
                 "dry_run": {"type": "boolean", "description": "Preview only"},
-                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Untracked MiB cap"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "max_untracked_mib": {"type": "integer", "minimum": 0},
+                "config": _P_CONFIG,
             },
             "required": ["repo"],
             "additionalProperties": False,
@@ -191,40 +199,18 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
-                "source": {"type": "string", "description": "Local file/dir"},
-                "dest": {"type": "string", "description": "Remote rel path (req if external)"},
-                "host": {"type": "string", "description": "Host alias"},
-                "target": {"type": "string", "enum": ["shared", "workspace"], "description": "Default 'shared' (workspace blocked if active)"},
-                "workspace": {"type": "string", "description": "Workspace ID"},
-                "overwrite": {"type": "boolean", "description": "Replace existing (blocked if active)"},
-                "compress": {"type": "boolean", "description": "Rsync compression"},
+                "repo": _P_REPO,
+                "source": {"type": "string"},
+                "dest": {"type": "string"},
+                "host": _P_HOST,
+                "target": {"type": "string", "enum": ["shared", "workspace"], "description": "Default 'shared'"},
+                "workspace": _P_WS,
+                "overwrite": {"type": "boolean", "description": "Replace existing"},
+                "compress": {"type": "boolean"},
                 "dry_run": {"type": "boolean", "description": "Preview only"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "config": _P_CONFIG,
             },
             "required": ["repo", "source"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
-    },
-    {
-        "name": "remote_transfer",
-        "description": "Host-to-host relay (SHA-256 checks).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "repo": {"type": "string", "description": "Repo abs path"},
-                "from_host": {"type": "string", "description": "Source host"},
-                "to_host": {"type": "string", "description": "Dest host"},
-                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Relative paths"},
-                "scope": {"type": "string", "enum": ["workspace", "shared"], "description": "Default 'workspace'"},
-                "from_workspace": {"type": "string", "description": "Source workspace ID"},
-                "to_workspace": {"type": "string", "description": "Dest workspace ID"},
-                "overwrite": {"type": "boolean", "description": "Replace differing (blocked if active)"},
-                "dry_run": {"type": "boolean", "description": "Preview only"},
-                "config": {"type": "string", "description": "hosts.toml"},
-            },
-            "required": ["repo", "from_host", "to_host", "paths"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
@@ -235,26 +221,26 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Repo abs path (omit for ad-hoc)"},
-                "host": {"type": "string", "description": "Host alias"},
-                "workspace": {"type": "string", "description": "Workspace ID"},
-                "remote_dir": {"type": "string", "description": "Remote dir (ad-hoc only)"},
-                "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Argv (xor shell)"},
-                "shell": {"type": "string", "minLength": 1, "description": "Bash cmd (xor argv)"},
-                "no_sync": {"type": "boolean", "description": "Skip sync"},
-                "session": {"type": "string", "description": "Session name"},
-                "wait": {"type": "number", "minimum": 0, "description": "Wait sec (0=async, def 15)"},
-                "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "GPU indices"},
-                "no_gpu": {"type": "boolean", "description": "Force CPU"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Extra PATHs"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Literal env vars"},
-                "run_id": {"type": "string", "description": "Retry run_id"},
-                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Tail log bytes (def 8192)"},
-                "raw_log": {"type": "boolean", "description": "Keep CR bytes"},
-                "max_untracked_mib": {"type": "integer", "minimum": 0, "description": "Untracked MiB cap"},
-                "if_busy": {"type": "string", "enum": ["queue", "fail"], "description": "Busy policy: 'queue' (def) or 'fail'"},
+                "repo": {**_P_REPO, "description": "Omit for ad-hoc"},
+                "host": _P_HOST,
+                "workspace": _P_WS,
+                "remote_dir": {"type": "string"},
+                "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Argv xor shell"},
+                "shell": {"type": "string", "minLength": 1, "description": "Shell xor argv"},
+                "no_sync": {"type": "boolean"},
+                "session": {"type": "string"},
+                "wait": {"type": "number", "minimum": 0, "description": "0=async (def 15)"},
+                "gpus": _P_GPUS,
+                "no_gpu": {"type": "boolean"},
+                "paths": _P_PATHS,
+                "env_vars": _P_ENV,
+                "run_id": {"type": "string"},
+                "tail_bytes": {"type": "integer", "minimum": 0},
+                "raw_log": {"type": "boolean"},
+                "max_untracked_mib": {"type": "integer", "minimum": 0},
+                "if_busy": {"type": "string", "enum": ["queue", "fail"], "description": "queue (def) or fail"},
                 "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "description": "Max run seconds after lock"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "config": _P_CONFIG,
             },
             "oneOf": [
                 {"required": ["argv"], "not": {"required": ["shell"]}},
@@ -266,18 +252,18 @@ TOOLS = [
     },
     {
         "name": "remote_shell",
-        "description": "Direct host-shell (no sync/worker); isError=false when completed, true on failures.",
+        "description": "Direct host-shell (no sync/worker); isError=false when completed.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "Shell command to evaluate (<=64 KiB)"},
-                "host": {"type": "string", "description": "Host alias"},
-                "session": {"type": "string", "description": "Session name"},
-                "cwd": {"type": "string", "description": "Remote cwd (not managed root)"},
-                "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "description": "Seconds (def 60)"},
-                "max_output_bytes": {"type": "integer", "minimum": 256, "maximum": 262144, "description": "Bytes/stream (def 32768)"},
-                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Per-call env vars"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "command": {"type": "string", "minLength": 1, "maxLength": 65536},
+                "host": _P_HOST,
+                "session": {"type": "string"},
+                "cwd": {"type": "string", "description": "Not managed root"},
+                "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
+                "max_output_bytes": {"type": "integer", "minimum": 256, "maximum": 262144},
+                "env_vars": _P_ENV,
+                "config": _P_CONFIG,
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -290,18 +276,18 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Run ID (omit to list)"},
-                "host": {"type": "string", "description": "Host alias (inferred if omitted)"},
-                "repo": {"type": "string", "description": "Repo for host/filter"},
-                "project": {"type": "string", "description": "project_id filter"},
-                "wait": {"type": "number", "minimum": 0, "description": "Wait sec (<=90 over MCP)"},
-                "offset": {"type": "integer", "minimum": 0, "description": "Log byte offset"},
-                "tail_bytes": {"type": "integer", "minimum": 0, "description": "Max log bytes (def 8192)"},
-                "raw_log": {"type": "boolean", "description": "Keep CR bytes"},
-                "log_grep": {"type": "string", "description": "Regex include filter (tail)"},
-                "log_exclude": {"type": "string", "description": "Regex exclude filter (tail)"},
-                "limit": {"type": "integer", "minimum": 1, "description": "Max listed (def 20)"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "run_id": {"type": "string"},
+                "host": {**_P_HOST, "description": "Inferred if omitted"},
+                "repo": _P_REPO,
+                "project": {"type": "string"},
+                "wait": {"type": "number", "minimum": 0},
+                "offset": {"type": "integer", "minimum": 0},
+                "tail_bytes": {"type": "integer", "minimum": 0},
+                "raw_log": {"type": "boolean"},
+                "log_grep": {"type": "string"},
+                "log_exclude": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1},
+                "config": _P_CONFIG,
             },
             "additionalProperties": False,
         },
@@ -313,11 +299,11 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Run ID"},
-                "host": {"type": "string", "description": "Host alias (inferred if omitted)"},
-                "repo": {"type": "string", "description": "Repo for host lookup"},
-                "grace_sec": {"type": "number", "minimum": 0, "maximum": 60, "description": "TERM->KILL sec (def 1.5, max 60)"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "run_id": {"type": "string"},
+                "host": {**_P_HOST, "description": "Inferred if omitted"},
+                "repo": _P_REPO,
+                "grace_sec": {"type": "number", "minimum": 0, "maximum": 60},
+                "config": _P_CONFIG,
             },
             "required": ["run_id"],
             "additionalProperties": False,
@@ -330,17 +316,17 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_id": {"type": "string", "description": "Run ID (opt w/ repo+shared_paths)"},
-                "destination": {"type": "string", "description": "Local dest (new unless force)"},
-                "host": {"type": "string", "description": "Host alias (inferred if omitted)"},
-                "repo": {"type": "string", "description": "Repo abs path (req without run_id)"},
-                "max_file_mib": {"type": "integer", "minimum": 0, "description": "Artifact MiB cap"},
-                "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Exact artifact paths"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace paths -> DEST/workspace/"},
-                "shared_paths": {"type": "array", "items": {"type": "string"}, "description": "shared/ paths -> DEST/shared/"},
-                "paths_only": {"type": "boolean", "description": "Skip logs/artifacts"},
-                "force": {"type": "boolean", "description": "Merge into existing dest"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "run_id": {"type": "string"},
+                "destination": {"type": "string", "description": "New unless force"},
+                "host": {**_P_HOST, "description": "Inferred if omitted"},
+                "repo": _P_REPO,
+                "max_file_mib": {"type": "integer", "minimum": 0},
+                "artifacts": {"type": "array", "items": {"type": "string"}},
+                "paths": {**_P_PATHS, "description": "To DEST/workspace/"},
+                "shared_paths": {"type": "array", "items": {"type": "string"}, "description": "To DEST/shared/"},
+                "paths_only": {"type": "boolean"},
+                "force": {"type": "boolean"},
+                "config": _P_CONFIG,
             },
             "required": ["destination"],
             "additionalProperties": False,
@@ -353,14 +339,14 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "reset"], "description": "Operation"},
-                "name": {"type": "string", "description": "Session name (req for reset)"},
-                "host": {"type": "string", "description": "Host alias"},
-                "repo": {"type": "string", "description": "Local repo"},
-                "workspace": {"type": "string", "description": "Workspace ID"},
-                "remote_dir": {"type": "string", "description": "Remote dir"},
-                "scope": {"type": "string", "enum": ["worker", "shell"], "description": "worker or shell (default worker)"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "action": {"type": "string", "enum": ["list", "reset"]},
+                "name": {"type": "string", "description": "Req for reset"},
+                "host": _P_HOST,
+                "repo": _P_REPO,
+                "workspace": _P_WS,
+                "remote_dir": {"type": "string"},
+                "scope": {"type": "string", "enum": ["worker", "shell"], "description": "worker|shell (def worker)"},
+                "config": _P_CONFIG,
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -373,12 +359,12 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "host": {"type": "string", "description": "Host alias"},
-                "repo": {"type": "string", "description": "Local repo"},
-                "days": {"type": "number", "minimum": 0, "description": "Age days (def 14)"},
-                "apply": {"type": "boolean", "description": "Actually delete (def false)"},
-                "verbose": {"type": "boolean", "description": "Full skipped list"},
-                "config": {"type": "string", "description": "hosts.toml"},
+                "host": _P_HOST,
+                "repo": _P_REPO,
+                "days": {"type": "number", "minimum": 0},
+                "apply": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
+                "config": _P_CONFIG,
             },
             "additionalProperties": False,
         },
@@ -582,272 +568,322 @@ def run_service_subprocess(op: str, params: dict, timeout: float = 180) -> tuple
     return proc.returncode, stdout.strip(), stderr.strip()
 
 
-def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
-    check_allowed_keys(args, name)
-    timeout = 180.0
-    if name == "remote_hosts":
-        return "hosts", {"config": str_arg(args, "config")}, 30.0
-    if name == "remote_host_probe":
-        return "host_probe", {
-            "target": str_arg(args, "target", required=True),
-            "port": int_arg(args, "port", minimum=1),
-            "root": str_arg(args, "root") or "",
-            "paths": str_list_arg(args, "paths") or [],
-            "ssh_mux": enum_arg(args, "ssh_mux", ("managed", "config", "off"), default=None),
-            "config": str_arg(args, "config"),
-        }, 90.0
-    if name == "remote_host_upsert":
-        return "host_upsert", {
-            "name": str_arg(args, "name", required=True),
-            "ssh": str_arg(args, "ssh") or "",
-            "port": int_arg(args, "port", minimum=1),
-            "clear_port": bool_arg(args, "clear_port"),
-            "root": str_arg(args, "root") or "",
-            "gpus": int_list_arg(args, "gpus", non_empty=True),
-            "clear_gpus": bool_arg(args, "clear_gpus"),
-            "locks_dir": str_arg(args, "locks_dir") or "",
-            "clear_locks_dir": bool_arg(args, "clear_locks_dir"),
-            "note": str_arg(args, "note"),
-            "paths": str_list_arg(args, "paths"),
-            "add_paths": str_list_arg(args, "add_paths") or [],
-            "remove_paths": str_list_arg(args, "remove_paths") or [],
-            "env_vars": env_map_arg(args, "env_vars"),
-            "unset_env": str_list_arg(args, "unset_env") or [],
-            "default": bool_arg(args, "default"),
-            "replace": bool_arg(args, "replace"),
-            "ssh_mux": enum_arg(args, "ssh_mux", ("managed", "config", "off"), default=None),
-            "shell": enum_arg(args, "shell", ("auto", "bash", "sh"), default=None),
-            "config": str_arg(args, "config"),
-        }, 30.0
-    if name == "remote_bind":
-        return "bind", {
-            "repo": str_arg(args, "repo", required=True),
-            "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
-            "host": str_arg(args, "host") or "",
-            "workspace": str_arg(args, "workspace") or "",
-            "gpus": int_list_arg(args, "gpus", non_empty=True),
-            "clear_gpus": bool_arg(args, "clear_gpus"),
-            "note": str_arg(args, "note"),
-            "paths": str_list_arg(args, "paths"),
-            "add_paths": str_list_arg(args, "add_paths") or [],
-            "remove_paths": str_list_arg(args, "remove_paths") or [],
-            "env_vars": env_map_arg(args, "env_vars"),
-            "unset_env": str_list_arg(args, "unset_env") or [],
-            "default": bool_arg(args, "default"),
-            "replace": bool_arg(args, "replace"),
-            "config": str_arg(args, "config"),
-        }, 30.0
-    if name == "remote_unbind":
-        return "unbind", {
-            "repo": str_arg(args, "repo", required=True),
-            "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
-            "host": str_arg(args, "host") or "",
-        }, 30.0
-    if name == "remote_config":
-        return "config", {
-            "repo": str_arg(args, "repo") or None,
-            "host": str_arg(args, "host"),
-            "workspace": str_arg(args, "workspace") or "",
-            "gpus": int_list_arg(args, "gpus", non_empty=True),
-            "no_gpu": bool_arg(args, "no_gpu"),
-            "paths": str_list_arg(args, "paths") or [],
-            "env_vars": env_map_arg(args, "env_vars"),
-            "max_untracked_mib": int_arg(args, "max_untracked_mib"),
-            "config": str_arg(args, "config"),
-        }, 30.0
-    if name == "remote_doctor":
-        return "doctor", {
-            "repo": str_arg(args, "repo") or None,
-            "host": str_arg(args, "host"),
-            "workspace": str_arg(args, "workspace") or "",
-            "paths": str_list_arg(args, "paths") or [],
-            "check_cmds": str_list_arg(args, "check_cmds") or [],
-            "check_paths": str_list_arg(args, "check_paths") or [],
-            "session": str_arg(args, "session") or "",
-            "all_hosts": bool_arg(args, "all_hosts"),
-            "config": str_arg(args, "config"),
-        }, 90.0
-    if name == "remote_sync":
-        return "sync", {
-            "repo": str_arg(args, "repo", required=True),
-            "host": str_arg(args, "host"),
-            "workspace": str_arg(args, "workspace") or "",
-            "dry_run": bool_arg(args, "dry_run"),
-            "max_untracked_mib": int_arg(args, "max_untracked_mib"),
-            "config": str_arg(args, "config"),
-        }, 300.0
-    if name == "remote_push":
-        return "push", {
-            "repo": str_arg(args, "repo", required=True),
-            "source": str_arg(args, "source", required=True),
-            "dest": str_arg(args, "dest") or "",
-            "host": str_arg(args, "host"),
-            "target": enum_arg(args, "target", ("shared", "workspace"), default="shared"),
-            "workspace": str_arg(args, "workspace") or "",
-            "overwrite": bool_arg(args, "overwrite"),
-            "compress": bool_arg(args, "compress"),
-            "dry_run": bool_arg(args, "dry_run"),
-            "config": str_arg(args, "config"),
-            "emit_progress": False,
-        }, 600.0
-    if name == "remote_transfer":
-        paths = str_list_arg(args, "paths")
-        if not paths:
-            raise ValueError("remote_transfer requires non-empty 'paths'")
-        return "transfer", {
-            "from_host": str_arg(args, "from_host", required=True),
-            "to_host": str_arg(args, "to_host", required=True),
-            "paths": paths,
-            "repo": str_arg(args, "repo", required=True),
-            "scope": enum_arg(args, "scope", ("workspace", "shared"), default="workspace"),
-            "from_workspace": str_arg(args, "from_workspace") or "",
-            "to_workspace": str_arg(args, "to_workspace") or "",
-            "overwrite": bool_arg(args, "overwrite"),
-            "dry_run": bool_arg(args, "dry_run"),
-            "config": str_arg(args, "config"),
-            "emit_progress": False,
-        }, 600.0
-    if name == "remote_exec":
-        repo = str_arg(args, "repo") or None
-        no_sync = bool_arg(args, "no_sync")
-        no_project = repo is None
-        if no_project and not no_sync:
-            raise ValueError("remote_exec requires 'repo' when no_sync is false; pass no_sync=true for ad-hoc runs")
-        # Reject explicit null or simultaneous key presence (matches JSON Schema `oneOf`).
-        has_argv_key = "argv" in args
-        has_shell_key = "shell" in args
-        if has_argv_key and has_shell_key:
-            raise ValueError("Provide either 'argv' OR 'shell', never both")
-        if not has_argv_key and not has_shell_key:
-            raise ValueError("Provide either non-empty 'argv' or non-empty 'shell'")
-        argv = str_list_arg(args, "argv") if has_argv_key else None
-        shell = str_arg(args, "shell", required=True) if has_shell_key else None
-        if has_argv_key and not argv:
-            raise ValueError("argv must be a non-empty array of strings")
-        shell_str = shell or ""
-        wait = num_arg(args, "wait", 15.0)
-        timeout = max(300.0, wait + 180.0)
-        timeout_sec = None
-        if "timeout_sec" in args and args["timeout_sec"] is not None:
-            timeout_sec = num_arg(args, "timeout_sec", 0.0)
-            if timeout_sec <= 0:
-                raise ValueError("timeout_sec must be > 0")
-        raw_tail = int_arg(args, "tail_bytes")
-        return "exec", {
-            "repo": repo,
-            "host": str_arg(args, "host"),
-            "workspace": str_arg(args, "workspace") or "",
-            "remote_dir": str_arg(args, "remote_dir") or "",
-            "argv": argv,
-            "shell": shell_str,
-            "no_sync": no_sync,
-            "no_project": no_project,
-            "session": str_arg(args, "session") or "",
-            "wait": wait,
-            "gpus": int_list_arg(args, "gpus", non_empty=True),
-            "no_gpu": bool_arg(args, "no_gpu"),
-            "paths": str_list_arg(args, "paths") or [],
-            "env_vars": env_map_arg(args, "env_vars"),
-            "run_id": str_arg(args, "run_id") or "",
-            "tail_bytes": 8192 if raw_tail is None else raw_tail,
-            "raw_log": bool_arg(args, "raw_log"),
-            "max_untracked_mib": int_arg(args, "max_untracked_mib"),
-            "if_busy": enum_arg(args, "if_busy", ("queue", "fail"), default="queue"),
-            "timeout_sec": timeout_sec,
-            "config": str_arg(args, "config"),
-            "emit_banner": False,
-        }, timeout
-    if name == "remote_shell":
-        command = str_arg(args, "command", required=True)
-        if "\x00" in command:
-            raise ValueError("command cannot contain NUL bytes")
-        if len(command.encode("utf-8", "surrogateescape")) > MAX_SHELL_COMMAND_BYTES:
-            raise ValueError(f"command exceeds maximum length of {MAX_SHELL_COMMAND_BYTES} bytes")
-        timeout_sec = num_arg(args, "timeout_sec", 60.0)
-        if "timeout_sec" in args and args["timeout_sec"] is not None and timeout_sec <= 0:
+def _s(args: dict, key: str, default: str = "") -> str:
+    return str_arg(args, key) or default
+
+
+def _s_opt(args: dict, key: str) -> str | None:
+    return str_arg(args, key) or None
+
+
+def _l(args: dict, key: str) -> list[str]:
+    return str_list_arg(args, key) or []
+
+
+def _int_or(args: dict, key: str, default: int, *, minimum: int = 0) -> int:
+    val = int_arg(args, key, minimum=minimum)
+    return default if val is None else val
+
+
+def _t_hosts(args: dict):
+    return "hosts", {"config": str_arg(args, "config")}, 30.0
+
+
+def _t_host_probe(args: dict):
+    return "host_probe", {
+        "target": str_arg(args, "target", required=True),
+        "port": int_arg(args, "port", minimum=1),
+        "root": _s(args, "root"),
+        "paths": _l(args, "paths"),
+        "ssh_mux": enum_arg(args, "ssh_mux", HOST_SSH_MUX_VALUES, default=None),
+        "config": str_arg(args, "config"),
+    }, 90.0
+
+
+def _t_host_upsert(args: dict):
+    return "host_upsert", {
+        "name": str_arg(args, "name", required=True),
+        "ssh": _s(args, "ssh"),
+        "port": int_arg(args, "port", minimum=1),
+        "clear_port": bool_arg(args, "clear_port"),
+        "root": _s(args, "root"),
+        "gpus": int_list_arg(args, "gpus", non_empty=True),
+        "clear_gpus": bool_arg(args, "clear_gpus"),
+        "locks_dir": _s(args, "locks_dir"),
+        "clear_locks_dir": bool_arg(args, "clear_locks_dir"),
+        "note": str_arg(args, "note"),
+        "paths": str_list_arg(args, "paths"),
+        "add_paths": _l(args, "add_paths"),
+        "remove_paths": _l(args, "remove_paths"),
+        "env_vars": env_map_arg(args, "env_vars"),
+        "unset_env": _l(args, "unset_env"),
+        "default": bool_arg(args, "default"),
+        "replace": bool_arg(args, "replace"),
+        "ssh_mux": enum_arg(args, "ssh_mux", HOST_SSH_MUX_VALUES, default=None),
+        "shell": enum_arg(args, "shell", HOST_SHELL_VALUES, default=None),
+        "config": str_arg(args, "config"),
+    }, 30.0
+
+
+def _t_bind(args: dict):
+    return "bind", {
+        "repo": str_arg(args, "repo", required=True),
+        "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
+        "host": _s(args, "host"),
+        "workspace": _s(args, "workspace"),
+        "gpus": int_list_arg(args, "gpus", non_empty=True),
+        "clear_gpus": bool_arg(args, "clear_gpus"),
+        "note": str_arg(args, "note"),
+        "paths": str_list_arg(args, "paths"),
+        "add_paths": _l(args, "add_paths"),
+        "remove_paths": _l(args, "remove_paths"),
+        "env_vars": env_map_arg(args, "env_vars"),
+        "unset_env": _l(args, "unset_env"),
+        "default": bool_arg(args, "default"),
+        "replace": bool_arg(args, "replace"),
+        "config": str_arg(args, "config"),
+    }, 30.0
+
+
+def _t_unbind(args: dict):
+    return "unbind", {
+        "repo": str_arg(args, "repo", required=True),
+        "scope": enum_arg(args, "scope", ("checkout", "repo"), default="checkout"),
+        "host": _s(args, "host"),
+    }, 30.0
+
+
+def _t_config(args: dict):
+    return "config", {
+        "repo": _s_opt(args, "repo"),
+        "host": str_arg(args, "host"),
+        "workspace": _s(args, "workspace"),
+        "gpus": int_list_arg(args, "gpus", non_empty=True),
+        "no_gpu": bool_arg(args, "no_gpu"),
+        "paths": _l(args, "paths"),
+        "env_vars": env_map_arg(args, "env_vars"),
+        "max_untracked_mib": int_arg(args, "max_untracked_mib"),
+        "config": str_arg(args, "config"),
+    }, 30.0
+
+
+def _t_doctor(args: dict):
+    return "doctor", {
+        "repo": _s_opt(args, "repo"),
+        "host": str_arg(args, "host"),
+        "workspace": _s(args, "workspace"),
+        "paths": _l(args, "paths"),
+        "check_cmds": _l(args, "check_cmds"),
+        "check_paths": _l(args, "check_paths"),
+        "session": _s(args, "session"),
+        "all_hosts": bool_arg(args, "all_hosts"),
+        "config": str_arg(args, "config"),
+    }, 90.0
+
+
+def _t_sync(args: dict):
+    return "sync", {
+        "repo": str_arg(args, "repo", required=True),
+        "host": str_arg(args, "host"),
+        "workspace": _s(args, "workspace"),
+        "dry_run": bool_arg(args, "dry_run"),
+        "max_untracked_mib": int_arg(args, "max_untracked_mib"),
+        "config": str_arg(args, "config"),
+    }, 300.0
+
+
+def _t_push(args: dict):
+    return "push", {
+        "repo": str_arg(args, "repo", required=True),
+        "source": str_arg(args, "source", required=True),
+        "dest": _s(args, "dest"),
+        "host": str_arg(args, "host"),
+        "target": enum_arg(args, "target", ("shared", "workspace"), default="shared"),
+        "workspace": _s(args, "workspace"),
+        "overwrite": bool_arg(args, "overwrite"),
+        "compress": bool_arg(args, "compress"),
+        "dry_run": bool_arg(args, "dry_run"),
+        "config": str_arg(args, "config"),
+        "emit_progress": False,
+    }, 600.0
+
+
+def _t_exec(args: dict):
+    repo = _s_opt(args, "repo")
+    no_sync = bool_arg(args, "no_sync")
+    no_project = repo is None
+    if no_project and not no_sync:
+        raise ValueError("remote_exec requires 'repo' when no_sync is false; pass no_sync=true for ad-hoc runs")
+    # Reject explicit null or simultaneous key presence (matches JSON Schema `oneOf`).
+    has_argv_key = "argv" in args
+    has_shell_key = "shell" in args
+    if has_argv_key and has_shell_key:
+        raise ValueError("Provide either 'argv' OR 'shell', never both")
+    if not has_argv_key and not has_shell_key:
+        raise ValueError("Provide either non-empty 'argv' or non-empty 'shell'")
+    argv = str_list_arg(args, "argv") if has_argv_key else None
+    shell = str_arg(args, "shell", required=True) if has_shell_key else None
+    if has_argv_key and not argv:
+        raise ValueError("argv must be a non-empty array of strings")
+    wait = num_arg(args, "wait", 15.0)
+    timeout = max(300.0, wait + 180.0)
+    timeout_sec = None
+    if "timeout_sec" in args and args["timeout_sec"] is not None:
+        timeout_sec = num_arg(args, "timeout_sec", 0.0)
+        if timeout_sec <= 0:
             raise ValueError("timeout_sec must be > 0")
-        max_out = int_arg(args, "max_output_bytes", minimum=256)
-        if max_out is not None and max_out > 262144:
-            raise ValueError("max_output_bytes must be between 256 and 262144")
-        return "shell", {
-            "command": command,
-            "host": str_arg(args, "host"),
-            "session": str_arg(args, "session") or "",
-            "cwd": str_arg(args, "cwd"),
-            "timeout_sec": timeout_sec,
-            "max_output_bytes": 32768 if max_out is None else max_out,
-            "env_vars": env_map_arg(args, "env_vars"),
-            "config": str_arg(args, "config"),
-        }, max(120.0, float(timeout_sec) + 60.0)
-    if name == "remote_status":
-        wait = num_arg(args, "wait", 0.0)
-        raw_tail = int_arg(args, "tail_bytes")
-        raw_limit = int_arg(args, "limit", minimum=1)
-        return "status", {
-            "run_id": str_arg(args, "run_id") or None,
-            "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo") or None,
-            "project": str_arg(args, "project") or "",
-            "wait": wait,
-            "offset": int_arg(args, "offset"),
-            "tail_bytes": 8192 if raw_tail is None else raw_tail,
-            "raw_log": bool_arg(args, "raw_log"),
-            "log_grep": str_arg(args, "log_grep") or "",
-            "log_exclude": str_arg(args, "log_exclude") or "",
-            "limit": 20 if raw_limit is None else raw_limit,
-            "config": str_arg(args, "config"),
-        }, max(90.0, wait + 60.0)
-    if name == "remote_cancel":
-        grace_sec = num_arg(args, "grace_sec", 1.5)
-        if grace_sec > 60.0:
-            raise ValueError("grace_sec must be between 0 and 60")
-        return "cancel", {
-            "run_id": str_arg(args, "run_id", required=True),
-            "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo") or None,
-            "grace_sec": grace_sec,
-            "config": str_arg(args, "config"),
-        }, max(60.0, grace_sec + 45.0)
-    if name == "remote_pull":
-        run_id = str_arg(args, "run_id") or None
-        shared_paths = str_list_arg(args, "shared_paths") or []
-        if not run_id and not shared_paths:
-            raise ValueError("remote_pull requires run_id (or repo + shared_paths)")
-        return "pull", {
-            "run_id": run_id,
-            "destination": str_arg(args, "destination", required=True),
-            "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo") or None,
-            "max_file_mib": int_arg(args, "max_file_mib"),
-            "artifacts": str_list_arg(args, "artifacts") or [],
-            "paths": str_list_arg(args, "paths") or [],
-            "shared_paths": shared_paths,
-            "paths_only": bool_arg(args, "paths_only"),
-            "force": bool_arg(args, "force"),
-            "config": str_arg(args, "config"),
-        }, 600.0
-    if name == "remote_session":
-        action = enum_arg(args, "action", ("list", "reset"), required=True)
-        return "session", {
-            "action": action,
-            "name": str_arg(args, "name", required=(action == "reset")) or "",
-            "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo") or None,
-            "workspace": str_arg(args, "workspace") or "",
-            "remote_dir": str_arg(args, "remote_dir") or "",
-            "scope": enum_arg(args, "scope", ("worker", "shell"), default="worker"),
-            "config": str_arg(args, "config"),
-        }, 60.0
-    if name == "remote_prune":
-        return "prune", {
-            "host": str_arg(args, "host"),
-            "repo": str_arg(args, "repo") or None,
-            "days": num_arg(args, "days", 14.0),
-            "apply": bool_arg(args, "apply"),
-            "verbose": bool_arg(args, "verbose"),
-            "config": str_arg(args, "config"),
-        }, 120.0
-    raise KeyError(f"Unknown tool: {name}")
+    return "exec", {
+        "repo": repo,
+        "host": str_arg(args, "host"),
+        "workspace": _s(args, "workspace"),
+        "remote_dir": _s(args, "remote_dir"),
+        "argv": argv,
+        "shell": shell or "",
+        "no_sync": no_sync,
+        "no_project": no_project,
+        "session": _s(args, "session"),
+        "wait": wait,
+        "gpus": int_list_arg(args, "gpus", non_empty=True),
+        "no_gpu": bool_arg(args, "no_gpu"),
+        "paths": _l(args, "paths"),
+        "env_vars": env_map_arg(args, "env_vars"),
+        "run_id": _s(args, "run_id"),
+        "tail_bytes": _int_or(args, "tail_bytes", 8192),
+        "raw_log": bool_arg(args, "raw_log"),
+        "max_untracked_mib": int_arg(args, "max_untracked_mib"),
+        "if_busy": enum_arg(args, "if_busy", ("queue", "fail"), default="queue"),
+        "timeout_sec": timeout_sec,
+        "config": str_arg(args, "config"),
+        "emit_banner": False,
+    }, timeout
+
+
+def _t_shell(args: dict):
+    command = str_arg(args, "command", required=True)
+    if "\x00" in command:
+        raise ValueError("command cannot contain NUL bytes")
+    if len(command.encode("utf-8", "surrogateescape")) > MAX_SHELL_COMMAND_BYTES:
+        raise ValueError(f"command exceeds maximum length of {MAX_SHELL_COMMAND_BYTES} bytes")
+    timeout_sec = num_arg(args, "timeout_sec", 60.0)
+    if "timeout_sec" in args and args["timeout_sec"] is not None and timeout_sec <= 0:
+        raise ValueError("timeout_sec must be > 0")
+    max_out = int_arg(args, "max_output_bytes", minimum=256)
+    if max_out is not None and max_out > 262144:
+        raise ValueError("max_output_bytes must be between 256 and 262144")
+    return "shell", {
+        "command": command,
+        "host": str_arg(args, "host"),
+        "session": _s(args, "session"),
+        "cwd": str_arg(args, "cwd"),
+        "timeout_sec": timeout_sec,
+        "max_output_bytes": _int_or(args, "max_output_bytes", 32768, minimum=256),
+        "env_vars": env_map_arg(args, "env_vars"),
+        "config": str_arg(args, "config"),
+    }, max(120.0, float(timeout_sec) + 60.0)
+
+
+def _t_status(args: dict):
+    wait = num_arg(args, "wait", 0.0)
+    return "status", {
+        "run_id": _s_opt(args, "run_id"),
+        "host": str_arg(args, "host"),
+        "repo": _s_opt(args, "repo"),
+        "project": _s(args, "project"),
+        "wait": wait,
+        "offset": int_arg(args, "offset"),
+        "tail_bytes": _int_or(args, "tail_bytes", 8192),
+        "raw_log": bool_arg(args, "raw_log"),
+        "log_grep": _s(args, "log_grep"),
+        "log_exclude": _s(args, "log_exclude"),
+        "limit": _int_or(args, "limit", 20, minimum=1),
+        "config": str_arg(args, "config"),
+    }, max(90.0, wait + 60.0)
+
+
+def _t_cancel(args: dict):
+    grace_sec = num_arg(args, "grace_sec", 1.5)
+    if grace_sec > 60.0:
+        raise ValueError("grace_sec must be between 0 and 60")
+    return "cancel", {
+        "run_id": str_arg(args, "run_id", required=True),
+        "host": str_arg(args, "host"),
+        "repo": _s_opt(args, "repo"),
+        "grace_sec": grace_sec,
+        "config": str_arg(args, "config"),
+    }, max(60.0, grace_sec + 45.0)
+
+
+def _t_pull(args: dict):
+    run_id = _s_opt(args, "run_id")
+    shared_paths = _l(args, "shared_paths")
+    if not run_id and not shared_paths:
+        raise ValueError("remote_pull requires run_id (or repo + shared_paths)")
+    return "pull", {
+        "run_id": run_id,
+        "destination": str_arg(args, "destination", required=True),
+        "host": str_arg(args, "host"),
+        "repo": _s_opt(args, "repo"),
+        "max_file_mib": int_arg(args, "max_file_mib"),
+        "artifacts": _l(args, "artifacts"),
+        "paths": _l(args, "paths"),
+        "shared_paths": shared_paths,
+        "paths_only": bool_arg(args, "paths_only"),
+        "force": bool_arg(args, "force"),
+        "config": str_arg(args, "config"),
+    }, 600.0
+
+
+def _t_session(args: dict):
+    action = enum_arg(args, "action", ("list", "reset"), required=True)
+    return "session", {
+        "action": action,
+        "name": str_arg(args, "name", required=(action == "reset")) or "",
+        "host": str_arg(args, "host"),
+        "repo": _s_opt(args, "repo"),
+        "workspace": _s(args, "workspace"),
+        "remote_dir": _s(args, "remote_dir"),
+        "scope": enum_arg(args, "scope", ("worker", "shell"), default="worker"),
+        "config": str_arg(args, "config"),
+    }, 60.0
+
+
+def _t_prune(args: dict):
+    return "prune", {
+        "host": str_arg(args, "host"),
+        "repo": _s_opt(args, "repo"),
+        "days": num_arg(args, "days", 14.0),
+        "apply": bool_arg(args, "apply"),
+        "verbose": bool_arg(args, "verbose"),
+        "config": str_arg(args, "config"),
+    }, 120.0
+
+
+_TOOL_TRANSLATORS = {
+    "remote_hosts": _t_hosts,
+    "remote_host_probe": _t_host_probe,
+    "remote_host_upsert": _t_host_upsert,
+    "remote_bind": _t_bind,
+    "remote_unbind": _t_unbind,
+    "remote_config": _t_config,
+    "remote_doctor": _t_doctor,
+    "remote_sync": _t_sync,
+    "remote_push": _t_push,
+    "remote_exec": _t_exec,
+    "remote_shell": _t_shell,
+    "remote_status": _t_status,
+    "remote_cancel": _t_cancel,
+    "remote_pull": _t_pull,
+    "remote_session": _t_session,
+    "remote_prune": _t_prune,
+}
+
+
+def translate_tool(name: str, args: dict) -> tuple[str, dict, float]:
+    translator = _TOOL_TRANSLATORS.get(name)
+    if translator is None:
+        raise KeyError(f"Unknown tool: {name}")
+    check_allowed_keys(args, name)
+    return translator(args)
 
 
 def call_tool(name: str, args: dict) -> dict:

@@ -13,31 +13,12 @@ import time
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tests._helpers import ROOT, git, init_git_repo
 from remote_run_local import config as cfg
 from remote_run_local import service as svc
 from remote_run_local import transport
-
-
-def git(repo: Path, *args: str) -> str:
-    env = {
-        **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TEMPLATE_DIR": "",
-    }
-    res = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
-    return res.stdout.strip()
-
-
-def init_git_repo(repo: Path) -> None:
-    repo.mkdir(parents=True, exist_ok=True)
-    git(repo, "init", "-q", "-b", "main")
-    (repo / "main.rs").write_text("fn main() {}\n")
-    git(repo, "add", "main.rs")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "init")
 
 
 class ConfigAndBindingsTests(unittest.TestCase):
@@ -57,14 +38,14 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
     def test_v1_rejected_and_minimal_cpu_host_accepted(self):
         self.hosts_file.write_text('schema_version = 1\n[hosts.box]\nssh = "box"\n')
-        with self.assertRaisesRegex(ValueError, "schema_version must be integer 2.*Migrate"):
+        with self.assertRaisesRegex(ValueError, "schema_version must be integer 2"):
             cfg.load_hosts_config(self.hosts_file)
 
-        # Legacy v1 .remote-run.toml with v1-only keys MUST report schema_version v1 migration hint FIRST (not Unknown keys).
+        # v1 project config with v1-only keys reports schema_version error FIRST (not Unknown keys).
         v1_repo = self.tmp / "v1-proj"
         v1_repo.mkdir()
         (v1_repo / ".remote-run.toml").write_text('schema_version = 1\nhost = "box"\n[share]\nhost = ["d=x"]\n')
-        with self.assertRaisesRegex(ValueError, "schema_version must be integer 2.*remote-run bind"):
+        with self.assertRaisesRegex(ValueError, "schema_version must be integer 2"):
             cfg.load_project_config(v1_repo)
 
         # Minimal 3-line CPU host with only ssh configured.
@@ -232,11 +213,11 @@ class ConfigAndBindingsTests(unittest.TestCase):
     def test_load_binding_requires_host_endpoint_for_host_bound_fields(self):
         bfile = cfg.binding_path("repo", "manual-check")
         bfile.parent.mkdir(parents=True, exist_ok=True)
-        bfile.write_text('schema_version = 2\nhost = "gpu-box"\ngpus = [0]\n')
+        bfile.write_text('schema_version = 2\n[hosts.gpu-box]\ngpus = [0]\n')
         with self.assertRaisesRegex(ValueError, "host_endpoint"):
             cfg.load_binding("repo", "manual-check")
-        # Even empty host-specific keys (path = [], env = {}, note = "") require host + host_endpoint.
-        bfile.write_text('schema_version = 2\npath = []\n')
+        # Even empty host-specific keys (path = [], env = {}, note = "") require host_endpoint.
+        bfile.write_text('schema_version = 2\n[hosts.gpu-box]\npath = []\n')
         with self.assertRaisesRegex(ValueError, "host_endpoint"):
             cfg.load_binding("repo", "manual-check")
 
@@ -301,7 +282,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertEqual(listed["hosts"]["desktop2"]["note"], "2x24GB WSL2")
         self.assertEqual(listed["hosts"]["desktop"]["env"]["HF_HOME"], "<redacted>")
 
-    def test_multi_host_per_slot_bindings_legacy_upgrade_and_scoped_unbind(self):
+    def test_multi_host_per_slot_bindings_and_scoped_unbind(self):
         svc.op_host_upsert(
             "desktop", ssh="desk1", root="/data/rr", gpus=[0], note="12GB light host", config=self.hosts_file,
         )
@@ -312,18 +293,11 @@ class ConfigAndBindingsTests(unittest.TestCase):
         init_git_repo(repo)
         repo_ctx = cfg.resolve_repo_context(repo)
 
-        # Write a legacy flat v2 binding file first and verify seamless read + upgrade on next bind!
         bfile = cfg.binding_path("repo", repo_ctx["repo_binding_key"])
         bfile.parent.mkdir(parents=True, exist_ok=True)
-        bfile.write_text(
-            'schema_version = 2\n'
-            'host = "desktop"\n'
-            'host_endpoint = "desk1||/data/rr"\n'
-            'gpus = [0]\n'
-            'note = "12GB venv ready"\n'
-            'path = ["/data/venv/bin"]\n'
-            '[env]\n'
-            'DATA_DIR = "/data/ds1"\n'
+        svc.op_bind(
+            repo, scope="repo", host="desktop", gpus=[0], note="12GB venv ready",
+            paths=["/data/venv/bin"], env_vars={"DATA_DIR": "/data/ds1"}, config=self.hosts_file,
         )
         # Adding a second isolated host keeps desktop slot AND keeps desktop as default_host!
         b2 = svc.op_bind(
@@ -385,10 +359,6 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertEqual(loaded["default_host"], "")
         self.assertEqual(list(loaded["hosts"]), ["desktop"])
 
-        # Mixed legacy + canonical keys in a hand-edited binding file are rejected cleanly.
-        bfile.write_text('schema_version = 2\nhost = "desktop"\ndefault_host = "desktop"\n')
-        with self.assertRaisesRegex(ValueError, "mixes legacy"):
-            cfg.load_binding("repo", repo_ctx["repo_binding_key"])
 
     def test_run_local_timeout_does_not_hang_on_grandchild_pipe(self):
         pid_file = self.tmp / "grandchild.pid"
@@ -1125,8 +1095,8 @@ class ConfigAndBindingsTests(unittest.TestCase):
             self.assertEqual(mrun.call_count, 2)  # cache miss + inline fallback
 
             # 2. Even on an initialized root, read-only calls MUST NOT populate <root>/cache.
-            import remote_worker as rw
-            rw.ensure_root_owned(root)
+            from remote_run_local.worker import workspace
+            workspace.ensure_root_owned(root)
             mrun.reset_mock()
             lst_ro = transport.ssh_call(host, "list", {"limit": 5, "project_id": ""}, read_only_transport=True)
             self.assertEqual(lst_ro["runs"], [])

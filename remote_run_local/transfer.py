@@ -10,27 +10,19 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
-import select
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
-import time
-from uuid import uuid4
 
-from remote_worker import (
-    CONTROL_ROOT_FILES,
-    ENV_LOCAL_RE,
-    HARD_EXCLUDED_COMPONENTS,
-    STREAM_SENTINEL_PREFIX,
+from remote_run_local.core import (
     _PRIVATE_BINDING_FILE_RE,
     _is_private_remote_run_state,
     file_snapshot,
     is_hard_excluded,
     match_pattern,
-    parse_reply,
     rel_path,
+    rsync_supports_protect_args,
     workspace_file,
 )
 from remote_run_local.config import bindings_dir, git_query, xdg_config_root
@@ -41,23 +33,27 @@ def _matches_prefix_tree(rel: str, prefixes: list[str]) -> bool:
     return any(rel == p or rel.startswith(p + "/") for p in prefixes)
 
 
-@functools.lru_cache(maxsize=1)
-def rsync_supports_protect_args() -> bool:
-    completed = subprocess.run(["rsync", "--help"], capture_output=True, text=True)
-    help_text = completed.stdout + completed.stderr
-    return "--protect-args" in help_text or "--secluded-args" in help_text
-
-
 def rsync_protect_args(peer: dict | None = None) -> list[str]:
     return ["-s"] if rsync_supports_protect_args() and (peer is None or peer.get("secluded")) else []
+
+
+@functools.lru_cache(maxsize=1)
+def _rsync_has_modern_default_protection() -> bool:
+    try:
+        res = subprocess.run(
+            ["rsync", "--help"], capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--old-args" in ((res.stdout or "") + "\n" + (res.stderr or ""))
 
 
 def rsync_remote_path(ssh_host: str, remote_path_str: str, peer: dict | None = None) -> str:
     if rsync_protect_args(peer):
         return f"{ssh_host}:{remote_path_str}"
-    help_text = run_local(["rsync", "--help"])
-    modern = "--old-args" in help_text
-    return f"{ssh_host}:{remote_path_str if modern else shlex.quote(remote_path_str)}"
+    if _rsync_has_modern_default_protection():
+        return f"{ssh_host}:{remote_path_str}"
+    return f"{ssh_host}:{shlex.quote(remote_path_str)}"
 
 
 def rsync_remote_spec(ssh_host: str, remote_dir: str, peer: dict | None = None) -> str:
@@ -761,42 +757,10 @@ def _sha256_regular_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def push_data(
-    repo_root: Path,
-    resolved: dict,
-    source: Path,
-    *,
-    dest: str = "",
-    target: str = "shared",
-    overwrite: bool = False,
-    compress: bool = False,
-    dry_run: bool = False,
-    emit_progress: bool = False,
-) -> dict:
-    """Push explicit local file or directory (including gitignored/external data) into managed shared/ or workspace."""
-    if target not in ("shared", "workspace"):
-        raise ValueError(f"target must be 'shared' or 'workspace', got {target!r}")
-    ws_info = resolved.get("workspace")
-    if not ws_info or not ws_info.get("project_id"):
-        raise ValueError("Controlled push requires a project repository")
-    host = resolved["host"]
-    sync_policy = resolved["sync_policy"]
-    repo_res = repo_root.resolve()
-    src_res = _validate_push_source(source)
-
-    if dest:
-        dest_rel = rel_path(dest, "dest")
-    elif src_res.is_relative_to(repo_res) and src_res != repo_res:
-        dest_rel = rel_path(src_res.relative_to(repo_res).as_posix(), "dest")
-    else:
-        raise ValueError("Explicit dest relative path is required when pushing a source outside the repository")
-    if _has_sensitive_push_component(Path(dest_rel)) or is_hard_excluded(dest_rel) or _is_private_remote_run_state(dest_rel):
-        raise ValueError(f"Refusing sensitive or control-file push destination: {dest_rel!r}")
-
+def _plan_push_files(source: Path, src_res: Path, dest_rel: str) -> dict:
     is_single_file = src_res.is_file()
     local_items: list[tuple[str, str, int, Path]] = []  # (local_rel_from_src, remote_rel_under_target, size, abs_path)
     skipped_excluded: list[str] = []
-
     if is_single_file:
         st = src_res.lstat()
         local_items.append(("", dest_rel, st.st_size, src_res))
@@ -848,7 +812,174 @@ def push_data(
             for item in local_items
             if "/" in item[1]
         })
+    return {
+        "is_single_file": is_single_file,
+        "local_items": local_items,
+        "skipped_excluded": skipped_excluded,
+        "create_parents": create_parents,
+    }
 
+
+def _ensure_push_upload_parents(
+    host: dict,
+    *,
+    target: str,
+    target_dir: str,
+    dest_rel: str,
+    ws_info: dict,
+    sync_policy: dict,
+    overwrite: bool,
+    to_upload: list[tuple[str, str, int]],
+    is_single_file: bool,
+    rpc: dict,
+) -> None:
+    upload_parents = (
+        ([PurePosixPath(dest_rel).parent.as_posix()] if "/" in dest_rel else [])
+        if is_single_file
+        else sorted({dest_rel} | {
+            PurePosixPath(item[1]).parent.as_posix()
+            for item in to_upload
+            if "/" in item[1]
+        })
+    )
+    ssh_call(host, "push_prepare", {
+        "target": target,
+        "workspace": ws_info,
+        "dest": dest_rel,
+        "files": [],
+        "shared_dirs": sync_policy["shared"],
+        "overwrite": overwrite,
+        "dry_run": False,
+        "create_parents": upload_parents,
+    }, timeout=300, **rpc)
+
+
+def _run_push_rsync(
+    host: dict,
+    *,
+    target: str,
+    target_dir: str,
+    dest_rel: str,
+    ws_info: dict,
+    sync_policy: dict,
+    prep: dict,
+    rpc: dict,
+    overwrite: bool,
+    compress: bool,
+    emit_progress: bool,
+    lease,
+    to_upload: list[tuple[str, str, int]],
+    total_upload_bytes: int,
+    is_single_file: bool,
+    src_res: Path,
+) -> None:
+    if not prep.get("parents_created", True):
+        _ensure_push_upload_parents(
+            host,
+            target=target,
+            target_dir=target_dir,
+            dest_rel=dest_rel,
+            ws_info=ws_info,
+            sync_policy=sync_policy,
+            overwrite=overwrite,
+            to_upload=to_upload,
+            is_single_file=is_single_file,
+            rpc=rpc,
+        )
+    if emit_progress:
+        print(
+            f"remote-run: pushing {len(to_upload)} file(s) ({total_upload_bytes / (1024 * 1024):.1f} MiB) "
+            f"to {host['name']}:{target}/{dest_rel}...",
+            file=sys.stderr, flush=True,
+        )
+    peer = prep.get("rsync")
+    pargs = rsync_protect_args(peer)
+    ssh_cmd = shlex.join(build_ssh_argv(host, allow_control_create=False))
+    opts = [
+        "-t", "--executability", "--no-links", "--no-devices", "--no-specials",
+        "--no-implied-dirs", "--timeout=120",
+    ]
+    if compress:
+        opts.append("-z")
+    if not overwrite:
+        opts.append("--ignore-existing")
+    if is_single_file:
+        dest_spec = rsync_remote_path(host["ssh"], f"{target_dir.rstrip('/')}/{dest_rel}", peer)
+        run_local([
+            "rsync", *opts, *pargs, "-e", ssh_cmd, *rsync_path_flag(peer), str(src_res), dest_spec,
+        ], timeout=None, lease=lease)
+    else:
+        dest_spec = rsync_remote_spec(host["ssh"], f"{target_dir.rstrip('/')}/{dest_rel}", peer)
+        file_list_bytes = b"\0".join(os.fsencode(item[0]) for item in to_upload) + b"\0"
+        run_local([
+            "rsync", *opts, "--relative", "--files-from=-", "--from0", *pargs,
+            "-e", ssh_cmd, *rsync_path_flag(peer), f"{src_res}/", dest_spec,
+        ], stdin=file_list_bytes, timeout=None, lease=lease)
+
+
+def _classify_push_delta(
+    local_items: list[tuple[str, str, int, Path]],
+    existing: dict,
+    *,
+    overwrite: bool,
+) -> tuple[list[str], list[str], list[tuple[str, str, int]]]:
+    skipped_unchanged: list[str] = []
+    conflicts: list[str] = []
+    to_upload: list[tuple[str, str, int]] = []
+    for local_rel, remote_rel, size, abs_p in local_items:
+        ex = existing.get(remote_rel)
+        if ex is not None:
+            same = False
+            if ex.get("size") == size:
+                local_sha = _sha256_regular_file(abs_p)
+                same = (local_sha == ex.get("sha256"))
+            if same:
+                skipped_unchanged.append(remote_rel)
+                continue
+            if not overwrite:
+                conflicts.append(remote_rel)
+                continue
+        to_upload.append((local_rel, remote_rel, size))
+    return skipped_unchanged, conflicts, to_upload
+
+
+def push_data(
+    repo_root: Path,
+    resolved: dict,
+    source: Path,
+    *,
+    dest: str = "",
+    target: str = "shared",
+    overwrite: bool = False,
+    compress: bool = False,
+    dry_run: bool = False,
+    emit_progress: bool = False,
+) -> dict:
+    """Push explicit local file or directory (including gitignored/external data) into managed shared/ or workspace."""
+    if target not in ("shared", "workspace"):
+        raise ValueError(f"target must be 'shared' or 'workspace', got {target!r}")
+    ws_info = resolved.get("workspace")
+    if not ws_info or not ws_info.get("project_id"):
+        raise ValueError("Controlled push requires a project repository")
+    host = resolved["host"]
+    sync_policy = resolved["sync_policy"]
+    repo_res = repo_root.resolve()
+    src_res = _validate_push_source(source)
+
+    if dest:
+        dest_rel = rel_path(dest, "dest")
+    elif src_res.is_relative_to(repo_res) and src_res != repo_res:
+        dest_rel = rel_path(src_res.relative_to(repo_res).as_posix(), "dest")
+    else:
+        raise ValueError("Explicit dest relative path is required when pushing a source outside the repository")
+    if _has_sensitive_push_component(Path(dest_rel)) or is_hard_excluded(dest_rel) or _is_private_remote_run_state(dest_rel):
+        raise ValueError(f"Refusing sensitive or control-file push destination: {dest_rel!r}")
+
+    plan = _plan_push_files(source, src_res, dest_rel)
+    is_single_file = plan["is_single_file"]
+    local_items = plan["local_items"]
+    skipped_excluded = plan["skipped_excluded"]
+    create_parents = plan["create_parents"]
     remote_files = [item[1] for item in local_items]
     lease_dir = ws_info["shared_dir"] if target == "shared" else ws_info["workdir"]
     lease_ctx = (
@@ -871,23 +1002,9 @@ def push_data(
         }, timeout=300, read_only_transport=dry_run, **rpc)
 
         existing = prep.get("existing_files") or {}
-        skipped_unchanged: list[str] = []
-        conflicts: list[str] = []
-        to_upload: list[tuple[str, str, int]] = []
-        for local_rel, remote_rel, size, abs_p in local_items:
-            ex = existing.get(remote_rel)
-            if ex is not None:
-                same = False
-                if ex.get("size") == size:
-                    local_sha = _sha256_regular_file(abs_p)
-                    same = (local_sha == ex.get("sha256"))
-                if same:
-                    skipped_unchanged.append(remote_rel)
-                    continue
-                if not overwrite:
-                    conflicts.append(remote_rel)
-                    continue
-            to_upload.append((local_rel, remote_rel, size))
+        skipped_unchanged, conflicts, to_upload = _classify_push_delta(
+            local_items, existing, overwrite=overwrite,
+        )
 
         if conflicts and not dry_run:
             preview = ", ".join(conflicts[:5]) + (f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else "")
@@ -915,383 +1032,24 @@ def push_data(
             return result
 
         if to_upload:
-            if not prep.get("parents_created", True):
-                upload_parents = (
-                    ([PurePosixPath(dest_rel).parent.as_posix()] if "/" in dest_rel else [])
-                    if is_single_file
-                    else sorted({dest_rel} | {
-                        PurePosixPath(item[1]).parent.as_posix()
-                        for item in to_upload
-                        if "/" in item[1]
-                    })
-                )
-                ssh_call(host, "push_prepare", {
-                    "target": target,
-                    "workspace": ws_info,
-                    "dest": dest_rel,
-                    "files": [],
-                    "shared_dirs": sync_policy["shared"],
-                    "overwrite": overwrite,
-                    "dry_run": False,
-                    "create_parents": upload_parents,
-                }, timeout=300, **rpc)
-            if emit_progress:
-                print(
-                    f"remote-run: pushing {len(to_upload)} file(s) ({total_upload_bytes / (1024 * 1024):.1f} MiB) "
-                    f"to {host['name']}:{target}/{dest_rel}...",
-                    file=sys.stderr, flush=True,
-                )
-            peer = prep.get("rsync")
-            pargs = rsync_protect_args(peer)
-            ssh_cmd = shlex.join(build_ssh_argv(host, allow_control_create=False))
-            opts = [
-                "-t", "--executability", "--no-links", "--no-devices", "--no-specials",
-                "--no-implied-dirs", "--timeout=120",
-            ]
-            if compress:
-                opts.append("-z")
-            if not overwrite:
-                opts.append("--ignore-existing")
-            if is_single_file:
-                dest_spec = rsync_remote_path(host["ssh"], f"{target_dir.rstrip('/')}/{dest_rel}", peer)
-                run_local([
-                    "rsync", *opts, *pargs, "-e", ssh_cmd, *rsync_path_flag(peer), str(src_res), dest_spec,
-                ], timeout=None, lease=lease)
-            else:
-                dest_spec = rsync_remote_spec(host["ssh"], f"{target_dir.rstrip('/')}/{dest_rel}", peer)
-                file_list_bytes = b"\0".join(os.fsencode(item[0]) for item in to_upload) + b"\0"
-                run_local([
-                    "rsync", *opts, "--relative", "--files-from=-", "--from0", *pargs,
-                    "-e", ssh_cmd, *rsync_path_flag(peer), f"{src_res}/", dest_spec,
-                ], stdin=file_list_bytes, timeout=None, lease=lease)
-
+            _run_push_rsync(
+                host,
+                target=target,
+                target_dir=target_dir,
+                dest_rel=dest_rel,
+                ws_info=ws_info,
+                sync_policy=sync_policy,
+                prep=prep,
+                rpc=rpc,
+                overwrite=overwrite,
+                compress=compress,
+                emit_progress=emit_progress,
+                lease=lease,
+                to_upload=to_upload,
+                total_upload_bytes=total_upload_bytes,
+                is_single_file=is_single_file,
+                src_res=src_res,
+            )
         result["files_uploaded"] = len(to_upload)
         result["bytes_uploaded"] = total_upload_bytes
-        return result
-
-
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _validate_inspect_manifest(raw_files: object, req_paths: list[str]) -> list[dict]:
-    if not isinstance(raw_files, list):
-        raise ValueError("Invalid transfer_inspect response: missing file list")
-    req_norm = [rel_path(p, "transfer path") for p in req_paths]
-    out: list[dict] = []
-    seen: set[str] = set()
-    for item in raw_files:
-        if not isinstance(item, dict):
-            raise ValueError("Invalid transfer manifest entry from source host")
-        rel = rel_path(item.get("rel"), "transfer manifest path")
-        if not any(rel == p or rel.startswith(p + "/") for p in req_norm):
-            raise ValueError(f"Source host returned unrequested transfer path: {rel!r}")
-        if is_hard_excluded(rel) or _is_private_remote_run_state(rel) or rel in CONTROL_ROOT_FILES:
-            raise ValueError(f"Source host returned security-excluded transfer path: {rel!r}")
-        if rel in seen:
-            continue
-        seen.add(rel)
-        size = item.get("size")
-        if type(size) is not int or size < 0:
-            raise ValueError(f"Invalid size in source manifest for {rel!r}")
-        sha = item.get("sha256")
-        if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
-            raise ValueError(f"Invalid sha256 in source manifest for {rel!r}")
-        raw_mode = item.get("mode", 0o644)
-        mode = (raw_mode & 0o755) if type(raw_mode) is int else 0o644
-        raw_mtime = item.get("mtime_ns", 0)
-        mtime_ns = raw_mtime if (type(raw_mtime) is int and raw_mtime >= 0) else 0
-        rec: dict = {"rel": rel, "size": size, "sha256": sha, "mode": mode, "mtime_ns": mtime_ns}
-        ver = item.get("version")
-        if isinstance(ver, list) and all(type(v) is int for v in ver):
-            rec["version"] = ver
-        out.append(rec)
-    return out
-
-
-def _tail_temp_file(fobj, limit: int = 2000) -> str:
-    fobj.seek(0, os.SEEK_END)
-    end = fobj.tell()
-    fobj.seek(max(0, end - limit))
-    return fobj.read().decode("utf-8", errors="replace").strip()
-
-
-def _read_stream_until_sentinel(
-    stream_fd: int,
-    sentinel: bytes,
-    *,
-    idle_timeout: float = 120.0,
-    max_preamble: int = 65536,
-    lease=None,
-) -> bytes:
-    buf = b""
-    deadline = time.monotonic() + idle_timeout
-    while True:
-        if lease is not None:
-            lease()
-        nl = buf.find(b"\n")
-        if nl != -1:
-            idx = buf.find(sentinel)
-            if idx != -1 and idx + len(sentinel) == nl + 1:
-                return buf[idx:]
-            if nl + 1 >= max_preamble:
-                raise ValueError("Source transfer sender emitted excessive output before stream sentinel")
-            buf = buf[nl + 1:]
-            continue
-        if len(buf) > max_preamble:
-            raise ValueError("Source transfer sender emitted excessive output before stream sentinel")
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError(f"Timed out waiting for transfer stream sentinel after {idle_timeout:.0f}s")
-        ready, _, _ = select.select([stream_fd], [], [], min(0.2, rem))
-        if not ready:
-            continue
-        chunk = os.read(stream_fd, 65536)
-        if not chunk:
-            raise ValueError("Source transfer sender exited before stream sentinel")
-        deadline = time.monotonic() + idle_timeout
-        buf += chunk
-
-
-def _pump_transfer_stream(
-    from_host: dict,
-    to_host: dict,
-    *,
-    from_data: dict,
-    to_data: dict,
-    token: str,
-    lease=None,
-    idle_timeout: float = 120.0,
-) -> dict:
-    from_argv, from_payload = control_command(from_host, "transfer_stream", from_data, allow_control_create=False)
-    to_argv, to_payload = control_command(to_host, "transfer_receive", to_data, allow_control_create=False)
-    sentinel = STREAM_SENTINEL_PREFIX + token.encode("ascii") + b"\n"
-
-    with tempfile.TemporaryFile() as from_err, tempfile.TemporaryFile() as to_err:
-        to_proc = subprocess.Popen(
-            to_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=to_err,
-        )
-        from_proc = None
-        to_out_chunks: list[bytes] = []
-
-        def _drain_to_stdout() -> None:
-            assert to_proc.stdout is not None
-            while True:
-                blk = to_proc.stdout.read(65536)
-                if not blk:
-                    break
-                to_out_chunks.append(blk)
-
-        to_reader = threading.Thread(target=_drain_to_stdout, daemon=True)
-        to_reader.start()
-
-        pump_exc: Exception | None = None
-        try:
-            assert to_proc.stdin is not None
-            to_proc.stdin.write(to_payload.encode("utf-8"))
-            to_proc.stdin.flush()
-
-            from_proc = subprocess.Popen(
-                from_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=from_err,
-            )
-            assert from_proc.stdin is not None and from_proc.stdout is not None
-            try:
-                from_proc.stdin.write(from_payload.encode("utf-8"))
-                from_proc.stdin.flush()
-            except BrokenPipeError:
-                pass
-            with suppress(BrokenPipeError, OSError):
-                from_proc.stdin.close()
-
-            from_fd = from_proc.stdout.fileno()
-            try:
-                initial = _read_stream_until_sentinel(
-                    from_fd, sentinel, idle_timeout=idle_timeout, lease=lease,
-                )
-                to_proc.stdin.write(initial)
-                last_active = time.monotonic()
-                while True:
-                    if lease is not None:
-                        lease()
-                    if time.monotonic() - last_active > idle_timeout:
-                        raise TimeoutError(f"Transfer stream stalled with no data for {idle_timeout:.0f}s")
-                    ready, _, _ = select.select([from_fd], [], [], 0.2)
-                    if not ready:
-                        continue
-                    chunk = os.read(from_fd, 262144)
-                    if not chunk:
-                        break
-                    last_active = time.monotonic()
-                    to_proc.stdin.write(chunk)
-                to_proc.stdin.flush()
-            except BrokenPipeError:
-                # Let to_proc exit status/stderr surface the real receiver error.
-                if from_proc.poll() is None:
-                    from_proc.terminate()
-            except Exception as exc:
-                pump_exc = exc
-                if from_proc.poll() is None:
-                    from_proc.kill()
-                if to_proc.poll() is None:
-                    to_proc.kill()
-        finally:
-            if to_proc.stdin is not None:
-                with suppress(BrokenPipeError, OSError):
-                    to_proc.stdin.close()
-            if from_proc is not None:
-                if from_proc.poll() is None:
-                    try:
-                        from_proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        from_proc.kill()
-                        from_proc.wait()
-            if to_proc.poll() is None:
-                try:
-                    to_proc.wait(timeout=30 if pump_exc is None else 2)
-                except subprocess.TimeoutExpired:
-                    to_proc.kill()
-                    to_proc.wait()
-            to_reader.join(timeout=5)
-
-        to_out_s = b"".join(to_out_chunks).decode("utf-8", errors="replace")
-        from_err_s = _tail_temp_file(from_err)
-        to_err_s = _tail_temp_file(to_err)
-        if to_proc.returncode != 0:
-            detail = to_err_s or to_out_s.strip()
-            if pump_exc is not None and not detail:
-                raise pump_exc
-            raise RuntimeError(
-                f"Destination transfer_receive on {to_host['name']!r} failed (exit {to_proc.returncode}): {detail}"
-            )
-        if from_proc is not None and from_proc.returncode != 0:
-            raise RuntimeError(
-                f"Source transfer_stream on {from_host['name']!r} failed (exit {from_proc.returncode}): {from_err_s}"
-            )
-        if pump_exc is not None:
-            raise pump_exc
-        return parse_reply(to_out_s)
-
-
-def transfer_between_hosts(
-    from_resolved: dict,
-    to_resolved: dict,
-    paths: list[str],
-    *,
-    scope: str = "workspace",
-    overwrite: bool = False,
-    dry_run: bool = False,
-    emit_progress: bool = False,
-) -> dict:
-    """Stream explicit project files/dirs from one configured host to another via laptop relay."""
-    if scope not in ("workspace", "shared"):
-        raise ValueError(f"scope must be 'workspace' or 'shared', got {scope!r}")
-    if not paths:
-        raise ValueError("transfer requires at least one relative path")
-    req_paths = [rel_path(p, "transfer path") for p in paths]
-
-    from_host = from_resolved["host"]
-    to_host = to_resolved["host"]
-    from_ws = from_resolved["workspace"]
-    to_ws = to_resolved["workspace"]
-    sync_policy = from_resolved["sync_policy"]
-    shared_dirs = list(sync_policy["shared"])
-
-    from_dir = from_ws["shared_dir"] if scope == "shared" else from_ws["workdir"]
-    to_dir = to_ws["shared_dir"] if scope == "shared" else to_ws["workdir"]
-    if (
-        from_host["ssh"] == to_host["ssh"]
-        and from_host.get("port") == to_host.get("port")
-        and from_dir == to_dir
-    ):
-        raise ValueError(f"Source and destination refer to the same location on {from_host['name']!r}: {from_dir}")
-
-    inspected = ssh_call(from_host, "transfer_inspect", {
-        "scope": scope,
-        "workspace": from_ws,
-        "paths": req_paths,
-        "shared_dirs": shared_dirs,
-    }, timeout=300, read_only_transport=True)
-    files = _validate_inspect_manifest(inspected.get("files"), req_paths)
-
-    lease_ctx = (
-        workspace_lease(to_host, to_dir, lease_target=scope, project_id=to_ws["project_id"])
-        if not dry_run else None
-    )
-    with ExitStack() as stack:
-        lease = stack.enter_context(lease_ctx) if lease_ctx is not None else None
-        rpc = {"lease": lease} if lease is not None else {}
-        planned = ssh_call(to_host, "transfer_plan", {
-            "scope": scope,
-            "workspace": to_ws,
-            "files": files,
-            "shared_dirs": shared_dirs,
-            "overwrite": overwrite,
-            "dry_run": dry_run,
-        }, timeout=300, read_only_transport=dry_run, **rpc)
-
-        hard_blocked = planned.get("hard_blocked") or []
-        if hard_blocked and not dry_run:
-            preview = "; ".join(f"{b['rel']} ({b['reason']})" for b in hard_blocked[:5])
-            raise ValueError(f"Destination blocked transfer path(s): {preview}")
-        conflicts = planned.get("conflicts") or []
-        if conflicts and not overwrite and not dry_run:
-            preview = ", ".join(conflicts[:5]) + (f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else "")
-            raise ValueError(
-                f"Destination already has differing file(s): {preview}. Pass --overwrite (overwrite=true) to replace."
-            )
-
-        needed = planned.get("needed") or []
-        total_needed = int(planned.get("total_needed_bytes", 0))
-        result: dict = {
-            "from_host": from_host["name"],
-            "to_host": to_host["name"],
-            "scope": scope,
-            "from_dir": inspected["base"],
-            "to_dir": planned["base"],
-            "dry_run": dry_run,
-            "skipped_unchanged": planned.get("skipped_unchanged", []),
-            "conflicts": conflicts,
-            "hard_blocked": hard_blocked,
-            "from_active_runs_warning": inspected.get("active_runs_warning", []),
-            "to_active_runs_warning": planned.get("active_runs_warning", []),
-        }
-        if dry_run:
-            result["files_to_transfer"] = len(needed)
-            result["bytes_to_transfer"] = total_needed
-            return result
-
-        if not needed:
-            result["transferred_files"] = []
-            result["transferred_bytes"] = 0
-            return result
-
-        if emit_progress:
-            print(
-                f"remote-run: transferring {len(needed)} file(s) ({total_needed / (1024 * 1024):.1f} MiB) "
-                f"{from_host['name']} -> {to_host['name']} ({scope})...",
-                file=sys.stderr, flush=True,
-            )
-
-        token = "xfer-" + uuid4().hex[:16]
-        rec = _pump_transfer_stream(
-            from_host,
-            to_host,
-            from_data={
-                "scope": scope,
-                "workspace": from_ws,
-                "token": token,
-                "needed": needed,
-            },
-            to_data={
-                "scope": scope,
-                "workspace": to_ws,
-                "token": token,
-                "needed": needed,
-                "shared_dirs": shared_dirs,
-                "overwrite": overwrite,
-            },
-            token=token,
-            lease=lease,
-        )
-        result["transferred_files"] = rec.get("transferred_files", [])
-        result["transferred_bytes"] = rec.get("transferred_bytes", 0)
         return result

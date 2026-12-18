@@ -12,7 +12,14 @@ import subprocess
 import sys
 import tomllib
 
-from remote_worker import DEFAULT_REMOTE_ROOT, identifier
+from remote_run_local.core import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_REMOTE_ROOT,
+    DEFAULT_SHELL_TIMEOUT_SEC,
+    HOST_SHELL_VALUES,
+    HOST_SSH_MUX_VALUES,
+    identifier,
+)
 from remote_run_local import __version__
 from remote_run_local.config import default_hosts_config_path
 from remote_run_local import service as svc
@@ -65,35 +72,18 @@ def _run_service_rpc() -> int:
     return 2 if exec_failed else 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    common_no_host = argparse.ArgumentParser(add_help=False)
-    common_no_host.add_argument(
-        "--config", type=Path, default=argparse.SUPPRESS,
-        help=f"Host config path (default: $REMOTE_RUN_CONFIG or {default_hosts_config_path()})",
+def _add_host_policy_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--ssh-mux", choices=HOST_SSH_MUX_VALUES, default=None,
+        help="SSH ControlMaster policy: managed (default), config (honor ~/.ssh/config), off",
     )
-    common_no_host.add_argument(
-        "--pretty", action="store_true", default=argparse.SUPPRESS,
-        help="Pretty-print JSON output",
-    )
-
-    common_repo = argparse.ArgumentParser(add_help=False, parents=[common_no_host])
-    common_repo.add_argument(
-        "--repo", type=Path, default=argparse.SUPPRESS,
-        help="Local project directory (default: cwd for project commands)",
+    parser.add_argument(
+        "--shell", choices=HOST_SHELL_VALUES, default=None,
+        help="Direct shell interpreter policy: auto (default), bash, sh",
     )
 
-    common = argparse.ArgumentParser(add_help=False, parents=[common_repo])
-    common.add_argument(
-        "--host", default=argparse.SUPPRESS,
-        help="Host alias from hosts.toml (default: binding or default_host)",
-    )
 
-    parser = argparse.ArgumentParser(prog="remote-run", description=__doc__, parents=[common])
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="action", required=True)
-
-    sub.add_parser("hosts", parents=[common_no_host], help="List configured remote hosts")
-
+def _build_host_parsers(sub, common_no_host: argparse.ArgumentParser) -> None:
     host_p = sub.add_parser("host", parents=[common_no_host], help="Probe an SSH target or incrementally upsert a host in hosts.toml")
     host_sub = host_p.add_subparsers(dest="host_action", required=True)
     hp_p = host_sub.add_parser("probe", parents=[common_no_host], help="Read-only machine probe (OS/WSL2, CPU/RAM, disks, GPUs, tools)")
@@ -101,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     hp_p.add_argument("--port", type=int, default=None, help="Optional SSH port (1-65535)")
     hp_p.add_argument("--root", default="", help=f"Candidate remote state root to inspect (default: {DEFAULT_REMOTE_ROOT})")
     hp_p.add_argument("--path", action="append", default=[], help="Extra remote PATH entries for probing (repeatable)")
-    hp_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy for this probe (default: matching configured host or managed)")
+    hp_p.add_argument("--ssh-mux", choices=HOST_SSH_MUX_VALUES, default=None, help="SSH ControlMaster policy for this probe (default: matching configured host or managed)")
 
     hu_p = host_sub.add_parser("upsert", parents=[common_no_host], help="Create or merge-update a host entry in hosts.toml")
     hu_p.add_argument("name", help="Host alias in hosts.toml")
@@ -121,9 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
     hu_p.add_argument("--unset-env", action="append", default=[], help="Remove a host-wide env key (repeatable)")
     hu_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     hu_p.add_argument("--replace", action="store_true", help="Replace existing host entry instead of merging")
-    hu_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy: managed (default), config (honor ~/.ssh/config), off")
-    hu_p.add_argument("--shell", choices=("auto", "bash", "sh"), default=None, help="Direct shell interpreter policy: auto (default), bash, sh")
+    _add_host_policy_args(hu_p)
 
+
+def _build_init_parser(sub, common_no_host: argparse.ArgumentParser) -> None:
     init_p = sub.add_parser("init", parents=[common_no_host], help="Probe an SSH target and add it to hosts.toml")
     init_p.add_argument("target", help="SSH alias from ~/.ssh/config or user@host")
     init_p.add_argument("--name", default="", help="Host alias in hosts.toml (default: derived from target)")
@@ -132,23 +123,28 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--note", default="", help="Short machine profile note")
     init_p.add_argument("--default", action="store_true", help="Set as default_host in hosts.toml")
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing host entry")
-    init_p.add_argument("--ssh-mux", choices=("managed", "config", "off"), default=None, help="SSH ControlMaster policy: managed (default), config (honor ~/.ssh/config), off")
-    init_p.add_argument("--shell", choices=("auto", "bash", "sh"), default=None, help="Direct shell interpreter policy: auto (default), bash, sh")
+    _add_host_policy_args(init_p)
 
+
+def _add_bind_mutation_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--gpus", default="", help="Default GPU indices for this host slot, e.g. '0' or '0,1'")
+    parser.add_argument("--clear-gpus", action="store_true", help="Clear bound default GPUs (back to CPU default)")
+    parser.add_argument("--note", default=None, help="Short human/AI note about preinstalled remote tools on this host")
+    parser.add_argument("--path", action="append", default=None, help="Replace PATH entries for this host slot (repeatable)")
+    parser.add_argument("--add-path", action="append", default=[], help="Append PATH entry to this host slot (repeatable)")
+    parser.add_argument("--remove-path", action="append", default=[], help="Remove PATH entry from this host slot (repeatable)")
+    parser.add_argument("--env", action="append", default=[], help="KEY=VALUE env var for this host slot (repeatable)")
+    parser.add_argument("--unset-env", action="append", default=[], help="Remove an env key from this host slot (repeatable)")
+    parser.add_argument("--default", action="store_true", help="Set --host as default_host for this binding scope")
+    parser.add_argument("--replace", action="store_true", help="Replace existing target host slot instead of merging")
+
+
+def _build_bind_parsers(sub, common: argparse.ArgumentParser) -> None:
     bind_p = sub.add_parser("bind", parents=[common], help="Bind a local repo or checkout to one or more remote hosts")
     bind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout",
                         help="Binding scope: 'repo' (shared by all worktrees) or 'checkout' (this worktree only)")
     bind_p.add_argument("--workspace", default="", help="Pin workspace ID (checkout scope only)")
-    bind_p.add_argument("--gpus", default="", help="Default GPU indices for this host slot, e.g. '0' or '0,1'")
-    bind_p.add_argument("--clear-gpus", action="store_true", help="Clear bound default GPUs (back to CPU default)")
-    bind_p.add_argument("--note", default=None, help="Short human/AI note about preinstalled remote tools on this host")
-    bind_p.add_argument("--path", action="append", default=None, help="Replace PATH entries for this host slot (repeatable)")
-    bind_p.add_argument("--add-path", action="append", default=[], help="Append PATH entry to this host slot (repeatable)")
-    bind_p.add_argument("--remove-path", action="append", default=[], help="Remove PATH entry from this host slot (repeatable)")
-    bind_p.add_argument("--env", action="append", default=[], help="KEY=VALUE env var for this host slot (repeatable)")
-    bind_p.add_argument("--unset-env", action="append", default=[], help="Remove an env key from this host slot (repeatable)")
-    bind_p.add_argument("--default", action="store_true", help="Set --host as default_host for this binding scope")
-    bind_p.add_argument("--replace", action="store_true", help="Replace existing target host slot instead of merging")
+    _add_bind_mutation_args(bind_p)
 
     unbind_p = sub.add_parser("unbind", parents=[common], help="Remove a private repo/checkout binding (or a single --host slot)")
     unbind_p.add_argument("--scope", choices=("checkout", "repo"), default="checkout")
@@ -162,6 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_p.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE preview (repeatable)")
     cfg_p.add_argument("--max-untracked-mib", type=int, default=None, help="Override untracked upload budget (MiB)")
 
+
+def _build_doctor_sync_push_parsers(sub, common: argparse.ArgumentParser) -> None:
     doc_p = sub.add_parser("doctor", parents=[common], help="Read-only check of SSH, tools, PATH layers, commands and GPUs")
     doc_p.add_argument("--no-project", action="store_true", help="Check host-only readiness without project context")
     doc_p.add_argument("--workspace", default="", help="Workspace ID override")
@@ -185,16 +183,8 @@ def build_parser() -> argparse.ArgumentParser:
     pu_p.add_argument("--compress", action="store_true", help="Enable rsync wire compression (off by default for binary payloads)")
     pu_p.add_argument("--dry-run", action="store_true", help="Preview uploads, skips, and conflicts without mutating")
 
-    tr_p = sub.add_parser("transfer", parents=[common_repo], help="Stream project files/dirs from one remote host to another via local relay")
-    tr_p.add_argument("--from-host", required=True, type=identifier, help="Source host alias")
-    tr_p.add_argument("--to-host", required=True, type=identifier, help="Destination host alias")
-    tr_p.add_argument("--scope", choices=("workspace", "shared"), default="workspace", help="Project root scope on both hosts (default: workspace)")
-    tr_p.add_argument("--from-workspace", default="", help="Source workspace ID override (when --scope workspace)")
-    tr_p.add_argument("--to-workspace", default="", help="Destination workspace ID override (when --scope workspace)")
-    tr_p.add_argument("--path", action="append", required=True, help="Relative path inside target root to transfer (repeatable)")
-    tr_p.add_argument("--overwrite", action="store_true", help="Overwrite differing files at destination (refused if active runs exist)")
-    tr_p.add_argument("--dry-run", action="store_true", help="Preview needed files, skips, conflicts, and blocks")
 
+def _build_exec_parser(sub, common: argparse.ArgumentParser) -> None:
     ex_p = sub.add_parser("exec", parents=[common], help="Sync (optional) and run command or shell snippet remotely")
     ex_p.add_argument("--workspace", default="", help="Workspace ID override")
     ex_p.add_argument("--remote-dir", default="", help="Existing remote directory (only with --no-project --no-sync)")
@@ -217,16 +207,20 @@ def build_parser() -> argparse.ArgumentParser:
     ex_p.add_argument("--timeout", type=float, default=None, help="Max remote child runtime in seconds after lock acquisition before SIGTERM->SIGKILL")
     ex_p.add_argument("command", nargs=argparse.REMAINDER, help="Command argv after '--' (e.g. -- cargo test)")
 
+
+def _build_shell_parser(sub, common_no_host: argparse.ArgumentParser) -> None:
     sh_p = sub.add_parser("shell", parents=[common_no_host], help="Direct host-shell command (no sync, no managed root, no remote worker)")
     sh_p.add_argument("--host", default=argparse.SUPPRESS, help="Host alias from hosts.toml (default: default_host)")
     sh_p.add_argument("--session", default="", help="Opt-in persistent shell session name")
     sh_p.add_argument("--cwd", default=None, help="Explicit remote working directory (absolute or ~/...)")
-    sh_p.add_argument("--timeout", type=float, default=60.0, help="Hard wall-clock timeout in seconds (default 60)")
-    sh_p.add_argument("--max-output-bytes", type=int, default=32768, help="Bounded head+tail bytes per stream (256-262144, default 32768)")
+    sh_p.add_argument("--timeout", type=float, default=DEFAULT_SHELL_TIMEOUT_SEC, help="Hard wall-clock timeout in seconds (default 60)")
+    sh_p.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES, help="Bounded head+tail bytes per stream (256-262144, default 32768)")
     sh_p.add_argument("--env", action="append", default=[], help="Extra literal KEY=VALUE env var for this invocation (repeatable)")
     sh_p.add_argument("--json", action="store_true", help="Print JSON envelope instead of raw stdout/stderr")
     sh_p.add_argument("command", help="Single shell command string to evaluate (quote it locally; use '--' before commands starting with '-')")
 
+
+def _build_status_cancel_parsers(sub, common: argparse.ArgumentParser) -> None:
     st_p = sub.add_parser("status", parents=[common], help="Inspect run status/log, or list recent runs")
     st_p.add_argument("run_id", nargs="?", type=identifier, help="Run ID to inspect (omit to list recent runs)")
     st_p.add_argument("--project", default="", help="Filter listed runs by project_id")
@@ -260,6 +254,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds between SIGTERM and SIGKILL for graceful remote cleanup (default: 1.5, max: 60)",
     )
 
+
+def _build_pull_parser(sub, common: argparse.ArgumentParser) -> None:
     pl_p = sub.add_parser("pull", parents=[common], help="Pull logs, metadata, eligible artifacts, workspace paths, or shared/ paths")
     pl_p.add_argument("target", help="Terminal RUN_ID to pull from (or local DEST when using --shared-path without RUN_ID)")
     pl_p.add_argument("destination", nargs="?", type=Path, default=None, help="Local destination directory (must not exist unless --force)")
@@ -270,6 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl_p.add_argument("--paths-only", action="store_true", help="Pull only --path and/or --shared-path files")
     pl_p.add_argument("--force", action="store_true", help="Atomically merge into existing destination directory")
 
+
+def _build_session_parser(sub, common: argparse.ArgumentParser) -> None:
     se_p = sub.add_parser("session", parents=[common], help="List or reset opt-in persistent shell sessions")
     se_sub = se_p.add_subparsers(dest="session_action", required=True)
     sl_p = se_sub.add_parser("list", parents=[common], help="List persistent sessions on the host")
@@ -282,10 +280,52 @@ def build_parser() -> argparse.ArgumentParser:
     sr_p.add_argument("--workspace", default="", help="Workspace ID override")
     sr_p.add_argument("--scope", choices=("worker", "shell"), default="worker", help="Session plane: 'worker' (managed tmux sessions) or 'shell' (local direct-shell continuity)")
 
+
+def _build_prune_parser(sub, common: argparse.ArgumentParser) -> None:
     pr_p = sub.add_parser("prune", parents=[common], help="Inspect or remove old terminal run directories")
     pr_p.add_argument("--days", type=float, default=14.0, help="Remove terminal runs older than this many days")
     pr_p.add_argument("--apply", action="store_true", help="Actually delete old terminal runs (default dry-run)")
     pr_p.add_argument("--verbose", action="store_true", help="Show all skipped_unmanaged entries instead of capping at 20")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common_no_host = argparse.ArgumentParser(add_help=False)
+    common_no_host.add_argument(
+        "--config", type=Path, default=argparse.SUPPRESS,
+        help=f"Host config path (default: $REMOTE_RUN_CONFIG or {default_hosts_config_path()})",
+    )
+    common_no_host.add_argument(
+        "--pretty", action="store_true", default=argparse.SUPPRESS,
+        help="Pretty-print JSON output",
+    )
+
+    common_repo = argparse.ArgumentParser(add_help=False, parents=[common_no_host])
+    common_repo.add_argument(
+        "--repo", type=Path, default=argparse.SUPPRESS,
+        help="Local project directory (default: cwd for project commands)",
+    )
+
+    common = argparse.ArgumentParser(add_help=False, parents=[common_repo])
+    common.add_argument(
+        "--host", default=argparse.SUPPRESS,
+        help="Host alias from hosts.toml (default: binding or default_host)",
+    )
+
+    parser = argparse.ArgumentParser(prog="remote-run", description=__doc__, parents=[common])
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    sub.add_parser("hosts", parents=[common_no_host], help="List configured remote hosts")
+    _build_host_parsers(sub, common_no_host)
+    _build_init_parser(sub, common_no_host)
+    _build_bind_parsers(sub, common)
+    _build_doctor_sync_push_parsers(sub, common)
+    _build_exec_parser(sub, common)
+    _build_shell_parser(sub, common_no_host)
+    _build_status_cancel_parsers(sub, common)
+    _build_pull_parser(sub, common)
+    _build_session_parser(sub, common)
+    _build_prune_parser(sub, common)
     return parser
 
 
@@ -317,7 +357,7 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
     cli_repo = getattr(args, "repo", None)
     pretty = bool(getattr(args, "pretty", False))
     act = args.action
-    if cli_host is not None and act in ("hosts", "host", "init", "transfer"):
+    if cli_host is not None and act in ("hosts", "host", "init"):
         raise ValueError(f"--host is not supported with `{act}`")
     if cli_repo is not None and act in ("hosts", "host", "init", "shell"):
         raise ValueError(f"--repo is not supported with `{act}`")
@@ -384,12 +424,6 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             args.source, dest=args.dest, repo=cli_repo if cli_repo is not None else Path.cwd(), host=cli_host,
             target=args.target, workspace=args.workspace, overwrite=args.overwrite,
             compress=args.compress, dry_run=args.dry_run, config=config_path, emit_progress=True,
-        ), pretty, False
-    if act == "transfer":
-        return svc.op_transfer(
-            args.from_host, args.to_host, args.path, repo=cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope,
-            from_workspace=args.from_workspace, to_workspace=args.to_workspace,
-            overwrite=args.overwrite, dry_run=args.dry_run, config=config_path, emit_progress=True,
         ), pretty, False
     if act == "exec":
         cmd = list(args.command)

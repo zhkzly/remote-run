@@ -3,7 +3,7 @@
 [English](README.md) | **简体中文**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_worker.py)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_run_local/worker/)
 [![MCP Server](https://img.shields.io/badge/MCP-stdio%20server-purple.svg)](remote_run_mcp.py)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-orange.svg)](skills/remote-run/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
@@ -14,13 +14,14 @@
 
 ---
 
-## 核心架构（4 个正交模块 + 统一交互层）
+## 核心架构（5 个正交模块 + 共享核心 + 统一交互与服务层）
 
-- **统一交互与服务层**：[remote_run.py](remote_run.py) CLI、[remote_run_mcp.py](remote_run_mcp.py) stdio MCP 服务（`17` 个工具）、[SKILL.md](skills/remote-run/SKILL.md)，底层统一走 [service.py](remote_run_local/service.py)（维护本机只读线索索引 `run-index.jsonl`）。
+- **统一交互与服务层**：[remote_run.py](remote_run.py) CLI、[remote_run_mcp.py](remote_run_mcp.py) stdio MCP 服务（`16` 个工具）、[SKILL.md](skills/remote-run/SKILL.md)，底层统一走 [remote_run_local/service/](remote_run_local/service/)（维护本机只读线索索引 `run-index.jsonl`）。
+- **共享核心（[remote_run_local/core.py](remote_run_local/core.py)）**：唯一纯标准库共享原语模块，供全部本机服务与内存化远端 worker 复用（路径/JSON/回执校验、私有原子写入、锁、进程身份、环境解析、流式标记与回复分帧）。
 - **1. 连接与通道（[transport.py](remote_run_local/transport.py)）**：OpenSSH ControlMaster 复用（瞬断自动驱逐半开套接字；每主机 `ssh_mux = "managed" | "config" | "off"`）、`SSH_AUTH_SOCK` 诊断、已初始化主机按内容哈希缓存唯一 worker（`<root>/cache/`，只读命令永不写盘）、工作区租约（workspace leases）以及 `ssh_run_stream`（有界 head+tail 流式输出；超时强制本地墙钟截止并仅终止本机 SSH 客户端进程组 — 通道关闭仅尽力发送远端 SIGHUP，脱离终端/nohup 的远端进程可能存活；需要强制远端 PGID 清理时使用 `remote_exec --timeout`）。
-- **2. 空间与数据流（[transfer.py](remote_run_local/transfer.py)）**：远端 4 级隔离（`workspaces/<ws>`、`shared/`、`runs/<id>`、`adhoc/`）、无语言黑名单单一清单同步（记录 `sync_manifest_sha256` 快照指纹）、幽灵文件归属清理、受控 `push`、本机流式 SHA-256 跨机中转 `transfer`（`ForwardAgent=no`）以及原子 `pull`（支持直拉 `$REMOTE_RUN_SHARED`）。
-- **3. 直连 Shell 平面（[shell.py](remote_run_local/shell.py)）**：`remote-run shell` / `remote_shell` 零远端文件、零 worker/tmux/远端 Python；正常 POSIX 成功路径仅 1 次 SSH（仅 `auto` bash→`/bin/sh` 回退或 Windows 探测时有界的额外探测）；本机持久会话连续性（`<config_id>/<host>/<session>.json`，端点固定 `ssh|port`）、64 KiB 命令上限与分级能力探测/诊断。**主机级临时 Shell 命令走这里；托管项目工作区、同步、锁、artifacts 与持久运行仍走 `remote_exec`。**
-- **4. Worker 执行与观测（[remote_worker.py](remote_worker.py)）**：纯 `PATH` + 字面量 `env`（注入 `$REMOTE_RUN_WORKSPACE` / `$REMOTE_RUN_ARTIFACTS` / `$REMOTE_RUN_SHARED`）、`tmux` 保活、`--timeout` 进程组超时回收、`--if-busy fail|queue` 非阻塞抢锁、UUID 排序防死锁 `flock`（当 GPU 机确实存在活跃 GPU 锁时，无 GPU 子进程自动抬高 Linux `oom_score_adj=500`）、持久 `--session` 与只读 `doctor`（`--all`、`--check-cmd`、`--check-path`）。
+- **2. 空间、同步与数据（[transfer.py](remote_run_local/transfer.py)）**：远端 4 级隔离（`workspaces/<ws>`、`shared/`、`runs/<id>`、`adhoc/`）、无语言黑名单单一清单同步（记录 `sync_manifest_sha256` 快照指纹）、幽灵文件归属清理、受控 `push` 以及原子 `pull`（支持直拉 `$REMOTE_RUN_SHARED`）。跨机数据：先 `pull` 再 `push`，或在主机间直接使用 `rsync` / `remote_shell`。
+- **3. 直连 Shell 平面（[remote_run_local/shell/](remote_run_local/shell/)）**：`remote-run shell` / `remote_shell` 零远端文件、零 worker/tmux/远端 Python；正常 POSIX 成功路径仅 1 次 SSH（仅 `auto` bash→`/bin/sh` 回退或 Windows 探测时有界的额外探测）；本机持久会话连续性（`<config_id>/<host>/<session>.json`，端点固定 `ssh|port`）、64 KiB 命令上限与分级能力探测/诊断。**主机级临时 Shell 命令走这里；托管项目工作区、同步、锁、artifacts 与持久运行仍走 `remote_exec`。**
+- **4. Worker 执行与观测（[remote_run_local/worker/](remote_run_local/worker/)）**：纯 `PATH` + 字面量 `env`（注入 `$REMOTE_RUN_WORKSPACE` / `$REMOTE_RUN_ARTIFACTS` / `$REMOTE_RUN_SHARED`）、`tmux` 保活、`--timeout` 进程组超时回收、`--if-busy fail|queue` 非阻塞抢锁、UUID 排序防死锁 `flock`（当 GPU 机确实存在活跃 GPU 锁时，无 GPU 子进程自动抬高 Linux `oom_score_adj=500`）、持久 `--session` 与只读 `doctor`（`--all`、`--check-cmd`、`--check-path`）。worker 包在内存中通过标准库 `MetaPathFinder` 与确定性 `zlib` 压缩动态组装 — 线缆负载约 70 KiB，远端零安装、仓库内零生成构建文件。
 - **5. 配置与隔离绑定（[config.py](remote_run_local/config.py)）**：严格 `schema_version = 2` 三层所有权分离：
   - **Layer 1 `hosts.toml`**：只描述机器（`ssh`、`root`、`note` 硬件画像、机器级 `path`/`env`、可选 `[gpu]`）。
   - **Layer 2 `.remote-run.toml`**（可提交）：团队通用策略（`project`、工作区相对 `path`、`[workspace].shared`、`[sync]`/`[pull]`）。
@@ -37,7 +38,7 @@
 │       └── wt-<hash>/（或 --workspace <id>）   #   独立 worktree 工作区
 ├── runs/<run_id>/                              # Level 4: 0700 运行回执、日志与 artifacts
 ├── adhoc/                                      # --no-project --no-sync 临时执行目录
-├── cache/                                      # 已初始化主机的 worker 内容哈希缓存
+├── cache/                                      # 已初始化主机的 worker 内存包内容哈希缓存
 ├── locks/                                      # 可选 0700 GPU flock 锁目录
 └── sessions/                                   # 可选 0700 持久 shell 会话
 ```
@@ -122,7 +123,7 @@ agy mcp add remote-run ~/.local/bin/remote-run-mcp
 
 > **Codex MCP 提示**：Codex 默认剥离 stdio MCP 子进程环境变量；如使用 `ssh-agent`，请在 `~/.codex/config.toml` 的 `[mcp_servers.remote-run]` 下添加 `env_vars = ["SSH_AUTH_SOCK"]`。
 
-### 5. 跨语言执行与数据流转
+### 5. 跨语言执行、数据同步与直连 Shell
 
 ```bash
 remote-run exec --follow -- cargo test
@@ -131,7 +132,6 @@ remote-run exec --follow -- cmake --build build
 remote-run exec --host gpu-workstation --gpus 0,1 --if-busy fail --timeout 3600 -- python -u run.py
 remote-run exec --no-gpu -- pytest -q
 remote-run push ./bundle.tar.gz datasets/v1.tar.gz
-remote-run transfer --from-host gpu-a --to-host gpu-b --scope shared --path datasets/v1.tar.gz
 remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 
@@ -142,6 +142,8 @@ remote-run shell --host builder --cwd /tmp --timeout 30 "uname -a"
 remote-run session list --scope shell --host builder
 remote-run session reset ops --scope shell --host builder
 ```
+
+跨机数据：先 `pull` 再 `push`，或在主机间直接使用 `rsync` / `remote_shell`。
 
 **路由规则**：`remote_shell` / `remote-run shell` 用于主机级只读或临时 Shell 操作（正常 POSIX 成功路径 1 次 SSH，仅 `auto` bash→`/bin/sh` 回退或 Windows 探测时有界额外探测；零远端文件；可选本机持久化 `cwd`/`env`/`umask`）；`remote_exec` / `remote-run exec` 负责托管项目工作区、同步、GPU/工作区锁、artifacts 与持久运行。显式 `shell --cwd` 指向 `<root>/{projects,runs,locks,sessions,cache}` 会在本地（含 `~/` 与绝对路径别名）被拒绝，并在远端 wrapper 解析 `$HOME`/物理路径后再次校验，作为路由提示而非沙箱。`remote_shell` 超时是硬性本机墙钟截止，仅终止本机 SSH 客户端进程组（尽力发送远端 SIGHUP；脱离终端/nohup 的远端进程可能存活，需要强制远端 PGID 清理时使用 `remote_exec --timeout`）。
 

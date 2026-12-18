@@ -20,9 +20,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
-import remote_worker
-from remote_worker import CONTROL_REPLY, PROTOCOL_VERSION, parse_reply, private_directory, reply_line
+from remote_run_local.core import CONTROL_REPLY, PROTOCOL_VERSION, parse_reply, private_directory, reply_line
 
 CACHE_MISS_PREFIX = "__REMOTE_RUN_CACHE_MISS__:"
 
@@ -385,6 +385,167 @@ def _terminate_process_group(proc: subprocess.Popen, *, grace: float = 0.25) -> 
         proc.wait(timeout=1.0)
 
 
+def _validate_stream_args(remote_command: object, stdin_bytes: object, timeout_sec: object, max_output_bytes: object) -> None:
+    if not isinstance(remote_command, str) or not remote_command or any(ord(c) < 32 for c in remote_command):
+        raise ValueError("remote_command must be a non-empty single-line string")
+    if not isinstance(stdin_bytes, (bytes, bytearray)):
+        raise ValueError("stdin_bytes must be bytes")
+    if (
+        isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec) or timeout_sec <= 0
+    ):
+        raise ValueError("timeout_sec must be a finite positive number of seconds")
+    if (
+        isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int)
+        or not (256 <= max_output_bytes <= 262144)
+    ):
+        raise ValueError("max_output_bytes must be an integer between 256 and 262144")
+
+
+def _write_stdin_and_close(proc: subprocess.Popen, payload: bytes, stdin_fd: int | None) -> None:
+    """Writer-thread sole owner of proc.stdin: stream payload then close the pipe."""
+    try:
+        view = memoryview(payload)
+        while view and stdin_fd is not None:
+            try:
+                written = os.write(stdin_fd, view)
+            except (BrokenPipeError, OSError, ValueError):
+                break
+            if written <= 0:
+                break
+            view = view[written:]
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        if proc.stdin is not None:
+            with suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.close()
+
+
+def _drain_fd(fd: int, on_chunk, *, max_reads: int = 16) -> bool:
+    """Read at most max_reads nonblocking 64 KiB chunks; return True on EOF."""
+    for _ in range(max_reads):
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return False
+        except OSError:
+            chunk = b""
+        if not chunk:
+            return True
+        if on_chunk(chunk):
+            return False
+    return False
+
+
+def _feed_stdout_chunk(on_stdout, out_collector: _BoundedStream, data: bytes) -> bool:
+    """Feed one stdout chunk to the optional callback/parser; return True when trailer-complete."""
+    if on_stdout is None:
+        out_collector.feed(data)
+        return False
+    result = on_stdout.feed(data) if hasattr(on_stdout, "feed") else on_stdout(data)
+    stopped = result is True
+    if isinstance(result, (bytes, bytearray)):
+        out_collector.feed(bytes(result))
+    elif result is False or result is None or result is True:
+        out_collector.feed(data)
+    return stopped or bool(getattr(on_stdout, "done", False))
+
+
+def _cleanup_stream_proc(
+    proc: subprocess.Popen,
+    *,
+    selector,
+    open_streams: dict[str, bool],
+    timed_out: bool,
+    stopped_early: bool,
+    lease_error: BaseException | None,
+    err_collector: _BoundedStream,
+    writer: threading.Thread,
+) -> None:
+    with suppress(Exception):
+        selector.close()
+    if timed_out or lease_error is not None:
+        _terminate_process_group(proc)
+    elif stopped_early:
+        if proc.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.05)
+        for tag, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if stream is None or not open_streams.get(tag, False):
+                continue
+            for _ in range(16):
+                try:
+                    chunk = os.read(stream.fileno(), 65536)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    open_streams[tag] = False
+                    break
+                if tag == "stderr":
+                    err_collector.feed(chunk)
+        if proc.poll() is None:
+            _terminate_process_group(proc)
+    else:
+        if proc.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+        if proc.poll() is None:
+            _terminate_process_group(proc)
+    writer.join(timeout=1.0)
+    if not writer.is_alive() and proc.stdin is not None:
+        with suppress(BrokenPipeError, OSError, ValueError):
+            proc.stdin.close()
+    for stream in (proc.stdout, proc.stderr):
+        with suppress(OSError):
+            if stream is not None:
+                stream.close()
+
+
+def _stream_result(
+    *,
+    argv: list[str],
+    proc: subprocess.Popen,
+    out_collector: _BoundedStream,
+    err_collector: _BoundedStream,
+    started: float,
+    timed_out: bool,
+    stopped_early: bool,
+    lease_error: BaseException | None,
+) -> dict:
+    stdout_b, stdout_omitted, stdout_truncated = out_collector.render()
+    stderr_b, stderr_omitted, stderr_truncated = err_collector.render()
+    result = {
+        "argv": argv,
+        "returncode": proc.returncode,
+        "stdout": stdout_b,
+        "stderr": stderr_b,
+        "stdout_bytes": out_collector.total,
+        "stderr_bytes": err_collector.total,
+        "stdout_omitted_bytes": stdout_omitted,
+        "stderr_omitted_bytes": stderr_omitted,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+        "timed_out": timed_out,
+        "stopped_early": stopped_early,
+        "duration_sec": round(time.monotonic() - started, 4),
+    }
+    if lease_error is not None:
+        result["lease_error"] = lease_error
+    return result
+
+
+def _flush_parser_output(on_stdout, out_collector: _BoundedStream) -> None:
+    if on_stdout is None or not hasattr(on_stdout, "finish"):
+        return
+    try:
+        extra = on_stdout.finish()
+    except Exception:  # noqa: BLE001 - parser must not turn a transport result into a crash
+        extra = b""
+    if isinstance(extra, (bytes, bytearray)):
+        out_collector.feed(bytes(extra))
+
+
 def ssh_run_stream(
     host: dict,
     remote_command: str,
@@ -415,20 +576,7 @@ def ssh_run_stream(
     the main thread reaps the child before joining the writer so a blocked write
     unblocks with EPIPE.
     """
-    if not isinstance(remote_command, str) or not remote_command or any(ord(c) < 32 for c in remote_command):
-        raise ValueError("remote_command must be a non-empty single-line string")
-    if not isinstance(stdin_bytes, (bytes, bytearray)):
-        raise ValueError("stdin_bytes must be bytes")
-    if (
-        isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
-        or not math.isfinite(timeout_sec) or timeout_sec <= 0
-    ):
-        raise ValueError("timeout_sec must be a finite positive number of seconds")
-    if (
-        isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int)
-        or not (256 <= max_output_bytes <= 262144)
-    ):
-        raise ValueError("max_output_bytes must be an integer between 256 and 262144")
+    _validate_stream_args(remote_command, stdin_bytes, timeout_sec, max_output_bytes)
     argv = [*build_ssh_argv(host, control_mode=control_mode), host["ssh"], remote_command]
     out_collector = _BoundedStream(max_output_bytes)
     err_collector = _BoundedStream(max_output_bytes)
@@ -444,27 +592,7 @@ def ssh_run_stream(
     )
     stdin_payload = bytes(stdin_bytes)
     stdin_fd = proc.stdin.fileno() if proc.stdin is not None else None
-
-    def _writer() -> None:
-        try:
-            if stdin_fd is not None:
-                view = memoryview(stdin_payload)
-                while view:
-                    try:
-                        written = os.write(stdin_fd, view)
-                    except (BrokenPipeError, OSError, ValueError):
-                        break
-                    if written <= 0:
-                        break
-                    view = view[written:]
-        except (BrokenPipeError, OSError, ValueError):
-            pass
-        finally:
-            if proc.stdin is not None:
-                with suppress(BrokenPipeError, OSError, ValueError):
-                    proc.stdin.close()
-
-    writer = threading.Thread(target=_writer, daemon=True)
+    writer = threading.Thread(target=_write_stdin_and_close, args=(proc, stdin_payload, stdin_fd), daemon=True)
     writer.start()
 
     selector = selectors.DefaultSelector()
@@ -479,22 +607,15 @@ def ssh_run_stream(
     grace_deadline: float | None = None
     lease_error: BaseException | None = None
 
-    def _feed_stdout(data: bytes) -> None:
-        nonlocal stopped_early
-        if on_stdout is None:
-            out_collector.feed(data)
-            return
-        handler = on_stdout
-        result = handler.feed(data) if hasattr(handler, "feed") else handler(data)
-        if isinstance(result, (bytes, bytearray)):
-            out_collector.feed(bytes(result))
-        elif result is True:
-            out_collector.feed(data)
+    def on_stdout_chunk(chunk: bytes) -> bool:
+        nonlocal stopped_early, grace_deadline
+        if stopped_early:
+            return False
+        if _feed_stdout_chunk(on_stdout, out_collector, chunk):
             stopped_early = True
-        elif result is False or result is None:
-            out_collector.feed(data)
-        if getattr(handler, "done", False):
-            stopped_early = True
+            grace_deadline = min(deadline, time.monotonic() + 0.15)
+            return True
+        return False
 
     try:
         while True:
@@ -516,26 +637,14 @@ def ssh_run_stream(
             for key, _mask in events:
                 stream = key.fileobj
                 tag = key.data
-                for _ in range(16):
-                    try:
-                        chunk = os.read(stream.fileno(), 65536)
-                    except BlockingIOError:
-                        break
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        with suppress(Exception):
-                            selector.unregister(stream)
-                        open_streams[tag] = False
-                        break
-                    if tag == "stdout":
-                        if not stopped_early:
-                            _feed_stdout(chunk)
-                            if stopped_early:
-                                grace_deadline = min(deadline, time.monotonic() + 0.15)
-                                break
-                    else:
-                        err_collector.feed(chunk)
+                if tag == "stdout":
+                    eof = _drain_fd(stream.fileno(), on_stdout_chunk)
+                else:
+                    eof = _drain_fd(stream.fileno(), err_collector.feed)
+                if eof:
+                    with suppress(Exception):
+                        selector.unregister(stream)
+                    open_streams[tag] = False
             if not open_streams["stdout"] and not open_streams["stderr"]:
                 break
         if not timed_out and not stopped_early and lease_error is None:
@@ -545,77 +654,74 @@ def ssh_run_stream(
             except subprocess.TimeoutExpired:
                 timed_out = True
     finally:
-        with suppress(Exception):
-            selector.close()
-        if timed_out or lease_error is not None:
-            _terminate_process_group(proc)
-        elif stopped_early:
-            if proc.poll() is None:
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=0.05)
-            for tag, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-                if stream is None or not open_streams.get(tag, False):
-                    continue
-                for _ in range(16):
-                    try:
-                        chunk = os.read(stream.fileno(), 65536)
-                    except (BlockingIOError, OSError):
-                        break
-                    if not chunk:
-                        open_streams[tag] = False
-                        break
-                    if tag == "stderr":
-                        err_collector.feed(chunk)
-            if proc.poll() is None:
-                _terminate_process_group(proc)
-        else:
-            if proc.poll() is None:
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=1.0)
-            if proc.poll() is None:
-                _terminate_process_group(proc)
-        writer.join(timeout=1.0)
-        if not writer.is_alive() and proc.stdin is not None:
-            with suppress(BrokenPipeError, OSError, ValueError):
-                proc.stdin.close()
-        for stream in (proc.stdout, proc.stderr):
-            with suppress(OSError):
-                if stream is not None:
-                    stream.close()
+        _cleanup_stream_proc(
+            proc,
+            selector=selector,
+            open_streams=open_streams,
+            timed_out=timed_out,
+            stopped_early=stopped_early,
+            lease_error=lease_error,
+            err_collector=err_collector,
+            writer=writer,
+        )
 
-    if on_stdout is not None and hasattr(on_stdout, "finish"):
-        try:
-            extra = on_stdout.finish()
-        except Exception:  # noqa: BLE001 - parser must not turn a transport result into a crash
-            extra = b""
-        if isinstance(extra, (bytes, bytearray)):
-            out_collector.feed(bytes(extra))
-
-    stdout_b, stdout_omitted, stdout_truncated = out_collector.render()
-    stderr_b, stderr_omitted, stderr_truncated = err_collector.render()
-    result = {
-        "argv": argv,
-        "returncode": proc.returncode,
-        "stdout": stdout_b,
-        "stderr": stderr_b,
-        "stdout_bytes": out_collector.total,
-        "stderr_bytes": err_collector.total,
-        "stdout_omitted_bytes": stdout_omitted,
-        "stderr_omitted_bytes": stderr_omitted,
-        "stdout_truncated": stdout_truncated,
-        "stderr_truncated": stderr_truncated,
-        "timed_out": timed_out,
-        "stopped_early": stopped_early,
-        "duration_sec": round(time.monotonic() - started, 4),
-    }
-    if lease_error is not None:
-        result["lease_error"] = lease_error
-    return result
+    _flush_parser_output(on_stdout, out_collector)
+    return _stream_result(
+        argv=argv,
+        proc=proc,
+        out_collector=out_collector,
+        err_collector=err_collector,
+        started=started,
+        timed_out=timed_out,
+        stopped_early=stopped_early,
+        lease_error=lease_error,
+    )
 
 
 @functools.lru_cache(maxsize=1)
 def worker_source() -> str:
-    return Path(remote_worker.__file__).read_text(encoding="utf-8")
+    """Assemble one self-contained stdlib-only remote worker source stream in memory."""
+    pkg_dir = Path(__file__).resolve().parent
+    mods: dict[str, str] = {
+        "remote_run_local": "",
+        "remote_run_local.core": (pkg_dir / "core.py").read_text(encoding="utf-8"),
+        "remote_run_local.worker": (pkg_dir / "worker" / "__init__.py").read_text(encoding="utf-8"),
+    }
+    for module_path in sorted((pkg_dir / "worker").glob("*.py")):
+        if module_path.name == "__init__.py":
+            continue
+        mods[f"remote_run_local.worker.{module_path.stem}"] = module_path.read_text(encoding="utf-8")
+    blob = json.dumps(mods, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    packed = base64.b64encode(zlib.compress(blob.encode("utf-8"), 6)).decode("ascii")
+    loader = f"""import base64, importlib.abc, importlib.util, json, sys, types, zlib
+_MODS = json.loads(zlib.decompress(base64.b64decode({json.dumps(packed, ensure_ascii=True)})).decode("utf-8"))
+_PKGS = {{"remote_run_local", "remote_run_local.worker"}}
+class _Loader(importlib.abc.Loader):
+    def __init__(self, fullname):
+        self.fullname = fullname
+    def create_module(self, spec):
+        is_pkg = self.fullname in _PKGS
+        mod = types.ModuleType(self.fullname)
+        mod.__file__ = f"<remote:{{self.fullname}}>"
+        mod.__package__ = self.fullname if is_pkg else self.fullname.rpartition(".")[0]
+        if is_pkg:
+            mod.__path__ = []
+        return mod
+    def exec_module(self, module):
+        exec(compile(_MODS[self.fullname], module.__file__, "exec"), module.__dict__)
+class _Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in _MODS:
+            return None
+        return importlib.util.spec_from_loader(fullname, _Loader(fullname), is_package=fullname in _PKGS)
+sys.meta_path.insert(0, _Finder())
+import remote_run_local.worker.control as _ctrl
+if "PAYLOAD" in globals():
+    _ctrl.run_payload(PAYLOAD)
+elif __name__ == "__main__":
+    _ctrl.run_cli(sys.argv[1:])
+"""
+    return loader
 
 
 @functools.lru_cache(maxsize=1)
@@ -628,6 +734,7 @@ _CACHE_BOOT_B64 = base64.b64encode(
         "import hashlib,json,os,stat,sys\n"
         "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'))\n"
         "d=p['worker_digest']\n"
+        "if not(isinstance(d,str) and len(d)==64 and all(ch in '0123456789abcdef' for ch in d)):raise ValueError('invalid worker_digest')\n"
         "r=os.path.expanduser(p['host'].get('root') or '')\n"
         "c=os.path.join(r,'cache')\n"
         "f=os.path.join(c,f'worker-{d[:16]}.py')\n"
@@ -646,7 +753,7 @@ _CACHE_BOOT_B64 = base64.b64encode(
         " p['script']=t\n"
         "except Exception:\n"
         " print(f'__REMOTE_RUN_CACHE_MISS__:{d}',flush=True);sys.exit(0)\n"
-        "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})\n"
+        "exec(compile(p['script'],'<remote:remote_run_local.worker.bundle>','exec'),{'PAYLOAD':p})\n"
     ).encode("utf-8")
 ).decode("ascii")
 
@@ -676,7 +783,7 @@ def control_command(
         boot = (
             "import json,sys;"
             "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
-            "exec(compile(p['script'],'remote_worker.py','exec'),{'PAYLOAD':p})"
+            "exec(compile(p['script'],'<remote:remote_run_local.worker.bundle>','exec'),{'PAYLOAD':p})"
         )
     else:
         digest = worker_digest()

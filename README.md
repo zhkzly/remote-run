@@ -3,7 +3,7 @@
 **English** | [简体中文](README.zh-CN.md)
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_worker.py)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_run_local/worker/)
 [![MCP Server](https://img.shields.io/badge/MCP-stdio%20server-purple.svg)](remote_run_mcp.py)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-orange.svg)](skills/remote-run/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
@@ -14,13 +14,14 @@ Keep your editor, AI agents, Git history, and credentials on your laptop. Ship a
 
 ---
 
-## Architecture (4 Orthogonal Modules + Unified Interaction Layer)
+## Architecture (5 Orthogonal Modules + Shared Core + Unified Interaction Layer)
 
-- **Interaction Layer**: [remote_run.py](remote_run.py) CLI, [remote_run_mcp.py](remote_run_mcp.py) stdio MCP server (`17` tools), [SKILL.md](skills/remote-run/SKILL.md), and typed [service.py](remote_run_local/service.py).
+- **Interaction Layer**: [remote_run.py](remote_run.py) CLI, [remote_run_mcp.py](remote_run_mcp.py) stdio MCP server (`16` tools), [SKILL.md](skills/remote-run/SKILL.md), and typed [remote_run_local/service/](remote_run_local/service/) package.
+- **Shared Core ([remote_run_local/core.py](remote_run_local/core.py))**: Single stdlib-only shared primitives module used by every local service and the in-memory remote worker (validated path/JSON/receipt helpers, private atomic writes, locks, process identity, env parsing, streaming markers, and reply framing).
 - **1. Transport & Cache ([transport.py](remote_run_local/transport.py))**: OpenSSH ControlMaster mux (evicting stale sockets on transient errors; per-host `ssh_mux = "managed" | "config" | "off"`), `SSH_AUTH_SOCK` diagnostics, content-hashed worker cache (`<root>/cache/`, never written by read-only calls), workspace leases, and `ssh_run_stream` (bounded head+tail streaming; timeout enforces a hard local wall-clock deadline and kills only the local SSH client group — best-effort remote SIGHUP on channel close, detached/nohup remote processes may survive; use `remote_exec --timeout` for enforced remote PGID cleanup).
-- **2. Space & Transfer ([transfer.py](remote_run_local/transfer.py))**: Strict 4-level remote isolation, single-manifest `sync` (`sync_manifest_sha256` snapshot hash) with ghost cleanup, controlled `push`, SHA-256 local-relay `transfer` (`ForwardAgent=no`), and atomic `pull` (`renameat2` / direct `$REMOTE_RUN_SHARED`).
-- **3. Direct Shell Plane ([shell.py](remote_run_local/shell.py))**: Host-scoped `remote-run shell` / `remote_shell` with zero remote files, zero worker/tmux/remote Python, persistent local session continuity (`<config_id>/<host>/<session>.json`, endpoint-pinned `ssh|port`), 64 KiB command cap, and capability-tiered probe/doctor. It normally uses one SSH call on the POSIX success path, with bounded extra probes only for `auto` bash→`/bin/sh` fallback or Windows detection. **Route host-level shell commands here; use `remote_exec` for managed project workspaces, locks, artifacts, and synced code.**
-- **4. Worker Execution & Observability ([remote_worker.py](remote_worker.py))**: Pure `PATH` + literal `env` (`$REMOTE_RUN_WORKSPACE`, `$REMOTE_RUN_ARTIFACTS`, `$REMOTE_RUN_SHARED`), `tmux` detachment, `--timeout` PGID reclaim, `--if-busy fail|queue` + UUID-ordered `flock`, dynamic `oom_score_adj=500` on CPU jobs while a GPU lock is held, opt-in `--session`, and strictly read-only `doctor` (`--all`, `--check-cmd`, `--check-path`).
+- **2. Space, Sync & Data ([transfer.py](remote_run_local/transfer.py))**: Strict 4-level remote isolation, single-manifest `sync` (`sync_manifest_sha256` snapshot hash) with ghost cleanup, controlled `push`, and atomic `pull` (`renameat2` / direct `$REMOTE_RUN_SHARED`). Cross-host data: use `pull` then `push`, or direct `rsync` / `remote_shell` between hosts.
+- **3. Direct Shell Plane ([remote_run_local/shell/](remote_run_local/shell/))**: Host-scoped `remote-run shell` / `remote_shell` with zero remote files, zero worker/tmux/remote Python, persistent local session continuity (`<config_id>/<host>/<session>.json`, endpoint-pinned `ssh|port`), 64 KiB command cap, and capability-tiered probe/doctor. It normally uses one SSH call on the POSIX success path, with bounded extra probes only for `auto` bash→`/bin/sh` fallback or Windows detection. **Route host-level shell commands here; use `remote_exec` for managed project workspaces, locks, artifacts, and synced code.**
+- **4. Worker Execution & Observability ([remote_run_local/worker/](remote_run_local/worker/))**: Pure `PATH` + literal `env` (`$REMOTE_RUN_WORKSPACE`, `$REMOTE_RUN_ARTIFACTS`, `$REMOTE_RUN_SHARED`), `tmux` detachment, `--timeout` PGID reclaim, `--if-busy fail|queue` + UUID-ordered `flock`, dynamic `oom_score_adj=500` on CPU jobs while a GPU lock is held, opt-in `--session`, and strictly read-only `doctor` (`--all`, `--check-cmd`, `--check-path`). The worker package is bundled dynamically in memory via a stdlib `MetaPathFinder` with deterministic `zlib` compression — ~70 KiB wire payload, zero remote install, zero generated build files in the repo.
 - **5. Config & Bindings ([config.py](remote_run_local/config.py))**: Strict `schema_version = 2` 3-layer separation (`hosts.toml`, optional `.remote-run.toml`, private per-host XDG `bindings/` with `host_endpoint` pinning); optional host keys `ssh_mux` and `shell` default to omitted `managed`/`auto`.
 
 ### Remote 4-Level Hierarchy
@@ -34,7 +35,7 @@ Keep your editor, AI agents, Git history, and credentials on your laptop. Ship a
 │       └── wt-<hash>/ (or --workspace <id>)    #   isolated worktree / ad-hoc workspace
 ├── runs/<run_id>/                              # Level 4: 0700 run receipt, logs, artifacts
 ├── adhoc/                                      # Default dir for --no-project --no-sync runs
-├── cache/                                      # Content-hashed remote_worker cache
+├── cache/                                      # Content-hashed in-memory worker cache
 ├── locks/                                      # Optional 0700 GPU flock directory
 └── sessions/                                   # Optional 0700 persistent shell sessions
 ```
@@ -130,7 +131,6 @@ remote-run exec --follow -- cmake --build build
 remote-run exec --host gpu-workstation --gpus 0,1 --if-busy fail --timeout 3600 -- python -u run.py
 remote-run exec --no-gpu -- pytest -q
 remote-run push ./bundle.tar.gz datasets/v1.tar.gz
-remote-run transfer --from-host gpu-a --to-host gpu-b --scope shared --path datasets/v1.tar.gz
 remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz
 remote-run pull <run_id> ./pulled-run --path build/summary.json
 
@@ -141,6 +141,8 @@ remote-run shell --host builder --cwd /tmp --timeout 30 "uname -a"
 remote-run session list --scope shell --host builder
 remote-run session reset ops --scope shell --host builder
 ```
+
+Cross-host data: use `pull` then `push`, or direct `rsync` / `remote_shell` between hosts.
 
 **Routing rule**: `remote_shell` / `remote-run shell` is for host-level, read-only-or-ad-hoc shell work (normally one SSH call on the POSIX success path, with bounded extra probes only for `auto` bash→`/bin/sh` fallback or Windows detection; zero remote files; optional local persistent `cwd`/`env`/`umask`). `remote_exec` / `remote-run exec` owns managed project workspaces, sync, GPU/workspace locks, artifacts, and durable runs; explicit `shell --cwd` under `<root>/{projects,runs,locks,sessions,cache}` is refused locally (including `~/` vs absolute aliases) and re-checked in the remote wrapper after resolving remote `$HOME`/physical paths as an advisory routing guard (not a sandbox). `remote_shell` timeout is a hard local wall-clock deadline that kills only the local SSH client group (best-effort remote SIGHUP; detached/nohup remote processes may survive — use `remote_exec --timeout` for enforced remote PGID cleanup).
 

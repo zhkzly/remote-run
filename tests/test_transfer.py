@@ -11,21 +11,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from remote_run_local import service, transfer
-
-
-def git(repo: Path, *args: str) -> str:
-    env = {
-        **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TEMPLATE_DIR": "",
-    }
-    res = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
-    return res.stdout.strip()
+from tests._helpers import ROOT, git
+from remote_run_local import transfer
 
 
 class TransferManifestTests(unittest.TestCase):
@@ -318,53 +307,26 @@ class PushAndTransferTests(unittest.TestCase):
             self.assertEqual(mock_run.call_count, 1)
             self.assertEqual(mock_run.call_args.kwargs["stdin"], b"sub/new.bin\x00")
 
-    def test_transfer_manifest_validation_and_self_transfer_guard(self):
-        valid_sha = "a" * 64
-        with self.assertRaisesRegex(ValueError, "unrequested"):
-            transfer._validate_inspect_manifest(
-                [{"rel": "other/x.bin", "size": 1, "sha256": valid_sha, "mode": 0o644}],
-                ["outputs/fold_0"],
-            )
-        with self.assertRaisesRegex(ValueError, "security-excluded"):
-            transfer._validate_inspect_manifest(
-                [{"rel": "outputs/.env.local", "size": 1, "sha256": valid_sha, "mode": 0o644}],
-                ["outputs"],
-            )
-        with self.assertRaisesRegex(ValueError, "Invalid sha256"):
-            transfer._validate_inspect_manifest(
-                [{"rel": "outputs/a.bin", "size": 1, "sha256": "not-hex", "mode": 0o644}],
-                ["outputs"],
-            )
-        with self.assertRaisesRegex(ValueError, "Invalid size"):
-            transfer._validate_inspect_manifest(
-                [{"rel": "outputs/a.bin", "size": -5, "sha256": valid_sha, "mode": 0o644}],
-                ["outputs"],
-            )
-        norm = transfer._validate_inspect_manifest(
-            [{"rel": "outputs/tool.sh", "size": 12, "sha256": valid_sha, "mode": 0o4755, "mtime_ns": 100}],
-            ["outputs"],
-        )
-        self.assertEqual(norm[0]["mode"], 0o755)
-
-        same_resolved = {
-            "host": {"name": "a", "ssh": "same-host", "port": 2222, "root": "/tmp/rr"},
-            "workspace": {
-                "project_id": "proj", "workspace_id": "default",
-                "workdir": "/tmp/rr/projects/proj/workspaces/default",
-                "shared_dir": "/tmp/rr/projects/proj/shared",
-            },
-            "sync_policy": {"shared": []},
-        }
-        with self.assertRaisesRegex(ValueError, "same location"):
-            transfer.transfer_between_hosts(same_resolved, same_resolved, ["outputs"])
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            with self.assertRaisesRegex(ValueError, "--scope shared"):
-                service.op_transfer("a", "b", ["outputs"], repo=repo, scope="shared", from_workspace="ws1")
-            with self.assertRaisesRegex(ValueError, "--scope shared"):
-                service.op_transfer("a", "b", ["outputs"], repo=repo, scope="shared", to_workspace="ws2")
+    def test_rsync_remote_path_peer_and_old_args_quoting(self):
+        path_with_meta = "/tmp/a b;id"
+        with mock.patch.object(transfer, "rsync_supports_protect_args", return_value=True):
+            with mock.patch.object(transfer, "_rsync_has_modern_default_protection", return_value=False):
+                self.assertEqual(transfer.rsync_protect_args({"secluded": False}), [])
+                self.assertEqual(
+                    transfer.rsync_remote_path("box", path_with_meta, {"secluded": False}),
+                    "box:'/tmp/a b;id'",
+                )
+                self.assertEqual(transfer.rsync_protect_args({"secluded": True}), ["-s"])
+                self.assertEqual(
+                    transfer.rsync_remote_path("box", path_with_meta, {"secluded": True}),
+                    "box:/tmp/a b;id",
+                )
+            with mock.patch.object(transfer, "_rsync_has_modern_default_protection", return_value=True):
+                self.assertEqual(transfer.rsync_protect_args({"secluded": False}), [])
+                self.assertEqual(
+                    transfer.rsync_remote_path("box", path_with_meta, {"secluded": False}),
+                    "box:/tmp/a b;id",
+                )
 
 
 if __name__ == "__main__":
