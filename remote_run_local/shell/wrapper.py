@@ -7,7 +7,7 @@ import re
 from remote_run_local.core import join_remote_path, remote_path, valid_env_key
 from remote_run_local.shell.protocol import MAX_ENV_CAPTURE_BYTES
 
-_MANAGED_ROOT_SUBDIRS = ("projects", "runs", "locks", "sessions", "cache")
+_MANAGED_ROOT_SUBDIRS = ("projects", "runs", "locks", "sessions", "cache", "workspace-locks", "retired-runs", "pull-stages")
 
 
 def _shell_quote(value: str) -> str:
@@ -90,18 +90,25 @@ def _effective_cwd_guard(host_cfg: dict, cwd: str | None) -> str | None:
 
 
 def _wrapper_bootstrap(add, nonce: str, command: str, session_enabled: bool) -> None:
+    n1, n2 = nonce[:16], nonce[16:]
     add("# remote-run direct shell plane v1 (zero remote footprint)")
-    add("__RR_ENV_BIN=$(command -v env 2>/dev/null) || __RR_ENV_BIN=")
-    add("case \"$__RR_ENV_BIN\" in /*) ;; *) __RR_ENV_BIN=/usr/bin/env; [ -x \"$__RR_ENV_BIN\" ] || __RR_ENV_BIN=/bin/env ;; esac")
-    add("__RR_WC_BIN=$(command -v wc 2>/dev/null) || __RR_WC_BIN=")
-    add("case \"$__RR_WC_BIN\" in /*) ;; *) __RR_WC_BIN=/usr/bin/wc; [ -x \"$__RR_WC_BIN\" ] || __RR_WC_BIN=/bin/wc ;; esac")
+    if session_enabled:
+        add("__RR_ENV_BIN=$(command -v env 2>/dev/null) || __RR_ENV_BIN=")
+        add("case \"$__RR_ENV_BIN\" in /*) ;; *) __RR_ENV_BIN=/usr/bin/env; [ -x \"$__RR_ENV_BIN\" ] || __RR_ENV_BIN=/bin/env ;; esac")
+        add("__RR_WC_BIN=$(command -v wc 2>/dev/null) || __RR_WC_BIN=")
+        add("case \"$__RR_WC_BIN\" in /*) ;; *) __RR_WC_BIN=/usr/bin/wc; [ -x \"$__RR_WC_BIN\" ] || __RR_WC_BIN=/bin/wc ;; esac")
+    else:
+        add("__RR_ENV_BIN=''")
+        add("__RR_WC_BIN=''")
     add("exec 9>&1")
     add("IFS=' \t\n'")
+    add(f"__RR_N1={_shell_quote(n1)}")
+    add(f"__RR_N2={_shell_quote(n2)}")
     add("__rr_uname_s=$(uname -s 2>/dev/null)")
     add("case \"$__rr_uname_s\" in")
     add("  MINGW*|MSYS*|CYGWIN*|mingw*|msys*|cygwin*)")
-    add("    printf '%s' \"" + f"__RRv1:P:{nonce}" + "\n{\\\"v\\\":1,\\\"baseline_env_len\\\":0,\\\"env_state\\\":\\\"disabled\\\",\\\"platform_error\\\":\\\"windows_msys\\\"}\n" + "\" >&9")
-    add("    printf '%s' \"" + f"__RRv1:E:{nonce}" + "\n{\\\"v\\\":1,\\\"exit\\\":1,\\\"cwd_len\\\":0,\\\"after_env_len\\\":0,\\\"umask\\\":\\\"\\\",\\\"cwd_fallback\\\":false,\\\"cwd_error\\\":null,\\\"env_state\\\":\\\"disabled\\\",\\\"platform_error\\\":\\\"windows_msys\\\"}\n" + "\" >&9")
+    add("    command printf '%s%s%s\\n{\"v\":1,\"baseline_env_len\":0,\"env_state\":\"disabled\",\"platform_error\":\"windows_msys\"}\\n' '__RRv1' ':P:' \"$__RR_N1$__RR_N2\" >&9")
+    add("    command printf '%s%s%s\\n{\"v\":1,\"exit\":1,\"cwd_len\":0,\"after_env_len\":0,\"umask\":\"\",\"cwd_fallback\":false,\"cwd_error\":null,\"env_state\":\"disabled\",\"platform_error\":\"windows_msys\"}\\n' '__RRv1' ':E:' \"$__RR_N1$__RR_N2\" >&9")
     add("    exit 1")
     add("    ;;")
     add("esac")
@@ -115,38 +122,42 @@ def _wrapper_bootstrap(add, nonce: str, command: str, session_enabled: bool) -> 
     add("__rr_env_len=0")
     add("__rr_cap_state=disabled")
     add("__rr_cap_len=0")
+    add("__rr_env0_checked=0")
+    add("__rr_env0_ok=0")
     add("__rr_capture_env() {")
     add("  __rr_cap_state=disabled")
     add("  __rr_cap_len=0")
     add("  if [ \"$__RR_SESSION_ON\" = \"1\" ]; then")
     add("    __rr_cap_state=unsupported")
-    add("    if [ -n \"$__RR_ENV_BIN\" ] && [ -x \"$__RR_ENV_BIN\" ]; then")
-    add("      if \"$__RR_ENV_BIN\" -0 >/dev/null 2>&1; then")
-    add("        __rr_cap_len=$(\"$__RR_ENV_BIN\" -0 2>/dev/null | \"$__RR_WC_BIN\" -c 2>/dev/null | { read -r __rr_wcline || true; printf '%s' \"$__rr_wcline\"; })")
-    add("        case \"$__rr_cap_len\" in")
-    add("          ''|*[!0-9]*) __rr_cap_state=unsupported; __rr_cap_len=0 ;;")
-    add("          *)")
-    add(f"            if [ \"$__rr_cap_len\" -le {MAX_ENV_CAPTURE_BYTES} ]; then __rr_cap_state=ok; else __rr_cap_state=too_large; __rr_cap_len=0; fi")
-    add("            ;;")
-    add("        esac")
-    add("      fi")
+    add("    if [ \"$__rr_env0_checked\" = \"0\" ]; then")
+    add("      __rr_env0_checked=1")
+    add("      if [ -n \"$__RR_ENV_BIN\" ] && [ -x \"$__RR_ENV_BIN\" ] && \"$__RR_ENV_BIN\" -0 >/dev/null 2>&1; then __rr_env0_ok=1; fi")
+    add("    fi")
+    add("    if [ \"$__rr_env0_ok\" = \"1\" ]; then")
+    add("      __rr_cap_len=$(\"$__RR_ENV_BIN\" -0 2>/dev/null | \"$__RR_WC_BIN\" -c 2>/dev/null | { read -r __rr_wcline || true; command printf '%s' \"$__rr_wcline\"; })")
+    add("      case \"$__rr_cap_len\" in")
+    add("        ''|*[!0-9]*) __rr_cap_state=unsupported; __rr_cap_len=0 ;;")
+    add("        *)")
+    add(f"          if [ \"$__rr_cap_len\" -le {MAX_ENV_CAPTURE_BYTES} ]; then __rr_cap_state=ok; else __rr_cap_state=too_large; __rr_cap_len=0; fi")
+    add("          ;;")
+    add("      esac")
     add("    fi")
     add("  fi")
     add("}")
     add("__rr_emit_pre() {")
-    add("  printf '%s' \"" + f"__RRv1:P:{nonce}" + "\n{\\\"v\\\":1,\\\"baseline_env_len\\\":$__rr_env_len,\\\"env_state\\\":\\\"$__rr_env_state\\\"}\n" + "\" >&9")
+    add("  command printf '%s%s%s\\n{\"v\":1,\"baseline_env_len\":%s,\"env_state\":\"%s\"}\\n' '__RRv1' ':P:' \"$__RR_N1$__RR_N2\" \"$__rr_env_len\" \"$__rr_env_state\" >&9")
     add("  if [ \"$__rr_env_state\" = \"ok\" ]; then \"$__RR_ENV_BIN\" -0 >&9 2>/dev/null; fi")
     add("}")
     add("__rr_finish() {")
     add("  __rr_rc=$?")
     add("  trap - EXIT")
-    add("  set +e +u")
+    add("  set +e +u +a +x +f")
     add("  IFS=' \t\n'")
     add("  if [ \"$__rr_finished\" = \"1\" ]; then exit \"$__rr_rc\"; fi")
     add("  __rr_finished=1")
-    add("  __rr_cwd=$({ pwd -P 2>/dev/null || printf '%s\\n' \"$PWD\"; printf x; })")
+    add("  __rr_cwd=$({ pwd -P 2>/dev/null || command printf '%s\\n' \"$PWD\"; command printf x; })")
     add("  __rr_cwd=${__rr_cwd%\nx}")
-    add("  __rr_cwd_len=$(printf '%s' \"$__rr_cwd\" | \"$__RR_WC_BIN\" -c 2>/dev/null | { read -r __rr_cl || true; printf '%s' \"$__rr_cl\"; })")
+    add("  __rr_cwd_len=$(LC_ALL=C; command printf '%d' \"${#__rr_cwd}\")")
     add("  case \"$__rr_cwd_len\" in ''|*[!0-9]*) __rr_cwd_len=0 ;; esac")
     add("  __rr_umask=$(umask 2>/dev/null)")
     add("  __rr_capture_env")
@@ -156,8 +167,8 @@ def _wrapper_bootstrap(add, nonce: str, command: str, session_enabled: bool) -> 
     add("  if [ \"$__rr_cwd_fallback\" = \"1\" ]; then __rr_cwd_fb=true; fi")
     add("  __rr_cwd_err_json=null")
     add("  if [ -n \"$__rr_cwd_error\" ]; then __rr_cwd_err_json=\\\"$__rr_cwd_error\\\"; fi")
-    add("  printf '%s' \"" + f"__RRv1:E:{nonce}" + "\n{\\\"v\\\":1,\\\"exit\\\":$__rr_rc,\\\"cwd_len\\\":$__rr_cwd_len,\\\"after_env_len\\\":$__rr_after_len,\\\"umask\\\":\\\"$__rr_umask\\\",\\\"cwd_fallback\\\":$__rr_cwd_fb,\\\"cwd_error\\\":$__rr_cwd_err_json,\\\"env_state\\\":\\\"$__rr_after_state\\\"}\n" + "\" >&9")
-    add("  printf '%s' \"$__rr_cwd\" >&9")
+    add("  command printf '%s%s%s\\n{\"v\":1,\"exit\":%s,\"cwd_len\":%s,\"after_env_len\":%s,\"umask\":\"%s\",\"cwd_fallback\":%s,\"cwd_error\":%s,\"env_state\":\"%s\"}\\n' '__RRv1' ':E:' \"$__RR_N1$__RR_N2\" \"$__rr_rc\" \"$__rr_cwd_len\" \"$__rr_after_len\" \"$__rr_umask\" \"$__rr_cwd_fb\" \"$__rr_cwd_err_json\" \"$__rr_after_state\" >&9")
+    add("  if [ \"$__rr_cwd_len\" -gt 0 ]; then command printf '%s' \"$__rr_cwd\" >&9; fi")
     add("  if [ \"$__rr_after_state\" = \"ok\" ]; then \"$__RR_ENV_BIN\" -0 >&9 2>/dev/null; fi")
     add("  exit \"$__rr_rc\"")
     add("}")
@@ -176,24 +187,26 @@ def _wrapper_env_exports(
 ) -> None:
     # Host env (lowest layer).
     for key, value in host_env.items():
-        add(f"export {key}={_shell_quote(value)}")
+        if not key.startswith(("__RR_", "__rr_")):
+            add(f"export {key}={_shell_quote(value)}")
     # Host PATH prepended before restored session PATH so session can override it.
     if host_paths:
         expr_parts = [_remote_path_expr(p) for p in host_paths]
         add("PATH=" + ":".join(expr_parts) + ':"$PATH"')
         add("export PATH")
     # Restored session unset/env/umask.
-    clean_unset = [k for k in session_unset if valid_env_key(k)]
+    clean_unset = [k for k in session_unset if valid_env_key(k) and not k.startswith(("__RR_", "__rr_"))]
     if clean_unset:
         add("unset " + " ".join(clean_unset))
     for key, value in session_env.items():
-        if valid_env_key(key):
+        if valid_env_key(key) and not key.startswith(("__RR_", "__rr_")):
             add(f"export {key}={_shell_quote(value)}")
     if session_umask and re.fullmatch(r"[0-7]{3,4}", session_umask):
         add(f"umask {session_umask}")
     # Invocation env (highest layer).
     for key, value in invocation_env.items():
-        add(f"export {key}={_shell_quote(value)}")
+        if not key.startswith(("__RR_", "__rr_")):
+            add(f"export {key}={_shell_quote(value)}")
 
 
 def _wrapper_cwd_block(add, *, explicit_cwd: str | None, managed_root: str, saved_cwd: str) -> None:
@@ -215,7 +228,7 @@ def _wrapper_cwd_block(add, *, explicit_cwd: str | None, managed_root: str, save
         add(f"  __rr_mr=$(__rr_phys_path {_remote_path_expr(managed_root)})")
         add("  if [ -n \"$__rr_mr\" ]; then")
         add("    __rr_cwd_p=$( { pwd -P 2>/dev/null || printf '%s' \"$PWD\"; } )")
-        add("    for __rr_sub in projects runs locks sessions cache; do")
+        add("    for __rr_sub in projects runs locks sessions cache workspace-locks retired-runs pull-stages; do")
         add("      __rr_guard=\"$__rr_mr/$__rr_sub\"")
         add("      case \"$__rr_cwd_p/\" in")
         add("        \"$__rr_guard\"/*) __rr_cwd_error=managed_root_refused; break ;;")
@@ -262,6 +275,7 @@ def _build_wrapper_script(
         session_umask=session_umask,
         invocation_env=invocation_env,
     )
+    add("__rr_finished=0; __rr_cwd_error=''; __rr_cwd_fallback=0")
     _wrapper_cwd_block(add, explicit_cwd=explicit_cwd, managed_root=managed_root, saved_cwd=saved_cwd)
     add("__rr_capture_env")
     add("__rr_env_state=$__rr_cap_state")

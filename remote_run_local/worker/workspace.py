@@ -25,6 +25,7 @@ from remote_run_local.core import (
     identifier,
     is_hard_excluded,
     now,
+    path_is_relative_to,
     private_directory,
     read_json,
     rel_path,
@@ -36,7 +37,7 @@ from remote_run_local.core import (
 def validate_remote_root(root: Path) -> Path:
     r = root.resolve()
     home = Path.home().resolve()
-    if r == Path("/") or r == home or home.is_relative_to(r):
+    if r == Path("/") or r == home or path_is_relative_to(home, r):
         raise ValueError(
             f"Refusing unsafe remote root {r} (cannot be '/', remote $HOME, or an ancestor of $HOME)"
         )
@@ -47,27 +48,27 @@ def validate_remote_workdir(root: Path, wdir: Path) -> Path:
     r = validate_remote_root(root)
     w = wdir.resolve()
     home = Path.home().resolve()
-    if w == Path("/") or w == home or home.is_relative_to(w):
+    if w == Path("/") or w == home or path_is_relative_to(home, w):
         raise ValueError(
             f"Refusing unsafe remote workdir {w} (cannot be '/', remote $HOME, or an ancestor of $HOME)"
         )
-    if w == r or r.is_relative_to(w):
+    if w == r or path_is_relative_to(r, w):
         raise ValueError(
             f"Refusing remote workdir {w}: cannot equal or contain remote root {r}. "
             "For ad-hoc host probes, omit remote_dir (runs in <root>/adhoc) and pass absolute paths to your command."
         )
     for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages", "cache"):
-        if w.is_relative_to(r / reserved) or w.is_relative_to((r / reserved).resolve()):
+        if path_is_relative_to(w, r / reserved) or path_is_relative_to(w, (r / reserved).resolve()):
             raise ValueError(f"Refusing remote workdir {w}: inside reserved control dir {r / reserved}")
     proj_base = r / "projects"
-    if w.is_relative_to(proj_base):
+    if path_is_relative_to(w, proj_base):
         rel_parts = w.relative_to(proj_base).parts
         if len(rel_parts) >= 2 and rel_parts[1] == "shared":
             raise ValueError(f"Refusing remote workdir {w}: inside project shared dir")
         if len(rel_parts) != 3 or rel_parts[1] != "workspaces":
             raise ValueError(
                 f"Refusing remote workdir {w}: paths under projects/ must be projects/<project>/workspaces/<workspace>. "
-                "To inspect a synced workspace subpath, pass repo with no_sync=true instead of remote_dir."
+                "To inspect a synced workspace subpath, pass --repo with --no-sync instead of --remote-dir."
             )
     return w
 
@@ -104,9 +105,9 @@ def validate_locks_dir(root: Path, locks_dir: Path, workdir: Path | None = None)
         root / name
         for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "adhoc", "cache")
     )
-    if root.resolve().is_relative_to(path) or any(path.is_relative_to(d.resolve()) for d in reserved):
+    if path_is_relative_to(root.resolve(), path) or any(path_is_relative_to(path, d.resolve()) for d in reserved):
         raise ValueError(f"GPU locks directory overlaps remote state: {locks_dir}")
-    if workdir and (path.is_relative_to(workdir.resolve()) or workdir.resolve().is_relative_to(path)):
+    if workdir and (path_is_relative_to(path, workdir.resolve()) or path_is_relative_to(workdir.resolve(), path)):
         raise ValueError(f"GPU locks directory overlaps the workdir: {locks_dir}")
     private_directory(locks_dir, create=False, tighten=False)
 
@@ -185,7 +186,13 @@ def _open_or_create_dir_nofollow(base: Path, rel_parent: str) -> int:
         raise
 
 
-def _check_existing_path_containment(base: Path, rel: str, *, label: str) -> dict | None:
+def _check_existing_path_containment(
+    base: Path,
+    rel: str,
+    *,
+    label: str,
+    expected_size: int | None = None,
+) -> dict | None:
     """Verify no symlink or type conflict along existing prefix of base/rel; return snapshot if regular file exists."""
     cur = base
     parts = PurePosixPath(rel).parts
@@ -204,6 +211,8 @@ def _check_existing_path_containment(base: Path, rel: str, *, label: str) -> dic
         return None
     if not stat.S_ISREG(st_l.st_mode):
         raise ValueError(f"Refusing {label}: remote target {leaf} is a symlink, directory, or special file")
+    if expected_size is not None and st_l.st_size != expected_size:
+        return {"size": st_l.st_size, "sha256": None}
     with workspace_file(base, rel) as (d_fd, name):
         snap = file_snapshot(d_fd, name)
     return {"size": st_l.st_size, "sha256": snap["sha256"]}
@@ -283,9 +292,11 @@ def push_prepare(
             for sp in shared_prefixes:
                 if p == sp or p.startswith(sp + "/") or sp.startswith(p + "/"):
                     raise ValueError(
-                        f"Refusing push parent inside [workspace].shared mount path {p!r}; use --target shared (target='shared')"
+                        f"Refusing push parent inside [workspace].shared mount path {p!r}; use --target shared"
                     )
 
+    raw_file_sizes = payload.get("file_sizes")
+    file_sizes = raw_file_sizes if isinstance(raw_file_sizes, dict) else {}
     existing_files: dict[str, dict] = {}
     for rel in raw_files:
         if rel != dest and not rel.startswith(dest + "/"):
@@ -296,14 +307,16 @@ def push_prepare(
             for sp in shared_prefixes:
                 if rel == sp or rel.startswith(sp + "/") or sp.startswith(rel + "/"):
                     raise ValueError(
-                        f"Refusing push into [workspace].shared mount path {rel!r}; use --target shared (target='shared')"
+                        f"Refusing push into [workspace].shared mount path {rel!r}; use --target shared"
                     )
             if rel in synced_owned:
                 raise ValueError(
                     f"Refusing to overwrite synced code file {rel!r}; edit locally and use `remote-run sync`"
                 )
         if base.is_dir():
-            snap = _check_existing_path_containment(base, rel, label="push")
+            exp_sz = file_sizes.get(rel)
+            expected_size = exp_sz if (type(exp_sz) is int and exp_sz >= 0) else None
+            snap = _check_existing_path_containment(base, rel, label="push", expected_size=expected_size)
             if snap is not None:
                 existing_files[rel] = snap
 
@@ -378,7 +391,7 @@ def active_runs_for_workdir(root: Path, workdir: str, trusted_path: str) -> list
         except (ValueError, KeyError, TypeError, OSError):
             continue
         other = Path(st["workdir"]).resolve()
-        if st["status"] not in TERMINAL and (other.is_relative_to(target) or target.is_relative_to(other)):
+        if st["status"] not in TERMINAL and (path_is_relative_to(other, target) or path_is_relative_to(target, other)):
             active.append(st["run_id"])
     return active
 
@@ -509,8 +522,8 @@ def prepare_remote_workspace(
     if for_sync and not dry_run and active_runs:
         raise ValueError(
             f"Cannot sync a workspace used by active runs: {', '.join(active_runs)}. "
-            "Wait for them to finish, pass --no-sync (no_sync=true) if remote code is unchanged, "
-            "or pass an isolated --workspace <name> (workspace='<name>') / separate git worktree for modified code."
+            "Wait for them to finish, pass --no-sync if remote code is unchanged, "
+            "or pass an isolated --workspace <name> / separate git worktree for modified code."
         )
 
     managed = bool(ws_info.get("managed", True))

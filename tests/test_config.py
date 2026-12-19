@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests._helpers import git, init_git_repo
 from remote_run_local import config as cfg
 from remote_run_local import service as svc
+from remote_run_local.service import exec_ops as svc_exec
 from remote_run_local import transfer, transport
 from remote_run_local.worker import workspace as worker_ws
 
@@ -232,7 +233,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
             self.assertIn("ControlMaster=no", argv_reuse)
             self.assertFalse(any(a.startswith("ControlPersist=") for a in argv_reuse))
             self.assertTrue(any(a.startswith("ControlPath=") and a != "ControlPath=none" for a in argv_reuse))
-            self.assertIn("ControlPath=none", transport.build_ssh_argv(host, allow_control_create=False))
+            self.assertIn("ControlPath=none", transport.build_ssh_argv(host, control_mode="none"))
 
             with mock.patch.object(transport.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0)) as mrun:
                 self.assertTrue(transport.evict_ssh_control(host))
@@ -286,18 +287,18 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
         # Post-submit wait timeout preserves run_id + detached; lock_wait fast-return threshold.
         receipt = {"run_id": "rr-test-1", "host": "box", "status": "queued", "waiting_for_lock": True, "reused": False}
-        with mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
-             mock.patch.object(svc, "ssh_call", return_value=dict(receipt)), \
-             mock.patch.object(svc, "wait_for_status", side_effect=subprocess.TimeoutExpired(["ssh"], 75)):
+        with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
+             mock.patch.object(transport, "ssh_call", return_value=dict(receipt)), \
+             mock.patch.object(svc_exec, "wait_for_status", side_effect=subprocess.TimeoutExpired(["ssh"], 75)):
             out = svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], run_id="rr-test-1", wait=15.0, config=self.hosts_file)
         self.assertEqual((out["run_id"], out["host"], out["detached"]), ("rr-test-1", "box", True))
         self.assertIn("timed out", out["wait_error"])
         self.assertIn("rr-test-1", out["next_action"])
         mlease.assert_not_called()
 
-        with mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
-             mock.patch.object(svc, "ssh_call", return_value=dict(receipt)), \
-             mock.patch.object(svc, "wait_for_status", return_value=dict(receipt)) as mwait:
+        with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
+             mock.patch.object(transport, "ssh_call", return_value=dict(receipt)), \
+             mock.patch.object(svc_exec, "wait_for_status", return_value=dict(receipt)) as mwait:
             svc.op_exec(repo=None, no_project=True, no_sync=True, remote_dir="/tmp/existing", argv=["true"], run_id="rr-adhoc-2", wait=0.0, config=self.hosts_file)
             mlease.assert_called_once_with(mock.ANY, "/tmp/existing")
             svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], wait=15.0, config=self.hosts_file)
@@ -306,11 +307,11 @@ class ConfigAndBindingsTests(unittest.TestCase):
             self.assertIsNone(mwait.call_args.kwargs["return_on_lock_wait_sec"])
 
         # Submit transport failure reports unconfirmed; clean worker refusal passes through verbatim.
-        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("ssh exited 255: connection dropped")):
+        with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 255: connection dropped")):
             with self.assertRaises(RuntimeError) as ctx:
                 svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-unconf", config=self.hosts_file)
         self.assertTrue(all(tok in str(ctx.exception) for tok in ("rr-unconf", "box", "unconfirmed")))
-        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("ssh exited 1: remote-run: clean worker refusal")):
+        with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 1: remote-run: clean worker refusal")):
             with self.assertRaises(RuntimeError) as ctx2:
                 svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-ref", config=self.hosts_file)
         self.assertEqual(str(ctx2.exception), "ssh exited 1: remote-run: clean worker refusal")
@@ -319,13 +320,13 @@ class ConfigAndBindingsTests(unittest.TestCase):
         repo = self.tmp / "repo_nosync"
         init_git_repo(repo)
         (repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "demo"\n[workspace]\nshared = ["data"]\n')
-        with mock.patch.object(svc, "workspace_lease", return_value=nullcontext(lambda: None)), \
-             mock.patch.object(svc, "ssh_call", return_value={"run_id": "rr-ns", "status": "completed", "host": "box", "exit_code": 0, "reused": False, "active_runs_warning": ["rr-prev"]}) as mssh:
+        with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)), \
+             mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-ns", "status": "completed", "host": "box", "exit_code": 0, "reused": False, "active_runs_warning": ["rr-prev"]}) as mssh:
             ns_out = svc.op_exec(repo=repo, host="box", no_sync=True, argv=["true"], wait=0.0, run_id="rr-ns", config=self.hosts_file)
         self.assertEqual((mssh.call_count, mssh.call_args.args[1], mssh.call_args.args[2]["shared_dirs"], ns_out["active_runs_warning"]), (1, "submit", ["data"], ["rr-prev"]))
 
         # op_cancel grace_sec & op_pull shared_paths validation.
-        with mock.patch.object(svc, "ssh_call", return_value={"run_id": "rr-c1", "status": "cancelled"}) as mssh:
+        with mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-c1", "status": "cancelled"}) as mssh:
             svc.op_cancel("rr-c1", grace_sec=25.0, config=self.hosts_file)
             self.assertEqual((mssh.call_args.args[2], mssh.call_args.kwargs["timeout"]), ({"run_id": "rr-c1", "grace_sec": 25.0}, 60.0))
             svc.op_cancel("rr-c1", grace_sec=45.0, config=self.hosts_file)
@@ -361,9 +362,9 @@ class ConfigAndBindingsTests(unittest.TestCase):
             RuntimeError("ssh exited 1: remote-run: No such run: rr-missing"),
             RuntimeError("ssh exited 255: Permission denied (publickey)."),
         ):
-            with mock.patch.object(svc, "wait_for_status", side_effect=perm_err) as mwait, \
-                 mock.patch.object(svc, "evict_ssh_control") as mevict, \
-                 mock.patch.object(svc.time, "sleep") as msleep:
+            with mock.patch.object(svc_exec, "wait_for_status", side_effect=perm_err) as mwait, \
+                 mock.patch.object(transport, "evict_ssh_control") as mevict, \
+                 mock.patch.object(svc_exec.time, "sleep") as msleep:
                 with self.assertRaises(RuntimeError):
                     svc.op_status(run_id="rr-perm", until_done=True, config=self.hosts_file)
             self.assertEqual((mwait.call_count, mevict.call_count, msleep.call_count), (1, 0, 0))
@@ -375,17 +376,17 @@ class ConfigAndBindingsTests(unittest.TestCase):
             OSError("No route to host"),
             {"run_id": "rr-ok", "status": "completed", "exit_code": 0, "detached": False},
         ]
-        with mock.patch.object(svc, "wait_for_status", side_effect=seq) as mwait, \
-             mock.patch.object(svc, "evict_ssh_control") as mevict, \
-             mock.patch.object(svc.time, "sleep") as msleep:
+        with mock.patch.object(svc_exec, "wait_for_status", side_effect=seq) as mwait, \
+             mock.patch.object(transport, "evict_ssh_control") as mevict, \
+             mock.patch.object(svc_exec.time, "sleep") as msleep:
             out = svc.op_status(run_id="rr-ok", until_done=True, retry_window=600, config=self.hosts_file)
         self.assertEqual((out["status"], mwait.call_count, mevict.call_count), ("completed", 4, 3))
         self.assertEqual([c.args[0] for c in msleep.call_args_list], [2.0, 4.0, 8.0])
 
-        with mock.patch.object(svc, "wait_for_status", side_effect=TimeoutError("still down")) as mwait, \
-             mock.patch.object(svc, "evict_ssh_control"), \
-             mock.patch.object(svc.time, "sleep") as msleep, \
-             mock.patch.object(svc.time, "monotonic", side_effect=[100.0, 105.0, 125.0]):
+        with mock.patch.object(svc_exec, "wait_for_status", side_effect=TimeoutError("still down")) as mwait, \
+             mock.patch.object(transport, "evict_ssh_control"), \
+             mock.patch.object(svc_exec.time, "sleep") as msleep, \
+             mock.patch.object(svc_exec.time, "monotonic", side_effect=[100.0, 105.0, 125.0]):
             with self.assertRaises(TimeoutError):
                 svc.op_status(run_id="rr-drop", until_done=True, retry_window=20, config=self.hosts_file)
         self.assertEqual((mwait.call_count, msleep.call_count), (3, 2))
@@ -472,7 +473,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
             git_calls += 1
             return orig_git(*a, **kw)
 
-        with mock.patch.object(svc, "ssh_call", side_effect=fake_doctor), mock.patch.object(cfg, "git_query", side_effect=count_git):
+        with mock.patch.object(transport, "ssh_call", side_effect=fake_doctor), mock.patch.object(cfg, "git_query", side_effect=count_git):
             fleet = svc.op_doctor(repo=repo, all_hosts=True, check_paths=["env:DATA_SECRET/v1", "env:DATA_SECRET", "env:MISSING_VAR", "env:BAD_REL"], config=self.hosts_file)
             fleet_payloads = dict(seen_payloads)
             git_count = git_calls
@@ -501,24 +502,24 @@ class ConfigAndBindingsTests(unittest.TestCase):
         ])
         self.assertEqual(fleet_payloads["beta"][-1], {"input": "env:BAD_REL", "error": "env_unset:BAD_REL"})
 
-        with mock.patch.object(svc, "ssh_call", side_effect=fake_doctor):
+        with mock.patch.object(transport, "ssh_call", side_effect=fake_doctor):
             host_only = svc.op_doctor(all_hosts=True, config=self.hosts_file)
         self.assertNotIn("project_id", host_only)
         for h_entry in host_only["hosts"]:
             for run_row in h_entry.get("active_run_details") or []:
                 self.assertNotIn("same_project", run_row)
-        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("offline")):
             self.assertTrue(svc.op_doctor(repo=repo, all_hosts=True, config=self.hosts_file)["_exec_failed"])
 
-        # _doctor_ssh_call retries ONCE with control_mode="none" only when eviction succeeds.
-        with mock.patch.object(svc, "ssh_call", side_effect=[TimeoutError("timed out"), {"status": "ready"}]) as mssh, \
-             mock.patch.object(svc, "evict_ssh_control", return_value=True) as mevict:
+        # _doctor_ssh_call retries ONCE with control_mode="none" when eviction succeeds or mux socket persists.
+        with mock.patch.object(transport, "ssh_call", side_effect=[TimeoutError("timed out"), {"status": "ready"}]) as mssh, \
+             mock.patch.object(transport, "evict_ssh_control", return_value=True) as mevict:
             res = svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-alpha"}, {"check_cmds": []}, timeout=12, first_timeout=9.0)
         self.assertEqual((res["status"], mssh.call_count, mssh.call_args_list[0].kwargs["timeout"], mssh.call_args_list[1].kwargs["control_mode"]), ("ready", 2, 9.0, "none"))
         self.assertLessEqual(mssh.call_args_list[1].kwargs["timeout"], 12.1)
         mevict.assert_called_once()
-        with mock.patch.object(svc, "ssh_call", side_effect=TimeoutError("timed out")) as mssh, \
-             mock.patch.object(svc, "evict_ssh_control", return_value=False) as mevict2:
+        with mock.patch.object(transport, "ssh_call", side_effect=TimeoutError("timed out")) as mssh, \
+             mock.patch.object(transport, "evict_ssh_control", return_value=False) as mevict2:
             with self.assertRaises(TimeoutError):
                 svc._doctor_ssh_call({"name": "alpha", "ssh": "ssh-alpha"}, {"check_cmds": []})
         self.assertEqual(mssh.call_count, 1)
@@ -538,14 +539,14 @@ class ConfigAndBindingsTests(unittest.TestCase):
         svc.op_bind(repo, scope="repo", host="box-b", gpus=[0], config=self.hosts_file)
         state_dir = self.tmp / "state_idx"
 
-        with mock.patch.object(svc, "local_cache_dir", return_value=state_dir):
+        with mock.patch.object(transport, "local_cache_dir", return_value=state_dir):
             old_cwd = Path.cwd()
             try:
                 os.chdir(self.hosts_file.parent)
                 svc._record_run_host("rr-on-b", "box-b", Path(self.hosts_file.name), "p-demo")
             finally:
                 os.chdir(old_cwd)
-            with mock.patch.object(svc, "ssh_call", return_value={"run_id": "rr-on-b", "status": "completed"}) as mssh:
+            with mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-on-b", "status": "completed"}) as mssh:
                 svc.op_status(run_id="rr-on-b", repo=repo, config=self.hosts_file)
                 self.assertEqual(mssh.call_args.args[0]["name"], "box-b")
                 svc.op_cancel("rr-on-b", repo=repo, config=self.hosts_file)
@@ -554,7 +555,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
                 self.assertEqual(mssh.call_args.args[0]["name"], "box-a")
 
             self.assertEqual(svc._select_host_for_run_op(self.hosts_file, "", repo, run_id="rr-on-b")[0]["name"], "box-b")
-            _, other_cat = svc.load_hosts_config(other_hosts)
+            _, other_cat = cfg.load_hosts_config(other_hosts)
             self.assertIsNone(svc._lookup_run_host("rr-on-b", other_hosts, other_cat))
 
             for idx in range(505):
@@ -562,22 +563,22 @@ class ConfigAndBindingsTests(unittest.TestCase):
             svc._record_run_host("r-010", "box-a", self.hosts_file, "p-demo")
             idx_lines = (state_dir / "run-index.jsonl").read_text().splitlines()
             self.assertEqual((len(idx_lines), json.loads(idx_lines[-1])["run_id"]), (500, "r-010"))
-            _, cat_hosts = svc.load_hosts_config(self.hosts_file)
+            _, cat_hosts = cfg.load_hosts_config(self.hosts_file)
             self.assertIsNone(svc._lookup_run_host("r-000", self.hosts_file, cat_hosts))
             self.assertEqual((svc._lookup_run_host("r-005", self.hosts_file, cat_hosts), svc._lookup_run_host("r-010", self.hosts_file, cat_hosts)), ("box-b", "box-a"))
 
         sym_state = self.tmp / "sym_state"
         sym_state.symlink_to(state_dir)
-        with mock.patch.object(svc, "local_cache_dir", return_value=sym_state):
-            self.assertIsNone(svc._lookup_run_host("r-010", self.hosts_file, svc.load_hosts_config(self.hosts_file)[1]))
+        with mock.patch.object(transport, "local_cache_dir", return_value=sym_state):
+            self.assertIsNone(svc._lookup_run_host("r-010", self.hosts_file, cfg.load_hosts_config(self.hosts_file)[1]))
 
-        with mock.patch.object(svc, "ssh_call", return_value={"busy": True, "reason": "gpu_busy", "busy_gpus": [0]}) as mchk, \
-             mock.patch.object(svc, "sync_workspace", side_effect=AssertionError("must not sync when busy")):
+        with mock.patch.object(transport, "ssh_call", return_value={"busy": True, "reason": "gpu_busy", "busy_gpus": [0]}) as mchk, \
+             mock.patch.object(transfer, "sync_workspace", side_effect=AssertionError("must not sync when busy")):
             busy_res = svc.op_exec(repo=repo, host="box-a", argv=["true"], if_busy="fail", config=self.hosts_file)
         self.assertEqual((busy_res["status"], busy_res["_exec_failed"], mchk.call_args.args[1]), ("busy", True, "check_gpu_locks"))
 
-        with mock.patch.object(svc, "ssh_call", return_value={"busy": True, "reason": "workspace_active", "active_workdir_runs": ["rr-live"]}) as mchk_cpu, \
-             mock.patch.object(svc, "sync_workspace", side_effect=AssertionError("must not sync when workspace active")):
+        with mock.patch.object(transport, "ssh_call", return_value={"busy": True, "reason": "workspace_active", "active_workdir_runs": ["rr-live"]}) as mchk_cpu, \
+             mock.patch.object(transfer, "sync_workspace", side_effect=AssertionError("must not sync when workspace active")):
             busy_cpu = svc.op_exec(repo=repo, host="box-a", no_gpu=True, argv=["true"], if_busy="fail", config=self.hosts_file)
         self.assertEqual((busy_cpu["status"], busy_cpu["reason"], busy_cpu["_exec_failed"], mchk_cpu.call_args.args[1], mchk_cpu.call_args.args[2]["check_active_workdir"]), ("busy", "workspace_active", True, "check_gpu_locks", True))
 
@@ -657,6 +658,80 @@ class ConfigAndBindingsTests(unittest.TestCase):
         margv.assert_called_once()
         self.assertEqual((out["would_prune_ghost"], mssh.call_count, margv.call_args.kwargs["control_mode"]), (["ghost.txt"], 2, "reuse"))
         self.assertTrue(all(call.kwargs.get("read_only_transport") is True for call in mssh.call_args_list))
+
+    def test_s3_transport_hardening_evict_stale_sock_and_tail_bytes_bounds(self):
+        import socket as sock_mod
+
+        # L4: ForwardX11=no in SSH_BASE.
+        self.assertIn("ForwardX11=no", transport.SSH_BASE)
+
+        # H6: run_local keeps polling lease after BrokenPipeError on stdin and supports binary UTF-8.
+        polls = 0
+        def tick():
+            nonlocal polls
+            polls += 1
+        out = transport.run_local(
+            [sys.executable, "-c", "import sys, time; sys.stdin.close(); time.sleep(0.35); print('ok-utf8-中文')"],
+            stdin="x" * (256 * 1024),
+            timeout=5,
+            lease=tick,
+        )
+        self.assertEqual(out, "ok-utf8-中文")
+        self.assertGreaterEqual(polls, 3)
+
+        # M2: evict_ssh_control unlinks stale non-connectable socket via ssh -G, refuses live socket.
+        ctl_dir = self.tmp / "ctl_s3"
+        ctl_dir.mkdir(mode=0o700)
+        stale_sock = ctl_dir / "cm-stale"
+        live_sock = ctl_dir / "cm-live"
+        with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as s_stale:
+            s_stale.bind(str(stale_sock))
+        s_live = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        s_live.bind(str(live_sock))
+        s_live.listen(1)
+        try:
+            host = {"name": "box", "ssh": "sim-host"}
+            with mock.patch.dict(os.environ, {"REMOTE_RUN_SSH_CONTROL": "1"}), \
+                 mock.patch.object(transport, "local_cache_dir", return_value=ctl_dir):
+                def fake_subproc_stale(argv, **kw):
+                    if "-O" in argv:
+                        return subprocess.CompletedProcess(argv, 255, b"", b"mux dead")
+                    return subprocess.CompletedProcess(argv, 0, f"controlpath {stale_sock}\n", "")
+                with mock.patch.object(transport.subprocess, "run", side_effect=fake_subproc_stale):
+                    self.assertTrue(transport.evict_ssh_control(host))
+                self.assertFalse(stale_sock.exists())
+
+                def fake_subproc_live(argv, **kw):
+                    if "-O" in argv:
+                        return subprocess.CompletedProcess(argv, 255, b"", b"timeout")
+                    return subprocess.CompletedProcess(argv, 0, f"controlpath {live_sock}\n", "")
+                with mock.patch.object(transport.subprocess, "run", side_effect=fake_subproc_live):
+                    self.assertFalse(transport.evict_ssh_control(host))
+                self.assertTrue(live_sock.exists())
+        finally:
+            s_live.close()
+
+        # H6 + M2: run_local PGID timeout cleanup kills background descendants even after leader exits.
+        bg_pid_file = self.tmp / "bg_desc.pid"
+        bg_cmd = (
+            "import pathlib, signal, subprocess, sys; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(20)'], "
+            "stdout=sys.stdout, stderr=sys.stderr); "
+            f"pathlib.Path({str(bg_pid_file)!r}).write_text(str(c.pid))"
+        )
+        with self.assertRaises(subprocess.TimeoutExpired):
+            transport.run_local([sys.executable, "-c", bg_cmd], timeout=0.4)
+        self.assertTrue(bg_pid_file.is_file())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(bg_pid_file.read_text().strip()), 0)
+
+        # H7: service status/exec reject tail_bytes <= 0 and > MAX_LOG_TAIL_BYTES.
+        self._write_single_box()
+        for bad_tb in (0, -5, 5 * 1024 * 1024):
+            with self.assertRaisesRegex(ValueError, "tail_bytes|--tail-bytes"):
+                svc.op_status(run_id="rr-tb", tail_bytes=bad_tb, config=self.hosts_file)
+            with self.assertRaisesRegex(ValueError, "tail_bytes"):
+                svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], tail_bytes=bad_tb, config=self.hosts_file)
 
 
 if __name__ == "__main__":

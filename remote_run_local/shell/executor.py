@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 
-from remote_run_local import config as config_mod
+from remote_run_local import config as config_mod, transport
 from remote_run_local.core import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_SHELL,
@@ -36,6 +36,7 @@ from remote_run_local.shell.protocol import (
 )
 from remote_run_local.shell.sessions import (
     CorruptSessionState,
+    SessionStateTooLarge,
     _acquire_session_lock,
     _empty_session_state,
     _ensure_private_dir,
@@ -55,10 +56,16 @@ from remote_run_local.shell.wrapper import (
 from remote_run_local.shell.windows import _probe_windows, windows_capabilities
 
 
-def _ssh_stream(*args, **kwargs):
-    """Resolve ssh_run_stream through the shell package so both shell.* and transport.* patches work."""
-    import remote_run_local.shell as _shell_pkg
-    return _shell_pkg.ssh_run_stream(*args, **kwargs)
+def _transport_error_with_hint(res: dict, parser: ShellProtocolParser) -> str:
+    msg = _transport_error_message(res, parser)
+    if res.get("returncode") == 255:
+        with suppress(Exception):
+            hint = transport._ssh_auth_hint(
+                res.get("argv") or ["ssh"], 255, _decode_stderr(res),
+            )
+            if hint:
+                return msg + hint
+    return msg
 
 
 def _validate_shell_request(
@@ -195,7 +202,7 @@ def _run_shell_attempt(
     max_output_bytes: int,
 ) -> tuple[dict, ShellProtocolParser]:
     parser = ShellProtocolParser(nonce)
-    res = _ssh_stream(
+    res = transport.ssh_run_stream(
         host_cfg,
         remote_command,
         stdin_bytes=script,
@@ -344,7 +351,7 @@ def _apply_missing_trailer(out: dict, res: dict, parser: ShellProtocolParser, se
     if rc == 255 or parser.protocol_tail_incomplete:
         return _mark_failed(
             out, status="transport_error", reason="transport_error",
-            error=_transport_error_message(res, parser), exit_code=None,
+            error=_transport_error_with_hint(res, parser), exit_code=None,
         )
     exit_code = int(rc) if isinstance(rc, int) and 0 <= rc <= 255 else 1
     out["status"] = "completed"
@@ -395,7 +402,17 @@ def _commit_shell_session(
         "unset": sorted(new_unset),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    _write_session_file(state_path, new_state)
+    try:
+        _write_session_file(state_path, new_state)
+    except SessionStateTooLarge as exc:
+        out["cwd"] = _json_safe_text(new_cwd) if new_cwd else out["cwd"]
+        out["umask"] = prev_state.get("umask", "")
+        out["env_keys"] = sorted(prev_state.get("env", {}).keys())
+        out["unset_keys"] = sorted(prev_state.get("unset", []))
+        out["state_updated"] = False
+        out["state_reason"] = "session_state_too_large"
+        out["warnings"].append(f"session state not persisted: {exc}")
+        return
     out["cwd"] = _json_safe_text(new_cwd) if new_cwd else out["cwd"]
     out["umask"] = new_umask
     out["env_keys"] = sorted(new_env.keys())
@@ -446,7 +463,7 @@ def _classify_shell_result(
         if rc == 255:
             return _mark_failed(
                 out, status="transport_error", reason="transport_error",
-                error=_transport_error_message(res, parser), exit_code=None,
+                error=_transport_error_with_hint(res, parser), exit_code=None,
             )
         remaining = deadline - time.monotonic()
         if remaining <= 0:

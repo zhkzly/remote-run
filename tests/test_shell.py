@@ -24,7 +24,9 @@ from tests._helpers import CLI_PY, install_fake_ssh, make_exec, repr_shell
 import remote_run as rr_cli
 from remote_run_local import config as cfg
 from remote_run_local import service as svc
+from remote_run_local.service import doctor as svc_doctor
 from remote_run_local import shell
+from remote_run_local.shell import probe as shell_probe
 from remote_run_local import transport
 from remote_run_local.core import open_lock
 
@@ -322,7 +324,7 @@ class ShellPlaneTests(ShellTestBase):
             if cmd.startswith("bash "):
                 return {"returncode": 127, "stdout": b"", "stderr": b"bash: command not found\n", "timed_out": False, "stdout_bytes": 0, "stderr_bytes": 24, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
             return {"returncode": 1, "stdout": b"", "stderr": b"/bin/sh: 1: sh-boom: fatal\n", "timed_out": False, "stdout_bytes": 0, "stderr_bytes": 27, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=both_fail):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=both_fail):
             rf = shell.op_shell("echo hi", host="box", config=self.config)
         self.assertEqual((rf["status"], rf["state_reason"], rf.get("_exec_failed")), ("shell_unavailable", "shell_unavailable", True))
         self.assertIn("sh-boom", rf["error"])
@@ -491,7 +493,7 @@ class ShellPlaneTests(ShellTestBase):
         state_file = sdir / "s1.json"
         self.assertEqual((stat.S_IMODE(state_file.stat().st_mode), stat.S_IMODE((sdir / "s1.lock").stat().st_mode)), (0o600, 0o600))
         self.assertNotIn(secret, json.dumps(r))
-        with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
             listing = svc.op_session("list", scope="shell", host="box", config=self.config)
         self.assertEqual((listing["scope"], listing["sessions"][0]["env_keys"], listing["sessions"][0]["endpoint_matches"]), ("shell", ["SECRET"], True))
         self.assertNotIn(secret, json.dumps(listing))
@@ -503,7 +505,7 @@ class ShellPlaneTests(ShellTestBase):
         with self.assertRaisesRegex(ValueError, "permissions"):
             shell.list_shell_sessions(self.host_cfg(ssh="sim-a"), config_id, self.config)
         state_file.chmod(0o600)
-        with mock.patch.object(shell.os, "geteuid", return_value=os.geteuid() + 1):
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
             with self.assertRaisesRegex(ValueError, "ownership"):
                 shell._read_session_file(state_file)
         bad, outside = sdir / "bad.json", self.tmp / "outside.json"
@@ -532,7 +534,7 @@ class ShellPlaneTests(ShellTestBase):
         # Endpoint pinning: ssh change ignores old env/cwd with reset_reason="endpoint_changed".
         shell.op_shell(f"cd /tmp && export SECRET={secret}", session="s1", config=self.config)
         self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-b"\nshell = "bash"\npath = ["/opt/first"]\n')
-        with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
             l2 = svc.op_session("list", scope="shell", host="box", config=self.config)
         self.assertEqual((l2["sessions"][0]["endpoint_matches"], l2["sessions"][0]["reset_reason"]), (False, "endpoint_changed"))
         r_ep = shell.op_shell('pwd; echo "SECRET=${SECRET-unset}"', session="s1", config=self.config)
@@ -600,7 +602,8 @@ class ShellPlaneTests(ShellTestBase):
             t_rel = threading.Thread(target=release_soon, daemon=True)
             t_rel.start()
             seen: list[float] = []
-            with mock.patch.object(shell, "ssh_run_stream", side_effect=lambda *a, **kw: (seen.append(float(kw["timeout_sec"])), transport.ssh_run_stream(*a, **kw))[1]):
+            orig_stream = transport.ssh_run_stream
+            with mock.patch.object(transport, "ssh_run_stream", side_effect=lambda *a, **kw: (seen.append(float(kw["timeout_sec"])), orig_stream(*a, **kw))[1]):
                 rb = shell.op_shell("echo hi", session="budget", timeout_sec=1.0, config=self.config)
             t_rel.join(timeout=1.5)
             self.assertEqual((rb["status"], rb["stdout"], len(seen)), ("completed", "hi\n", 1))
@@ -620,7 +623,7 @@ class ShellPlaneTests(ShellTestBase):
                 return {"returncode": 127, "stdout": b"", "stderr": b"bash: command not found\n", "timed_out": False, "stdout_bytes": 0, "stderr_bytes": 24, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
             time.sleep(ts)
             return {"returncode": None, "stdout": b"", "stderr": b"", "timed_out": True, "stdout_bytes": 0, "stderr_bytes": 0, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0, "duration_sec": ts}
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=fallback_budget):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=fallback_budget):
             r2 = shell.op_shell("echo hi", host="auto", timeout_sec=0.8, config=self.config)
         self.assertEqual(([c[0] for c in calls], r2["status"], r2["timed_out"], r2["exit_code"], r2.get("_exec_failed")), (["bash --noprofile --norc", "/bin/sh"], "timed_out", True, None, True))
         self.assertLess(calls[1][1], 0.65, calls)
@@ -635,7 +638,7 @@ class ShellPlaneTests(ShellTestBase):
             fut2 = pool.submit(shell.op_shell, 'echo "X=$X"', host="box", session="conc", config=self.config)
             r_c1, r_c2 = fut1.result(), fut2.result()
         self.assertEqual((r_c1["stdout"], r_c2["stdout"]), ("one\n", "X=one\n"))
-        with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
             self.assertIn("conc", [s["name"] for s in svc.op_session("list", scope="shell", host="box", config=self.config)["sessions"]])
             reset = svc.op_session("reset", name="conc", scope="shell", host="box", config=self.config)
             self.assertEqual((reset["reset"], reset["existed"]), (True, True))
@@ -688,14 +691,14 @@ class ShellProbeDoctorTests(ShellTestBase):
         with mock.patch.dict(os.environ, {"FAKE_SSH_MINIMAL_HOSTS": "sim-shell"}):
             doc_sh = shell.shell_doctor_host(self.host_cfg(name="shbox", ssh="sim-shell", shell="sh"), root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((doc_sh["shell"], doc_sh["shell_policy"], doc_sh["probe_shell"]), ("sh", "sh", "sh"))
-        prep = {p["input"]: p for p in svc._prepare_shell_check_paths(["shared:escape", "workspace:escape", "/tmp", "env:DATA_ROOT/sub"], {"DATA_ROOT": "/tmp/data"}, {"shared_dir": str(self.home), "workdir": str(self.tmp)})}
+        prep = {p["input"]: p for p in svc._prepare_shell_check_paths(["shared:escape", "workspace:escape", "/tmp", "env:DATA_ROOT/sub"], {"DATA_ROOT": "/tmp/data"})}
         self.assertEqual((prep["shared:escape"]["error"], prep["workspace:escape"]["error"], prep["env:DATA_ROOT/sub"]["resolved"]), ("managed_workspace_unavailable", "managed_workspace_unavailable", "/tmp/data/sub"))
 
         def fake_doctor_ssh(host_cfg, payload, **kwargs):
             if host_cfg["name"] == "managedbox":
                 return {"status": "ready", "workspace_state": "none", "resources": {"cpu_count": 8}, "active_run_details": [], "gpu": {"observed": [], "idle_gpu_count": 0, "gpu_idle": False}, "missing_tools": [], "failed_commands": []}
             raise RuntimeError("ssh exited 127: /bin/sh: 1: python3: not found")
-        with mock.patch.dict(os.environ, {"FAKE_SSH_MINIMAL_HOSTS": "sim-shell"}), mock.patch.object(svc, "_doctor_ssh_call", side_effect=fake_doctor_ssh):
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MINIMAL_HOSTS": "sim-shell"}), mock.patch.object(svc_doctor, "_doctor_ssh_call", side_effect=fake_doctor_ssh):
             fleet = svc.op_doctor(all_hosts=True, config=self.config)
         self.assertNotIn("_exec_failed", fleet)
         by = {h["host"]: h for h in fleet["hosts"]}
@@ -723,38 +726,38 @@ class ShellProbeDoctorTests(ShellTestBase):
                         return make_res(("HKEY_LOCAL_MACHINE\\SOFTWARE\\OpenSSH\r\n    DefaultShell    REG_SZ    " + paths[reg] + "\r\n").encode())
                     return make_res(b"ERROR: not found\r\n", 1)
                 if cmd.startswith("powershell "):
-                    return make_res(b"5.1.19041.0\r\n", 0) if ps else make_res(b"", 1)
+                    return make_res(b"WIN:5.1.19041.0\r\n", 0) if ps else make_res(b"", 1)
                 if cmd.startswith("pwsh "):
-                    return make_res(b"7.4.1\r\n", 0) if pwsh else make_res(b"", 1)
+                    return make_res(b"WIN:7.4.1\r\n", 0) if pwsh else make_res(b"", 1)
                 return make_res(b"", 1)
             return _run, calls
 
         host_cfg = self.host_cfg(name="win", ssh="sim-win")
         dispatch, calls = windows_dispatch(ps=True, pwsh=False)
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=dispatch):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=dispatch):
             caps = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((caps["platform"], caps["shell_ready"], caps["managed_ready"], caps["default_shell_hint"], caps["windows"]["powershell_version"], caps["windows"]["os_env"]), ("windows", False, False, "cmd", "5.1.19041.0", "Windows_NT"))
         self.assertEqual((caps["available_shells"], caps["windows"]["available_shells"]), ({"powershell_version": "5.1.19041.0", "pwsh_version": None}, {"powershell_version": "5.1.19041.0", "pwsh_version": None}))
         self.assertTrue({"echo %OS%", "cmd /c echo %OS%", r"reg query HKLM\SOFTWARE\OpenSSH /v DefaultShell"}.issubset(set(calls)))
 
         # cmd default not overwritten by pwsh; registry DefaultShell authoritative; PowerShell-only fallback still classifies Windows.
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=True, default_shell="cmd")[0]):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=True, default_shell="cmd")[0]):
             c_both = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((c_both["default_shell_hint"], c_both["windows"]["available_shells"]["pwsh_version"]), ("cmd", "7.4.1"))
         for reg, expect in (("powershell", "powershell"), ("pwsh", "pwsh"), ("gitbash", "gitbash")):
-            with mock.patch.object(shell, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=True, default_shell="unknown", reg=reg)[0]):
+            with mock.patch.object(transport, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=True, default_shell="unknown", reg=reg)[0]):
                 self.assertEqual(shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])["default_shell_hint"], expect)
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=False, default_shell="unknown", cmd_ok=False)[0]):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=windows_dispatch(ps=True, pwsh=False, default_shell="unknown", cmd_ok=False)[0]):
             c_ps = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((c_ps["platform"], c_ps["default_shell_hint"]), ("windows", "unknown"))
 
         # Stage-1 MSYS detection + SSH 255 never triggers Stage 2.
         msys_out = b"RR\tbegin\t1\nRR\tuname_s\tMINGW64_NT-10.0-22621\nRR\tuname_r\t3.4.10\nRR\tarch\tx86_64\nRR\tos_name\tWindows Git Bash\nRR\tis_wsl\t0\nRR\ttool.sh\t/usr/bin/sh\nRR\troot_state\tpending\nRR\tend\t1\n"
-        with mock.patch.object(shell, "ssh_run_stream", return_value=make_res(msys_out)):
+        with mock.patch.object(transport, "ssh_run_stream", return_value=make_res(msys_out)):
             c_msys = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((c_msys["platform"], c_msys["default_shell_hint"], c_msys["shell_ready"]), ("windows", "gitbash", False))
         calls255 = []
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=lambda _h, c, **kw: (calls255.append(c), {**win_base, "returncode": 255, "stdout": b"", "stderr": b"Permission denied"})[1]):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=lambda _h, c, **kw: (calls255.append(c), {**win_base, "returncode": 255, "stdout": b"", "stderr": b"Permission denied"})[1]):
             with self.assertRaisesRegex(RuntimeError, "exited 255"):
                 shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual(calls255, ["/bin/sh"])
@@ -765,16 +768,16 @@ class ShellProbeDoctorTests(ShellTestBase):
             '[hosts.winbash]\nssh = "sim-win"\nshell = "bash"\n[hosts.winsh]\nssh = "sim-win"\nshell = "sh"\n'
             '[hosts.msys]\nssh = "sim-msys"\nshell = "bash"\n'
         )
-        with mock.patch.object(svc, "probe_host_capabilities", return_value=caps):
+        with mock.patch.object(shell_probe, "probe_host_capabilities", return_value=caps):
             with self.assertRaisesRegex(ValueError, "Phase 2"):
                 svc.op_init("sim-win", name="winnew", config=self.config)
         self.assertNotIn("winnew", cfg.load_hosts_config(self.config)[1])
 
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=dispatch):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=dispatch):
             rw_sh = shell.op_shell("echo hi", host="win", config=self.config)
         self.assertEqual((rw_sh["status"], rw_sh["platform"], rw_sh["default_shell_hint"], rw_sh.get("_exec_failed")), ("unsupported_platform", "windows", "cmd", True))
-        with mock.patch.object(svc, "ssh_call", side_effect=RuntimeError("ssh exited 127: python3: not found")), \
-             mock.patch.object(shell, "ssh_run_stream", side_effect=dispatch):
+        with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 127: python3: not found")), \
+             mock.patch.object(transport, "ssh_run_stream", side_effect=dispatch):
             doc = svc.op_doctor(host="win", config=self.config)
             fleet = svc.op_doctor(all_hosts=True, config=self.config)
         self.assertEqual((doc["status"], doc.get("_exec_failed"), fleet.get("_exec_failed"), fleet["hosts"][0]["status"]), ("windows_detected", True, True, "windows_detected"))
@@ -894,16 +897,16 @@ class ShellProbeDoctorTests(ShellTestBase):
         self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-managed"\n')
         shell_caps = {"platform": "posix", "os_family": "linux", "shell_ready": True, "managed_ready": True, "tools": {"bash": "/bin/bash", "tmux": "/usr/bin/tmux", "rsync": "/usr/bin/rsync"}, "resources": {}, "notes": [], "root_state": "invalid", "root_error": "shell says bad", "root_resolved": "/shell/root", "root_validation": "shell_advisory"}
         worker_probe = {"resolved_root": "/worker/root", "root_state": "ready", "root_error": "", "tools": shell_caps["tools"], "missing_tools": [], "gpus": [], "python_version": "3.12.0", "system": {}, "filesystems": [], "wsl_nvidia_smi_hint": ""}
-        with mock.patch.object(svc, "probe_host_capabilities", return_value=shell_caps), mock.patch.object(svc, "ssh_call", return_value=worker_probe):
+        with mock.patch.object(shell_probe, "probe_host_capabilities", return_value=shell_caps), mock.patch.object(transport, "ssh_call", return_value=worker_probe):
             res_w = svc.op_host_probe("sim-managed", config=self.config)
-        self.assertEqual((res_w["root_validation"], res_w["capabilities"]["root_validation"], res_w["root_state"], res_w["resolved_root"]), ("worker_authoritative", "worker_authoritative", "ready", "/worker/root"))
+        self.assertEqual((res_w["root_validation"], res_w["capabilities"]["root_validation"], res_w["root_state"], res_w["resolved_root"], res_w["capabilities"]["root_resolved"]), ("worker_authoritative", "worker_authoritative", "ready", "/worker/root", "/worker/root"))
 
         # Strictly read-only transport (control_mode="reuse") never creates cache dir.
         blocked = self.tmp / "blocked-file"
         blocked.write_text("not a dir")
         cache_home, modes = blocked / "cache", []
         orig = transport.ssh_run_stream
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=lambda *a, **kw: (modes.append(kw.get("control_mode")), orig(*a, **kw))[1]), \
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=lambda *a, **kw: (modes.append(kw.get("control_mode")), orig(*a, **kw))[1]), \
              mock.patch.dict(os.environ, {"REMOTE_RUN_SSH_CONTROL": "1", "XDG_CACHE_HOME": str(cache_home), "FAKE_SSH_WINDOWS_HOSTS": "sim-win"}):
             self.assertTrue(shell.probe_host_capabilities(self.host_cfg(ssh_mux="managed"), root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])["shell_ready"])
             self.assertEqual(shell.shell_doctor_host(self.host_cfg(ssh_mux="managed"), root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])["status"], "shell_ready")
@@ -912,7 +915,7 @@ class ShellProbeDoctorTests(ShellTestBase):
 
         # Truncated probe output fails explicitly (mock + real 256 KiB overflow), and Stage-2 clamps remaining budget.
         trunc_res = {"returncode": 0, "stdout": b"RR\tbegin\t1\nRR\tend\t1\n", "stderr": b"", "timed_out": False, "stdout_bytes": 262145, "stderr_bytes": 0, "stdout_omitted_bytes": 100, "stderr_omitted_bytes": 0, "stdout_truncated": True, "stderr_truncated": False, "duration_sec": 0.1}
-        with mock.patch.object(shell, "ssh_run_stream", return_value=trunc_res):
+        with mock.patch.object(transport, "ssh_run_stream", return_value=trunc_res):
             c_tr = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
             d_tr = shell.shell_doctor_host(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
         self.assertEqual((c_tr["shell_ready"], c_tr["truncated"], c_tr["error"], d_tr["status"], d_tr["truncated"], d_tr["error"], d_tr.get("_exec_failed")), (False, True, "probe_output_truncated", "checks_failed", True, "probe_output_truncated", True))
@@ -927,7 +930,7 @@ class ShellProbeDoctorTests(ShellTestBase):
                 time.sleep(0.15)
                 return {"returncode": 1, "stdout": b"", "stderr": b"'x' is not recognized\n", "timed_out": False, "stdout_bytes": 0, "stderr_bytes": 17, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
             return {"returncode": None, "stdout": b"", "stderr": b"", "timed_out": True, "stdout_bytes": 0, "stderr_bytes": 0, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
-        with mock.patch.object(shell, "ssh_run_stream", side_effect=slow_stage1):
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=slow_stage1):
             with self.assertRaises(TimeoutError):
                 shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[], timeout=0.3)
         self.assertTrue(len(stage_calls) >= 2 and all(0 < t <= 0.22 for _, t in stage_calls[1:]), stage_calls)
@@ -983,13 +986,13 @@ class ShellCliTests(ShellTestBase):
         # Multi-host offline session list requires --host when default_host omitted; sole host succeeds.
         self.write_hosts('schema_version = 2\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n[hosts.other]\nssh = "sim-other"\nshell = "bash"\n')
         shell.op_shell("export A=1", host="box", session="multi", config=self.config)
-        with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
             self.assertEqual([s["name"] for s in svc.op_session("list", scope="shell", host="box", config=self.config)["sessions"]], ["multi"])
             with self.assertRaises(ValueError):
                 svc.op_session("list", scope="shell", config=self.config)
             self.assertTrue(svc.op_session("reset", name="multi", scope="shell", host="box", config=self.config)["reset"])
         self.write_hosts('schema_version = 2\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n')
-        with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
+        with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
             self.assertEqual(svc.op_session("list", scope="shell", config=self.config)["host"], "box")
 
     def test_cli_shell_stdin_multiline_session_bounds_and_validation(self):
@@ -1076,6 +1079,78 @@ class ShellCliTests(ShellTestBase):
         self.assertTrue(raw_closed.returncode == 1 and "Traceback" not in raw_closed.stderr and "readable stdin" in raw_closed.stderr)
         js_closed_obj = json.loads(js_closed.stdout)
         self.assertTrue(js_closed.returncode == 1 and "Traceback" not in js_closed.stderr and js_closed_obj["status"] == "invalid_request" and "readable stdin" in js_closed_obj["error"])
+
+    def test_s3_wrapper_framing_pwsh_nonwindows_probe_and_session_safety(self):
+        self.write_hosts(
+            'schema_version = 2\ndefault_host = "box"\n'
+            '[hosts.box]\nssh = "sim-box"\nshell = "bash"\n'
+            '[hosts.shbox]\nssh = "sim-box"\nshell = "sh"\n'
+        )
+        # H2: set -a in session does not export internal __rr_* variables or brick session; __RR_*/__rr_* env rejected.
+        cjk_dir = self.tmp / "中文目录"
+        cjk_dir.mkdir()
+        r1 = shell.op_shell(f"cd {repr_shell(str(cjk_dir))} && set -a && FOO=bar_s3", host="box", session="seta", config=self.config)
+        self.assertEqual((r1["status"], r1["exit_code"], r1["state_updated"], r1["cwd"]), ("completed", 0, True, str(cjk_dir)))
+        self.assertIn("FOO", r1["env_keys"])
+        self.assertFalse(any(k.startswith(("__rr_", "__RR_")) for k in r1["env_keys"]))
+        r2 = shell.op_shell('printf "%s|%s" "$PWD" "$FOO"', host="box", session="seta", config=self.config)
+        self.assertEqual((r2["status"], r2["stdout"]), ("completed", f"{cjk_dir}|bar_s3"))
+        for bad_k in ("__RR_N1", "__rr_finished", "REMOTE_RUN_FOO"):
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                shell.op_shell("true", host="box", env_vars={bad_k: "1"}, config=self.config)
+
+        # H3: bash `set` / `declare -f` and sh `set -x; exec 2>&1` never forge or corrupt framing.
+        r_set = shell.op_shell("set; declare -f; echo AFTER_SET", host="box", session="seta", config=self.config)
+        self.assertEqual((r_set["status"], r_set["exit_code"], r_set["state_updated"]), ("completed", 0, True))
+        self.assertIn("AFTER_SET", r_set["stdout"])
+        r_x = shell.op_shell("set -x; exec 2>&1; echo TRACED_SH", host="shbox", session="shx", config=self.config)
+        self.assertEqual((r_x["status"], r_x["exit_code"], r_x["state_updated"]), ("completed", 0, True))
+        self.assertIn("TRACED_SH", r_x["stdout"])
+
+        # M8 + L4: Linux/macOS host with pwsh or powershell returning NONWIN is NOT classified as Windows.
+        win_base = {"returncode": 0, "stderr": b"", "timed_out": False, "stdout_bytes": 10, "stderr_bytes": 0, "stdout_omitted_bytes": 0, "stderr_omitted_bytes": 0}
+        def linux_pwsh_dispatch(_h, cmd, **kw):
+            if cmd.startswith(("pwsh ", "powershell ")):
+                return {**win_base, "returncode": 0, "stdout": b"NONWIN\n"}
+            return {**win_base, "returncode": 1, "stdout": b"", "stderr": b"not found\n"}
+        host_cfg = self.host_cfg(name="linpwsh", ssh="sim-linpwsh")
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=linux_pwsh_dispatch):
+            c_nonwin = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
+        self.assertEqual(c_nonwin["platform"], "unknown")
+
+        def win_pwsh_only_dispatch(_h, cmd, **kw):
+            if cmd.startswith("pwsh "):
+                return {**win_base, "returncode": 0, "stdout": b"WIN:7.4.1\r\n"}
+            return {**win_base, "returncode": 1, "stdout": b"", "stderr": b"not found\n"}
+        with mock.patch.object(transport, "ssh_run_stream", side_effect=win_pwsh_only_dispatch):
+            c_win = shell.probe_host_capabilities(host_cfg, root_cfg=cfg.DEFAULT_REMOTE_ROOT, paths=[])
+        self.assertEqual((c_win["platform"], c_win["available_shells"]["pwsh_version"]), ("windows", "7.4.1"))
+
+        # M9 + Py3.8+: tilde-user check, strict schema_version=2 marker, and Python 3.8 worker threshold.
+        bad_root = self.tmp / "bad_marker_root"
+        bad_root.mkdir()
+        (bad_root / ".remote-run-root.json").write_text('{"schema_version": 20, "created_at": "2026-01-01"}\n')
+        c_m = shell.probe_host_capabilities(self.host_cfg(), root_cfg=str(bad_root), paths=[], check_cmds=["~other/bin/foo"])
+        self.assertEqual((c_m["root_state"], c_m["commands"][0]["reason"]), ("invalid", "unsupported_tilde_user"))
+        c_38 = shell._build_posix_capabilities({"complete": True, "keyvals": {"uname_s": "Linux", "python_version": "3.8.18", "tool.bash": "/bin/bash", "tool.tmux": "/usr/bin/tmux", "tool.rsync": "/usr/bin/rsync"}, "fs_lines": [], "cmd_rows": [], "path_rows": []}, "~/rr")
+        c_37 = shell._build_posix_capabilities({"complete": True, "keyvals": {"uname_s": "Linux", "python_version": "3.7.17", "tool.bash": "/bin/bash", "tool.tmux": "/usr/bin/tmux", "tool.rsync": "/usr/bin/rsync"}, "fs_lines": [], "cmd_rows": [], "path_rows": []}, "~/rr")
+        self.assertTrue(c_38["worker_ok"] and c_38["managed_ready"])
+        self.assertFalse(c_37["worker_ok"] or c_37["managed_ready"])
+        self.assertIn("python3>=3.8", c_37["missing_managed_tools"])
+
+        # L1: list_shell_sessions is strictly read-only (refuses 0755 dir without chmodding), oversize state degrades cleanly.
+        cfg_id = shell.shell_config_id(self.config)
+        sdir = shell.shell_state_dir(cfg_id, "box")
+        sdir.chmod(0o755)
+        try:
+            with self.assertRaisesRegex(ValueError, "permissions"):
+                shell.list_shell_sessions(self.host_cfg(name="box", ssh="sim-box"), cfg_id, self.config)
+            self.assertEqual(stat.S_IMODE(sdir.stat().st_mode), 0o755)
+        finally:
+            sdir.chmod(0o700)
+        with mock.patch.object(shell.sessions, "MAX_SESSION_FILE_BYTES", 64):
+            r_big = shell.op_shell("export BIGVAR=1234567890", host="box", session="toobig", config=self.config)
+        self.assertEqual((r_big["status"], r_big["exit_code"], r_big["state_updated"], r_big["state_reason"]), ("completed", 0, False, "session_state_too_large"))
 
 
 if __name__ == "__main__":

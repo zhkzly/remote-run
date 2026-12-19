@@ -17,6 +17,7 @@ from remote_run_local.core import (
     check_directory_chain,
     expand_remote_path,
     identifier,
+    path_is_relative_to,
     private_directory,
     rel_path,
     remote_rsync_info,
@@ -48,15 +49,16 @@ def _is_executable_file(path: Path) -> bool:
 
 def build_trusted_host_path(ssh_base_path: str, host_paths: list[str]) -> str:
     """Trusted host PATH for control tools (bash/rsync/tmux/nvidia-smi): host.path -> ssh_base_path.
-    Validates each host_paths entry is a trusted non-symlink directory chain before using it.
+    Validates each host_paths entry's existing directory chain unconditionally and omits missing entries.
     """
     ordered: list[str] = []
     seen: set[str] = set()
     for raw in host_paths:
         exp = expand_remote_path(raw, "host.path")
         p = Path(exp)
-        if p.exists():
-            check_directory_chain(p, "host.path", trusted=True)
+        check_directory_chain(p, "host.path", trusted=True)
+        if not p.is_dir():
+            continue
         if exp not in seen:
             seen.add(exp)
             ordered.append(exp)
@@ -441,7 +443,7 @@ def _probe_check_paths(
                 target = sroot if rel_raw in ("", ".") else (sroot / rel_path(rel_raw, "shared check_path"))
                 try:
                     resolved = target.resolve(strict=False)
-                    if not resolved.is_relative_to(sroot.resolve()):
+                    if not path_is_relative_to(resolved, sroot.resolve()):
                         row = {"input": item, "ok": False, "exists": False, "kind": "invalid", "reason": "escapes_shared_dir"}
                     else:
                         row = _inspect_probe_path(item, target)
@@ -455,8 +457,8 @@ def _probe_check_paths(
                 target = workdir if rel_raw in ("", ".") else (workdir / rel_path(rel_raw, "workspace check_path"))
                 try:
                     resolved = target.resolve(strict=False)
-                    allowed_root = resolved.is_relative_to(workdir.resolve()) or (
-                        sroot is not None and resolved.is_relative_to(sroot.resolve())
+                    allowed_root = path_is_relative_to(resolved, workdir.resolve()) or (
+                        sroot is not None and path_is_relative_to(resolved, sroot.resolve())
                     )
                     if not allowed_root:
                         row = {"input": item, "ok": False, "exists": False, "kind": "invalid", "reason": "escapes_workspace"}

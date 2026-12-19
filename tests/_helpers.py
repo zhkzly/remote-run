@@ -150,12 +150,19 @@ if host in hset("FAKE_SSH_MSYS_HOSTS"):
     env["PATH"] = os.environ.get("FAKE_SSH_MSYS_BIN", "") + os.pathsep + env.get("PATH", "")
 if os.environ.get("FAKE_SSH_HOME"):
     env["HOME"] = os.environ["FAKE_SSH_HOME"]
+def _extract_nonce(raw):
+    m = re.search(rb"__RRv1:P:([0-9a-f]{32})", raw)
+    if m:
+        return m.group(1)
+    m1 = re.search(rb"__RR_N1='([0-9a-f]+)'", raw)
+    m2 = re.search(rb"__RR_N2='([0-9a-f]+)'", raw)
+    return (m1.group(1) + m2.group(1)) if (m1 and m2) else None
 if host in hset("FAKE_SSH_MID_DROP_HOSTS"):
     data = sys.stdin.buffer.read()
-    m = re.search(rb"__RRv1:P:([0-9a-f]{32})", data)
-    if m:
+    nonce = _extract_nonce(data)
+    if nonce:
         sys.stdout.buffer.write(
-            b"__RRv1:P:" + m.group(1) + b"\n"
+            b"__RRv1:P:" + nonce + b"\n"
             + b'{"v":1,"baseline_env_len":0,"env_state":"disabled"}\n'
         )
         sys.stdout.buffer.flush()
@@ -163,12 +170,12 @@ if host in hset("FAKE_SSH_MID_DROP_HOSTS"):
     sys.exit(255)
 if host in hset("FAKE_SSH_PARTIAL_TRAILER_HOSTS"):
     data = sys.stdin.buffer.read()
-    m = re.search(rb"__RRv1:P:([0-9a-f]{32})", data)
-    if m:
+    nonce = _extract_nonce(data)
+    if nonce:
         sys.stdout.buffer.write(
-            b"__RRv1:P:" + m.group(1) + b"\n"
+            b"__RRv1:P:" + nonce + b"\n"
             + b'{"v":1,"baseline_env_len":0,"env_state":"disabled"}\n'
-            + b"__RRv1:E:" + m.group(1) + b"\n"
+            + b"__RRv1:E:" + nonce + b"\n"
             + b'{"v":1,"exit":0'
         )
         sys.stdout.buffer.flush()

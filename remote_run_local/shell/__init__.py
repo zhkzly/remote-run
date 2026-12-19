@@ -1,9 +1,6 @@
 """Direct Shell Plane: zero-footprint POSIX shell channel, sessions, probing, and Windows detection."""
 from __future__ import annotations
 
-import os
-
-from remote_run_local import transport
 from remote_run_local.core import MAX_SHELL_COMMAND_BYTES
 from remote_run_local.shell.executor import op_shell
 from remote_run_local.shell.probe import (
@@ -24,6 +21,7 @@ from remote_run_local.shell.protocol import (
 from remote_run_local.shell.sessions import (
     MAX_SESSION_FILE_BYTES,
     CorruptSessionState,
+    SessionStateTooLarge,
     _read_session_file,
     host_endpoint_pin,
     list_shell_sessions,
@@ -41,11 +39,6 @@ from remote_run_local.shell.wrapper import (
 from remote_run_local.shell.windows import windows_capabilities
 
 
-def ssh_run_stream(*args, **kwargs):
-    """Indirection so tests can patch either shell.ssh_run_stream or transport.ssh_run_stream."""
-    return transport.ssh_run_stream(*args, **kwargs)
-
-
 __all__ = [
     "CorruptSessionState",
     "MAX_ENV_CAPTURE_BYTES",
@@ -53,6 +46,7 @@ __all__ = [
     "MAX_SHELL_COMMAND_BYTES",
     "SHELL_COMMAND_BASH",
     "SHELL_COMMAND_SH",
+    "SessionStateTooLarge",
     "ShellProtocolParser",
     "build_capabilities",
     "host_endpoint_pin",
@@ -65,6 +59,5 @@ __all__ = [
     "shell_config_id",
     "shell_doctor_host",
     "shell_state_dir",
-    "ssh_run_stream",
     "windows_capabilities",
 ]

@@ -142,33 +142,31 @@ def _next_unheld_lock_key(req: dict, state: dict | None = None) -> str | None:
 
 def _count_pgid_procs(pgids: set[int]) -> dict[int, int]:
     """Single /proc pass counting live non-zombie processes for verified PGIDs."""
-    if not pgids:
-        return {}
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
+    if not pgids or not os.path.isdir("/proc"):
         return {}
     targets = {str(pg): pg for pg in pgids if type(pg) is int and pg > 0}
     if not targets:
         return {}
     counts: dict[int, int] = {}
     try:
-        entries = list(proc_root.iterdir())
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    entry_p = Path(entry.path)
+                    fields = _read_proc_stat_fields(entry_p / "stat")
+                    if len(fields) < 3:
+                        continue
+                    pg = targets.get(fields[2])
+                    if pg is None:
+                        continue
+                    if _is_proc_entry_live(entry_p, fields):
+                        counts[pg] = counts.get(pg, 0) + 1
+                except (OSError, IndexError, UnicodeError):
+                    continue
     except OSError:
         return {}
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            fields = _read_proc_stat_fields(entry / "stat")
-            if len(fields) < 3:
-                continue
-            pg = targets.get(fields[2])
-            if pg is None:
-                continue
-            if _is_proc_entry_live(entry, fields):
-                counts[pg] = counts.get(pg, 0) + 1
-        except (OSError, IndexError, UnicodeError):
-            continue
     return counts
 
 
@@ -593,7 +591,7 @@ def wait_job_terminal(
     wait_sec: float,
     trusted_path: str,
     *,
-    include_log: bool = True,
+    include_log: bool | str = True,
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
@@ -618,19 +616,22 @@ def wait_job_terminal(
         if (state.get("status") == "queued" and state.get("waiting_for_lock"))
         else None
     )
+    poll_step = 0
+    backoff_steps = (0.05, 0.1, 0.15) if wake_on_output else (0.05, 0.1, 0.25, 0.5)
     while state["status"] not in TERMINAL and time.monotonic() < deadline:
         if return_on_lock_wait_sec is not None and lock_wait_since is not None:
             if (time.monotonic() - lock_wait_since) >= return_on_lock_wait_sec:
                 break
         if wake_on_output and offset is not None and log_path.is_file() and log_path.stat().st_size > offset:
             break
-        interval = 0.15 if wake_on_output else 0.5
+        interval = backoff_steps[min(poll_step, len(backoff_steps) - 1)]
+        poll_step += 1
         remaining = deadline - time.monotonic()
         if lock_wait_since is not None and return_on_lock_wait_sec is not None:
             remaining = min(remaining, max(0.0, return_on_lock_wait_sec - (time.monotonic() - lock_wait_since)))
         if remaining <= 0:
             break
-        time.sleep(min(interval, max(0.05, remaining)))
+        time.sleep(min(interval, max(0.02, remaining)))
         state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
         if state.get("status") == "queued" and state.get("waiting_for_lock"):
             if lock_wait_since is None:
@@ -652,7 +653,12 @@ def wait_job_terminal(
             cnt = _count_pgid_procs({pgid}).get(pgid, 0)
             if cnt > 0:
                 state["child_procs"] = cnt
-    if include_log:
+    want_log = (
+        state["status"] in TERMINAL
+        if include_log == "terminal"
+        else bool(include_log)
+    )
+    if want_log:
         state["log"] = read_log_slice(
             log_path,
             offset=offset,
@@ -910,7 +916,7 @@ def remote_cancel(root: Path, job: Path, trusted_path: str, *, grace_sec: float 
         latest = read_json(job / "state.json")
         if latest["status"] in TERMINAL:
             return state_of(job, root, trusted_path, include_blockers=False)
-        write_json(job / "cancel.request", {"requested_at": now()})
+        write_json(job / "cancel.request", {"requested_at": now(), "grace_sec": float(grace_sec)})
         pgid = latest.get("child_pgid")
         child_id = latest.get("child_identity")
         wpid = latest.get("worker_pid")
@@ -933,9 +939,13 @@ def remote_cancel(root: Path, job: Path, trusted_path: str, *, grace_sec: float 
             break
         time.sleep(0.05)
     if latest["status"] not in TERMINAL and not run_process_alive(latest):
-        latest.update(status="cancelled", waiting_for_lock=False, finished_at=now())
-        latest.pop("held_gpu_locks", None)
-        write_json(job / "state.json", latest)
+        with open_lock(job / "launch.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            latest = read_json(job / "state.json")
+            if latest["status"] not in TERMINAL and not run_process_alive(latest):
+                latest.update(status="cancelled", waiting_for_lock=False, finished_at=now())
+                latest.pop("held_gpu_locks", None)
+                write_json(job / "state.json", latest)
     final_st = state_of(job, root, trusted_path, include_blockers=False)
     out = {**final_st, "cancellation_requested": True}
     if final_st["status"] not in TERMINAL:
@@ -950,13 +960,24 @@ def list_runs(root: Path, payload: dict, trusted_path: str) -> dict:
     proj_filter = payload.get("project_id") or ""
     limit = int(payload.get("limit", 20))
     if runs_dir.is_dir():
-        candidates = [c for c in runs_dir.iterdir() if c.is_dir()]
-        candidates.sort(key=lambda c: c.stat().st_mtime, reverse=True)
-        for child in candidates:
-            if not (child / "state.json").is_file() or not (child / "request.json").is_file():
+        sortable: list[tuple[float, Path]] = []
+        for c in runs_dir.iterdir():
+            if c.name.startswith(".pending-"):
                 continue
             try:
-                st = state_of(child, root, trusted_path)
+                if c.is_symlink() or not c.is_dir():
+                    continue
+                sortable.append((c.stat().st_mtime, c))
+            except OSError:
+                continue
+        sortable.sort(key=lambda pair: pair[0], reverse=True)
+        for _, child in sortable:
+            st_p = child / "state.json"
+            req_p = child / "request.json"
+            if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
+                continue
+            try:
+                st = state_of(child, root, trusted_path, include_blockers=False)
             except (ValueError, KeyError, OSError) as exc:
                 if not proj_filter:
                     items.append({"run_id": child.name, "status": "corrupt", "error": str(exc)})
@@ -968,6 +989,16 @@ def list_runs(root: Path, payload: dict, trusted_path: str) -> dict:
                 break
     items.sort(key=lambda r: r.get("submitted_at", ""), reverse=True)
     shown = items[:limit]
+    if any(r.get("status") == "queued" and r.get("waiting_for_lock") for r in shown):
+        live_rows = {
+            row["run_id"]: row
+            for row in _scan_live_runs(root, trusted_path=trusted_path, limit=max(limit, 200))["active_run_details"]
+        }
+        for r in shown:
+            if r.get("status") == "queued" and r.get("waiting_for_lock"):
+                live = live_rows.get(r["run_id"])
+                if live and live.get("blocked_by_runs"):
+                    r["blocked_by_runs"] = live["blocked_by_runs"]
     list_pgids = {pg for r in shown if (pg := _verified_running_pgid(r)) is not None}
     if list_pgids:
         pgid_counts = _count_pgid_procs(list_pgids)

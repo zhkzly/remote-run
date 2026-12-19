@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, suppress
 import fcntl
+import math
 import os
 from pathlib import Path
 import signal
@@ -49,7 +50,7 @@ def load_session(root: Path, session_key: str, fallback_cwd: str) -> tuple[str, 
         return fallback_cwd, {}, set()
     data = read_json(path)
     cwd = data.get("cwd", fallback_cwd)
-    if not Path(cwd).is_dir():
+    if not isinstance(cwd, str) or not cwd or not Path(cwd).is_dir():
         cwd = fallback_cwd
     raw_env = {
         k: v for k, v in dict(data.get("env", {})).items()
@@ -75,7 +76,8 @@ def update_session(
 ) -> str | None:
     if not session_key or not cwd_out.is_file() or not env_out.is_file():
         return None
-    new_cwd = os.fsdecode(cwd_out.read_bytes().removesuffix(b"\n"))
+    raw_cwd = cwd_out.read_bytes()
+    new_cwd = os.fsdecode(raw_cwd[:-1] if raw_cwd.endswith(b"\n") else raw_cwd)
     if not new_cwd or not Path(new_cwd).is_dir():
         new_cwd = None
     env_bytes = env_out.read_bytes()
@@ -161,26 +163,60 @@ def _wait_child_with_timeout(
     has_waitid = hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT") and hasattr(os, "WNOHANG")
     has_proc = Path("/proc").is_dir()
     try:
-        if timeout_sec is not None:
-            run_deadline = time.monotonic() + float(timeout_sec)
-            while True:
-                exited = False
-                if has_waitid:
-                    try:
-                        res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-                        exited = res is not None
-                    except ChildProcessError:
-                        exited = True
-                    except InterruptedError:
-                        continue
-                else:
-                    if proc.poll() is not None:
-                        leader_state["reaped"] = True
-                        exited = True
-                if exited:
-                    break
-                if (job / "cancel.request").exists():
-                    break
+        run_deadline = None if timeout_sec is None else (time.monotonic() + float(timeout_sec))
+        poll_steps = (0.02, 0.05, 0.1, 0.2)
+        poll_idx = 0
+        while True:
+            exited = False
+            if has_waitid:
+                try:
+                    res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                    exited = res is not None
+                except ChildProcessError:
+                    exited = True
+                except InterruptedError:
+                    continue
+            else:
+                if proc.poll() is not None:
+                    leader_state["reaped"] = True
+                    exited = True
+            if exited:
+                break
+            if (job / "cancel.request").exists():
+                if not leader_state["reaped"]:
+                    req_grace = 1.5
+                    with suppress(OSError, ValueError, TypeError):
+                        cancel_meta = read_json(job / "cancel.request")
+                        if isinstance(cancel_meta, dict):
+                            raw_g = cancel_meta.get("grace_sec")
+                            if (
+                                not isinstance(raw_g, bool)
+                                and isinstance(raw_g, (int, float))
+                                and math.isfinite(raw_g)
+                                and 0.0 <= raw_g <= 60.0
+                            ):
+                                req_grace = float(raw_g)
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    c_deadline = time.monotonic() + req_grace + 1.0
+                    while time.monotonic() < c_deadline:
+                        if has_waitid:
+                            try:
+                                if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                                    break
+                            except ChildProcessError:
+                                break
+                            except InterruptedError:
+                                continue
+                        elif proc.poll() is not None:
+                            leader_state["reaped"] = True
+                            break
+                        time.sleep(0.05)
+                    else:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                break
+            if run_deadline is not None:
                 remaining = run_deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -216,7 +252,11 @@ def _wait_child_with_timeout(
                                     os.killpg(proc.pid, signal.SIGKILL)
                                 time.sleep(0.05)
                     break
-                time.sleep(min(0.2, max(0.02, remaining)))
+                sleep_s = min(poll_steps[min(poll_idx, len(poll_steps) - 1)], max(0.02, remaining))
+            else:
+                sleep_s = poll_steps[min(poll_idx, len(poll_steps) - 1)]
+            poll_idx += 1
+            time.sleep(sleep_s)
         if has_waitid and not leader_state["reaped"]:
             while True:
                 try:
@@ -335,7 +375,8 @@ def _build_worker_env(
     """Strict literal env assembly with reserved-key enforcement at worker boundary too."""
     if session_key:
         wrapper = (
-            "__rr_finish() { local rc=$?; pwd -P > \"$__RR_CWD_FILE\" 2>/dev/null || true; "
+            "__rr_finish() { local rc=$?; trap - EXIT; set +e +u +a +x +f; "
+            "pwd -P > \"$__RR_CWD_FILE\" 2>/dev/null || true; "
             "(/usr/bin/env -0 || env -0) > \"$__RR_ENV_FILE\" 2>/dev/null || true; exit \"$rc\"; }; "
             "trap __rr_finish EXIT; "
         )
@@ -415,7 +456,11 @@ def worker(root: Path, job: Path) -> None:
                 state.update(status="cancelled", waiting_for_lock=False)
                 return
             state["worker_pid"] = os.getpid()
-            state["worker_identity"] = process_identity(os.getpid())
+            worker_ident = process_identity(os.getpid())
+            if worker_ident is not None:
+                state["worker_identity"] = worker_ident
+            else:
+                state.pop("worker_identity", None)
             write_json(state_path, state)
 
         with ExitStack() as stack:
@@ -485,9 +530,13 @@ def worker(root: Path, job: Path) -> None:
                         start_new_session=True, preexec_fn=child_preexec,
                     )
                     state.update(
-                        status="running", started_at=now(), child_pgid=proc.pid,
-                        child_identity=process_identity(proc.pid), cwd=cwd,
+                        status="running", started_at=now(), child_pgid=proc.pid, cwd=cwd,
                     )
+                    child_ident = process_identity(proc.pid)
+                    if child_ident is not None:
+                        state["child_identity"] = child_ident
+                    else:
+                        state.pop("child_identity", None)
                     write_json(state_path, state)
                 rc, timed_out = _wait_child_with_timeout(
                     job, proc, timeout_sec, lock_keys, leader_state,

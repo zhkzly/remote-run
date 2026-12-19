@@ -12,15 +12,11 @@ import shlex
 import stat
 import subprocess
 
+from remote_run_local import transport
 from remote_run_local.config import default_hosts_config_path, xdg_config_root
 from remote_run_local.core import open_lock, private_directory, write_private_text
 
 _RUN_INDEX_LIMIT = 500
-
-
-def _pkg():
-    import remote_run_local.service as service_pkg
-    return service_pkg
 
 
 def resolve_config_path(explicit: str | Path | None = None) -> Path:
@@ -41,7 +37,7 @@ def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: st
     if not run_id or not host_name:
         return
     with suppress(OSError, ValueError):
-        state_dir = _pkg().local_cache_dir("state")
+        state_dir = transport.local_cache_dir("state")
         private_directory(state_dir)
         index_path = state_dir / "run-index.jsonl"
         cfg_str = _canonical_config_str(cfg_path)
@@ -78,7 +74,7 @@ def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | No
     if not run_id or not valid_hosts:
         return None
     with suppress(OSError, ValueError):
-        state_dir = _pkg().local_cache_dir("state")
+        state_dir = transport.local_cache_dir("state")
         if not private_directory(state_dir, create=False, tighten=False):
             return None
         uid = os.geteuid()

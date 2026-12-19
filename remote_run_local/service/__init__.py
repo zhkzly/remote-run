@@ -1,10 +1,6 @@
 """Unified typed service layer for remote-run CLI (remote_run.py)."""
 from __future__ import annotations
 
-import time
-
-from remote_run_local import shell as shell_plane
-from remote_run_local.config import load_hosts_config
 from remote_run_local.service.doctor import (
     _doctor_ssh_call,
     _prepare_shell_check_paths,
@@ -46,22 +42,33 @@ from remote_run_local.service.state import (
     continuation,
     resolve_config_path,
 )
-from remote_run_local.transfer import pull_run_files, push_data, sync_workspace
-from remote_run_local.transport import (
-    evict_ssh_control,
-    local_cache_dir,
-    ssh_call,
-    workspace_lease,
-)
+from remote_run_local.shell.executor import op_shell
+from remote_run_local.shell.probe import probe_host_capabilities, shell_doctor_host
 
-
-def probe_host_capabilities(*args, **kwargs):
-    return shell_plane.probe_host_capabilities(*args, **kwargs)
-
-
-def shell_doctor_host(*args, **kwargs):
-    return shell_plane.shell_doctor_host(*args, **kwargs)
-
-
-def op_shell(*args, **kwargs):
-    return shell_plane.op_shell(*args, **kwargs)
+__all__ = [
+    "continuation",
+    "follow_run",
+    "op_bind",
+    "op_cancel",
+    "op_config",
+    "op_doctor",
+    "op_exec",
+    "op_host_probe",
+    "op_host_upsert",
+    "op_hosts",
+    "op_init",
+    "op_prune",
+    "op_pull",
+    "op_push",
+    "op_session",
+    "op_shell",
+    "op_status",
+    "op_sync",
+    "op_unbind",
+    "output_log_bytes",
+    "probe_host_capabilities",
+    "resolve_config_path",
+    "shell_doctor_host",
+    "wait_for_status",
+    "wait_until_done",
+]

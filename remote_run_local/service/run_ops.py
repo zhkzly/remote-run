@@ -4,19 +4,15 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from remote_run_local import shell as shell_plane
+from remote_run_local import shell as shell_plane, transfer, transport
 from remote_run_local.config import (
     load_hosts_config,
     resolve_effective_config,
     select_host_from_catalog,
 )
-from remote_run_local.core import identifier, remote_path
-from remote_run_local.service.state import resolve_config_path
-
-
-def _pkg():
-    import remote_run_local.service as service_pkg
-    return service_pkg
+from remote_run_local.core import MAX_LOG_TAIL_BYTES, identifier, remote_path
+from remote_run_local.service.exec_ops import follow_run, wait_for_status, wait_until_done
+from remote_run_local.service.state import _lookup_run_host, _other_bound_hosts, resolve_config_path
 
 
 def _select_host_for_run_op(
@@ -26,15 +22,21 @@ def _select_host_for_run_op(
     *,
     run_id: str | None = None,
 ) -> tuple[dict, dict | None]:
+    default_host, hosts = load_hosts_config(config_path)
     if not host and run_id:
-        _, catalog_hosts = load_hosts_config(config_path)
-        inferred = _pkg()._lookup_run_host(run_id, config_path, catalog_hosts)
+        inferred = _lookup_run_host(run_id, config_path, hosts)
         if inferred is not None:
             host = inferred
     if repo is not None:
-        resolved = resolve_effective_config(config_path, repo_dir=Path(repo), cli_host=host)
+        resolved = resolve_effective_config(
+            config_path,
+            repo_dir=Path(repo),
+            cli_host=host,
+            inspect_dirty=False,
+            inspect_git_refs=False,
+            _preloaded_catalog=(default_host, hosts),
+        )
         return resolved["host"], resolved
-    default_host, hosts = load_hosts_config(config_path)
     selected, _ = select_host_from_catalog(default_host, hosts, cli_host=host)
     return selected, None
 
@@ -64,7 +66,7 @@ def op_status(
             raise ValueError("--retry-window requires --until-done")
     cfg_path = resolve_config_path(config)
     if not run_id:
-        host_cfg, resolved = _pkg()._select_host_for_run_op(cfg_path, host, repo)
+        host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo)
         if follow or until_done or wait or offset is not None or tail_bytes != 8192 or raw_log or log_grep or log_exclude:
             raise ValueError("Waiting and log options require a run_id")
         if limit < 1:
@@ -72,11 +74,13 @@ def op_status(
         proj_filter = project
         if not proj_filter and resolved is not None and resolved["workspace"] is not None:
             proj_filter = resolved["workspace"]["project_id"]
-        return _pkg().ssh_call(host_cfg, "list", {"limit": limit, "project_id": proj_filter}, read_only_transport=True)
+        return transport.ssh_call(host_cfg, "list", {"limit": limit, "project_id": proj_filter}, read_only_transport=True)
 
     rid = identifier(run_id, "run_id")
     if project or limit != 20:
         raise ValueError("--project and --limit are for listing runs without a run_id")
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
+        raise ValueError(f"--tail-bytes must be an integer between 1 and {MAX_LOG_TAIL_BYTES}")
     if log_grep or log_exclude:
         if follow:
             raise ValueError("--grep/--exclude cannot be combined with --follow")
@@ -84,11 +88,11 @@ def op_status(
             raise ValueError("--grep/--exclude cannot be combined with --raw-log")
         if offset is not None:
             raise ValueError("--grep/--exclude cannot be combined with --offset")
-    host_cfg, resolved = _pkg()._select_host_for_run_op(cfg_path, host, repo, run_id=rid)
+    host_cfg, resolved = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     if until_done:
         if follow or wait:
             raise ValueError("--until-done cannot be combined with --follow or --wait")
-        return _pkg().wait_until_done(
+        return wait_until_done(
             host_cfg,
             rid,
             retry_window=600.0 if retry_window is None else float(retry_window),
@@ -102,11 +106,11 @@ def op_status(
     if follow:
         if wait or offset is not None or tail_bytes != 8192:
             raise ValueError("--follow cannot be combined with --wait, --offset or --tail-bytes")
-        return _pkg().follow_run(host_cfg, rid, raw_log=raw_log)
-    return _pkg().wait_for_status(
+        return follow_run(host_cfg, rid, raw_log=raw_log)
+    return wait_for_status(
         host_cfg, rid, wait, offset=offset, tail_bytes=tail_bytes, raw_log=raw_log,
         log_grep=log_grep, log_exclude=log_exclude,
-        config_path=cfg_path, other_bound_hosts=_pkg()._other_bound_hosts(resolved, host_cfg["name"]),
+        config_path=cfg_path, other_bound_hosts=_other_bound_hosts(resolved, host_cfg["name"]),
     )
 
 
@@ -122,9 +126,9 @@ def op_cancel(
         raise ValueError("--grace-sec must be a finite number between 0 and 60")
     cfg_path = resolve_config_path(config)
     rid = identifier(run_id, "run_id")
-    host_cfg, _ = _pkg()._select_host_for_run_op(cfg_path, host, repo, run_id=rid)
+    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
     grace_val = float(grace_sec)
-    return _pkg().ssh_call(
+    return transport.ssh_call(
         host_cfg,
         "cancel",
         {"run_id": rid, "grace_sec": grace_val},
@@ -151,7 +155,7 @@ def op_pull(
     cfg_path = resolve_config_path(config)
     if run_id is None:
         if not shared_paths:
-            raise ValueError("pull without run_id requires at least one --shared-path (shared_paths)")
+            raise ValueError("pull without run_id requires at least one --shared-path")
         if repo is None:
             raise ValueError("Pulling shared_paths without run_id requires repo")
         resolved = resolve_effective_config(
@@ -161,7 +165,7 @@ def op_pull(
             inspect_dirty=False,
             inspect_git_refs=False,
         )
-        return _pkg().pull_run_files(
+        return transfer.pull_run_files(
             resolved["host"],
             None,
             Path(destination),
@@ -174,8 +178,8 @@ def op_pull(
             force=force,
         )
     rid = identifier(run_id, "run_id")
-    host_cfg, _ = _pkg()._select_host_for_run_op(cfg_path, host, repo, run_id=rid)
-    return _pkg().pull_run_files(
+    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo, run_id=rid)
+    return transfer.pull_run_files(
         host_cfg,
         rid,
         Path(destination),
@@ -216,19 +220,26 @@ def op_session(
     wdir = ""
     if remote_dir:
         wdir = remote_path(remote_dir, "remote_dir")
-        host_cfg, _ = _pkg()._select_host_for_run_op(cfg_path, host, repo)
+        host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
     elif repo is not None:
-        resolved = resolve_effective_config(cfg_path, repo_dir=Path(repo), cli_host=host, workspace_override=workspace)
+        resolved = resolve_effective_config(
+            cfg_path,
+            repo_dir=Path(repo),
+            cli_host=host,
+            workspace_override=workspace,
+            inspect_dirty=False,
+            inspect_git_refs=False,
+        )
         host_cfg = resolved["host"]
         wdir = resolved["workspace"]["workdir"]
     else:
         if action == "reset":
             raise ValueError("session reset requires repo or remote_dir")
-        host_cfg, _ = _pkg()._select_host_for_run_op(cfg_path, host, None)
+        host_cfg, _ = _select_host_for_run_op(cfg_path, host, None)
     payload: dict = {"subaction": action, "workdir": wdir}
     if action == "reset":
         payload["name"] = identifier(name, "session")
-    return _pkg().ssh_call(host_cfg, "session", payload, read_only_transport=(action == "list"))
+    return transport.ssh_call(host_cfg, "session", payload, read_only_transport=(action == "list"))
 
 
 def op_prune(
@@ -243,5 +254,5 @@ def op_prune(
     if not math.isfinite(days) or days < 0:
         raise ValueError("days must be a non-negative finite number")
     cfg_path = resolve_config_path(config)
-    host_cfg, _ = _pkg()._select_host_for_run_op(cfg_path, host, repo)
-    return _pkg().ssh_call(host_cfg, "prune", {"days": days, "apply": apply, "verbose": verbose}, read_only_transport=(not apply))
+    host_cfg, _ = _select_host_for_run_op(cfg_path, host, repo)
+    return transport.ssh_call(host_cfg, "prune", {"days": days, "apply": apply, "verbose": verbose}, read_only_transport=(not apply))

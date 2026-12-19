@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import codecs
 import json
 from pathlib import Path
 import signal
 import subprocess
 import sys
-import tomllib
 
 from remote_run_local.core import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -23,7 +20,6 @@ from remote_run_local.core import (
 )
 from remote_run_local import __version__
 from remote_run_local.config import default_hosts_config_path
-from remote_run_local import service as svc
 
 
 def parse_gpu_csv(raw: str) -> list[int]:
@@ -412,15 +408,17 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         raise ValueError(f"--repo is not supported with `{act}`")
 
     if act == "hosts":
-        return svc.op_hosts(config=config_path), pretty, False
+        from remote_run_local.service import host_ops
+        return host_ops.op_hosts(config=config_path), pretty, False
     if act == "host":
+        from remote_run_local.service import host_ops
         if args.host_action == "probe":
-            return svc.op_host_probe(
+            return host_ops.op_host_probe(
                 args.target, port=args.port, root=args.root, paths=args.path,
                 ssh_mux=args.ssh_mux, config=config_path,
             ), pretty, False
         if args.host_action == "upsert":
-            return svc.op_host_upsert(
+            return host_ops.op_host_upsert(
                 args.name, ssh=args.ssh, port=args.port, clear_port=args.clear_port,
                 root=args.root,
                 gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
@@ -433,13 +431,15 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
                 ssh_mux=args.ssh_mux, shell=args.shell, config=config_path,
             ), pretty, False
     if act == "init":
-        return svc.op_init(
+        from remote_run_local.service import host_ops
+        return host_ops.op_init(
             args.target, name=args.name, port=args.port, root=args.root,
             note=args.note, default=args.default, force=args.force,
             ssh_mux=args.ssh_mux, shell=args.shell, config=config_path,
         ), pretty, False
     if act == "bind":
-        return svc.op_bind(
+        from remote_run_local.service import host_ops
+        return host_ops.op_bind(
             cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope, host=cli_host or "", workspace=args.workspace,
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None,
             clear_gpus=args.clear_gpus, note=args.note,
@@ -448,37 +448,43 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             unset_env=args.unset_env, default=args.default, replace=args.replace, config=config_path,
         ), pretty, False
     if act == "unbind":
-        return svc.op_unbind(cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope, host=cli_host or ""), pretty, False
+        from remote_run_local.service import host_ops
+        return host_ops.op_unbind(cli_repo if cli_repo is not None else Path.cwd(), scope=args.scope, host=cli_host or ""), pretty, False
     if act == "config":
-        return svc.op_config(
+        from remote_run_local.service import host_ops
+        return host_ops.op_config(
             repo=_default_repo(cli_repo, args.no_project), host=cli_host, workspace=args.workspace,
             gpus=parse_gpu_csv(args.gpus) if args.gpus else None, no_gpu=args.no_gpu,
             paths=args.path, env_vars=parse_env_items(args.env),
             max_untracked_mib=args.max_untracked_mib, config=config_path,
         ), pretty, False
     if act == "doctor":
-        return svc.op_doctor(
+        from remote_run_local.service import doctor
+        return doctor.op_doctor(
             repo=_default_repo(cli_repo, args.no_project), host=cli_host, workspace=args.workspace,
             paths=args.path, check_cmds=args.check_cmd, check_paths=args.check_path,
             session=args.session, all_hosts=args.all,
             config=config_path,
         ), pretty, False
     if act == "sync":
-        return svc.op_sync(
+        from remote_run_local.service import exec_ops
+        return exec_ops.op_sync(
             cli_repo if cli_repo is not None else Path.cwd(), host=cli_host, workspace=args.workspace,
             dry_run=args.dry_run, max_untracked_mib=args.max_untracked_mib, config=config_path,
         ), pretty, False
     if act == "push":
-        return svc.op_push(
+        from remote_run_local.service import exec_ops
+        return exec_ops.op_push(
             args.source, dest=args.dest, repo=cli_repo if cli_repo is not None else Path.cwd(), host=cli_host,
             target=args.target, workspace=args.workspace, overwrite=args.overwrite,
             compress=args.compress, dry_run=args.dry_run, config=config_path, emit_progress=True,
         ), pretty, False
     if act == "exec":
+        from remote_run_local.service import exec_ops
         cmd = list(args.command)
         if cmd and cmd[0] == "--":
             cmd = cmd[1:]
-        out = svc.op_exec(
+        out = exec_ops.op_exec(
             repo=_default_repo(cli_repo, args.no_project),
             host=cli_host, workspace=args.workspace, remote_dir=args.remote_dir,
             argv=cmd if cmd else None, shell=args.shell,
@@ -494,13 +500,14 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         )
         return out, pretty, bool(args.print_log or args.follow)
     if act == "shell":
+        from remote_run_local.shell import executor as shell_exec
         try:
             if args.stdin and args.command is not None:
                 raise ValueError("Provide either COMMAND or --stdin, never both")
             if not args.stdin and args.command is None:
                 raise ValueError("Provide either COMMAND or --stdin")
             command = _read_shell_command_stdin() if args.stdin else args.command
-            out = svc.op_shell(
+            out = shell_exec.op_shell(
                 command, host=cli_host, session=args.session,
                 cwd=args.cwd, timeout_sec=args.timeout,
                 max_output_bytes=args.max_output_bytes,
@@ -525,10 +532,11 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
                 out["_shell_stderr_b64"] = raw_stderr
         return out, pretty, False
     if act == "status":
+        from remote_run_local.service import run_ops
         if not args.run_id and args.print_log:
             raise ValueError("--print-log requires a RUN_ID")
         try:
-            out = svc.op_status(
+            out = run_ops.op_status(
                 run_id=args.run_id, host=cli_host, repo=cli_repo, project=args.project,
                 wait=args.wait, follow=args.follow, until_done=args.until_done,
                 retry_window=args.retry_window, offset=args.offset,
@@ -541,10 +549,12 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             raise SystemExit(130)
         return out, pretty, bool(args.print_log or args.follow)
     if act == "cancel":
-        return svc.op_cancel(
+        from remote_run_local.service import run_ops
+        return run_ops.op_cancel(
             args.run_id, host=cli_host, repo=cli_repo, grace_sec=args.grace_sec, config=config_path,
         ), pretty, False
     if act == "pull":
+        from remote_run_local.service import run_ops
         if args.destination is not None:
             rid = identifier(args.target, "run_id")
             dest = args.destination
@@ -555,13 +565,14 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             rid = None
             dest = Path(args.target)
             repo_arg = cli_repo if cli_repo is not None else Path.cwd()
-        return svc.op_pull(
+        return run_ops.op_pull(
             rid, dest, host=cli_host, repo=repo_arg,
             max_file_mib=args.max_file_mib, artifacts=args.artifact,
             paths=args.path, shared_paths=args.shared_path,
             paths_only=args.paths_only, force=args.force, config=config_path,
         ), pretty, False
     if act == "session":
+        from remote_run_local.service import run_ops
         scope = getattr(args, "scope", "worker")
         if scope == "shell":
             repo_arg = None
@@ -569,13 +580,14 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
             repo_arg = cli_repo if cli_repo is not None else (
                 None if (args.remote_dir or args.session_action == "list") else Path.cwd()
             )
-        return svc.op_session(
+        return run_ops.op_session(
             args.session_action, name=getattr(args, "name", ""),
             host=cli_host, repo=repo_arg, workspace=args.workspace,
             remote_dir=args.remote_dir, scope=scope, config=config_path,
         ), pretty, False
     if act == "prune":
-        return svc.op_prune(
+        from remote_run_local.service import run_ops
+        return run_ops.op_prune(
             host=cli_host, repo=cli_repo, days=args.days, apply=args.apply,
             verbose=args.verbose, config=config_path,
         ), pretty, False
@@ -596,6 +608,8 @@ def _write_stream_bytes(stream, data: bytes) -> None:
 
 
 def _emit_shell_raw(out: dict) -> None:
+    import base64
+
     stdout_b64 = out.pop("_shell_stdout_b64", None)
     stderr_b64 = out.pop("_shell_stderr_b64", None)
     out.pop("_exec_failed", None)
@@ -647,7 +661,11 @@ def main() -> None:
         if print_log and isinstance(out, dict) and "log" in out:
             log_obj = out.pop("log")
             if "data" in log_obj:
-                svc.output_log_bytes(
+                import base64
+                import codecs
+                from remote_run_local.service import exec_ops
+
+                exec_ops.output_log_bytes(
                     base64.b64decode(log_obj["data"]),
                     codecs.getincrementaldecoder("utf-8")(errors="replace"),
                     raw_log=True, final=True,
@@ -664,7 +682,7 @@ def main() -> None:
             raise SystemExit(cli_exit)
         if exec_failed:
             raise SystemExit(2)
-    except (ValueError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError) as error:
+    except (ValueError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired) as error:
         print(f"remote-run: {error}", file=sys.stderr)
         raise SystemExit(1)
 

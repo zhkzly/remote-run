@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import ExitStack, suppress
-import ctypes
 import functools
 import hashlib
 import os
@@ -18,7 +17,6 @@ import tempfile
 from remote_run_local.core import (
     _PRIVATE_BINDING_FILE_RE,
     _is_private_remote_run_state,
-    file_snapshot,
     is_hard_excluded,
     match_pattern,
     rel_path,
@@ -26,7 +24,18 @@ from remote_run_local.core import (
     workspace_file,
 )
 from remote_run_local.config import bindings_dir, git_query, xdg_config_root
-from remote_run_local.transport import build_ssh_argv, control_command, run_local, ssh_call, workspace_lease
+from remote_run_local.transport import build_ssh_argv, run_local, ssh_call, workspace_lease
+
+MAX_RESULT_LIST_ITEMS = 200
+
+
+def _assign_bounded_list(target: dict, key: str, items: list[str], *, limit: int = MAX_RESULT_LIST_ITEMS) -> None:
+    if len(items) > limit:
+        target[key] = items[:limit]
+        target[f"{key}_total"] = len(items)
+        target[f"{key}_truncated"] = True
+    else:
+        target[key] = items
 
 
 def _matches_prefix_tree(rel: str, prefixes: list[str]) -> bool:
@@ -34,7 +43,11 @@ def _matches_prefix_tree(rel: str, prefixes: list[str]) -> bool:
 
 
 def rsync_protect_args(peer: dict | None = None) -> list[str]:
-    return ["-s"] if rsync_supports_protect_args() and (peer is None or peer.get("secluded")) else []
+    if rsync_supports_protect_args() and (peer is None or peer.get("secluded")):
+        return ["-s"]
+    if peer is not None and not peer.get("secluded") and _rsync_has_modern_default_protection():
+        return ["--old-args"]
+    return []
 
 
 @functools.lru_cache(maxsize=1)
@@ -49,8 +62,11 @@ def _rsync_has_modern_default_protection() -> bool:
 
 
 def rsync_remote_path(ssh_host: str, remote_path_str: str, peer: dict | None = None) -> str:
-    if rsync_protect_args(peer):
+    pargs = rsync_protect_args(peer)
+    if "-s" in pargs:
         return f"{ssh_host}:{remote_path_str}"
+    if "--old-args" in pargs:
+        return f"{ssh_host}:{shlex.quote(remote_path_str)}"
     if _rsync_has_modern_default_protection():
         return f"{ssh_host}:{remote_path_str}"
     return f"{ssh_host}:{shlex.quote(remote_path_str)}"
@@ -157,10 +173,27 @@ def _plain_collect_tree(repo_root: Path) -> list[str]:
 def _validate_safe_relative_symlink(repo_root: Path, rel: str, target_raw: str) -> None:
     if os.path.isabs(target_raw):
         raise ValueError(f"Refusing absolute symlink in sync manifest: {rel!r} -> {target_raw!r}")
+    seen_non_parent = False
+    for part in PurePosixPath(target_raw).parts:
+        if part == ".":
+            continue
+        if part == "..":
+            if seen_non_parent:
+                raise ValueError(
+                    f"Refusing symlink traversing '..' after path component in sync manifest: {rel!r} -> {target_raw!r}"
+                )
+        else:
+            seen_non_parent = True
     parent = PurePosixPath(rel).parent
     combined = PurePosixPath(os.path.normpath((parent / target_raw).as_posix()))
     if combined.is_absolute() or ".." in combined.parts:
         raise ValueError(f"Refusing escaping symlink in sync manifest: {rel!r} -> {target_raw!r}")
+    try:
+        resolved = (repo_root / rel).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Refusing cyclic or unresolvable symlink in sync manifest: {rel!r} -> {target_raw!r}") from exc
+    if not resolved.is_relative_to(repo_root):
+        raise ValueError(f"Refusing escaping symlink chain in sync manifest: {rel!r} -> {target_raw!r}")
 
 
 def _in_repo_private_prefixes(repo_root: Path) -> tuple[str, ...]:
@@ -179,15 +212,19 @@ def _in_repo_private_prefixes(repo_root: Path) -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-def _compute_manifest_sha256(repo_root: Path, files_to_send: list[str]) -> str:
-    """Compute a content-deterministic SHA-256 digest of the outgoing sync manifest."""
+def _hash_manifest(repo_root: Path, files_to_send: list[str]) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Single-pass SHA-256 of the outgoing sync manifest, also returning per-file digests and symlink targets."""
     hasher = hashlib.sha256()
+    file_digests: dict[str, str] = {}
+    symlink_targets: dict[str, str] = {}
     for rel in sorted(files_to_send):
         rel_b = rel.encode("utf-8", "surrogateescape")
         with workspace_file(repo_root, rel) as (directory, name):
             st_l = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if stat.S_ISLNK(st_l.st_mode):
-                hasher.update(b"L\0" + rel_b + b"\0" + os.fsencode(os.readlink(name, dir_fd=directory)) + b"\0")
+                target = os.readlink(name, dir_fd=directory)
+                symlink_targets[rel] = target
+                hasher.update(b"L\0" + rel_b + b"\0" + os.fsencode(target) + b"\0")
                 continue
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, "rb") as fh:
@@ -195,9 +232,10 @@ def _compute_manifest_sha256(repo_root: Path, files_to_send: list[str]) -> str:
                 if not stat.S_ISREG(st_f.st_mode):
                     raise ValueError(f"Expected regular file in sync manifest: {rel!r}")
                 fhex = hashlib.file_digest(fh, "sha256").hexdigest()
+            file_digests[rel] = fhex
             exec_flag = b"1" if (st_f.st_mode & 0o111) else b"0"
             hasher.update(b"F\0" + rel_b + b"\0" + exec_flag + b"\0" + fhex.encode("ascii") + b"\0")
-    return hasher.hexdigest()
+    return hasher.hexdigest(), file_digests, symlink_targets
 
 
 def build_sync_manifest(
@@ -246,6 +284,22 @@ def build_sync_manifest(
     untracked_bytes = 0
     untracked_dir_bytes: dict[str, int] = defaultdict(int)
     seen_send: set[str] = set()
+    checked_parent_dirs: set[str] = set()
+
+    def check_no_symlink_parents(rel: str) -> None:
+        parts = PurePosixPath(rel).parts[:-1]
+        if not parts:
+            return
+        cur = repo_root
+        prefix = ""
+        for part in parts:
+            prefix = f"{prefix}/{part}" if prefix else part
+            cur = cur / part
+            if prefix in checked_parent_dirs:
+                continue
+            if cur.is_symlink():
+                raise ValueError(f"Refusing path under symlink directory in sync manifest: {rel!r}")
+            checked_parent_dirs.add(prefix)
 
     def process_candidate(rel: str, *, is_tracked: bool) -> None:
         nonlocal untracked_bytes
@@ -262,6 +316,9 @@ def build_sync_manifest(
                 excluded_tracked.append(rel)
             return
 
+        # Reject any symlink parent directory BEFORE inspecting the leaf (including symlinks).
+        check_no_symlink_parents(rel)
+
         full = repo_root / rel
         try:
             st = full.lstat()
@@ -276,13 +333,6 @@ def build_sync_manifest(
             return
         if not stat.S_ISREG(st.st_mode):
             return
-
-        # Reject any symlink parent directory inside the repo tree.
-        cur = repo_root
-        for part in PurePosixPath(rel).parts[:-1]:
-            cur = cur / part
-            if cur.is_symlink():
-                raise ValueError(f"Refusing path under symlink directory in sync manifest: {rel!r}")
 
         seen_send.add(rel)
         files_to_send.append(rel)
@@ -310,10 +360,13 @@ def build_sync_manifest(
             "Add build/cache dirs to [sync].exclude or [sync].preserve, or pass --max-untracked-mib."
         )
 
+    manifest_sha256, file_digests, symlink_targets = _hash_manifest(repo_root, files_to_send)
     return {
         "files": files_to_send,
         "file_count": len(files_to_send),
-        "manifest_sha256": _compute_manifest_sha256(repo_root, files_to_send),
+        "manifest_sha256": manifest_sha256,
+        "_file_digests": file_digests,
+        "_symlink_targets": symlink_targets,
         "untracked_bytes": untracked_bytes,
         "max_untracked_mib": max_untracked_mib,
         "top_untracked_dirs": top_dirs,
@@ -417,8 +470,8 @@ def sync_workspace(
             runs = ", ".join(prep["active_runs_warning"])
             raise ValueError(
                 f"Cannot sync a workspace used by active runs: {runs}. "
-                "Wait for them to finish, pass --no-sync (no_sync=true) if remote code is unchanged, "
-                "or pass an isolated --workspace <name> (workspace='<name>') / separate git worktree for modified code."
+                "Wait for them to finish, pass --no-sync if remote code is unchanged, "
+                "or pass an isolated --workspace <name> / separate git worktree for modified code."
             )
 
         remote_workdir = prep["workdir"]
@@ -470,15 +523,15 @@ def sync_workspace(
             "sync_manifest_sha256": manifest["manifest_sha256"],
             "untracked_bytes": manifest["untracked_bytes"],
             "max_untracked_mib": manifest["max_untracked_mib"],
-            "blocked_tracked": manifest["blocked_tracked"],
-            "excluded_tracked": manifest["excluded_tracked"],
-            "uninitialized_submodules": manifest["uninitialized_submodules"],
-            "active_runs_warning": prep.get("active_runs_warning", []),
         }
+        _assign_bounded_list(res, "uninitialized_submodules", manifest["uninitialized_submodules"])
+        _assign_bounded_list(res, "active_runs_warning", prep.get("active_runs_warning", []))
+        _assign_bounded_list(res, "blocked_tracked", manifest["blocked_tracked"])
+        _assign_bounded_list(res, "excluded_tracked", manifest["excluded_tracked"])
 
         if dry_run:
             upd, _ = parse_rsync_itemize(out)
-            res["would_update"] = upd
+            _assign_bounded_list(res, "would_update", upd)
             if prune_candidates:
                 would_prune = ssh_call(host, "reconcile_synced", {
                     "workdir": remote_workdir,
@@ -487,28 +540,38 @@ def sync_workspace(
                     "dry_run": True,
                 }, read_only_transport=True).get("pruned_ghost_files", [])
                 if would_prune:
-                    res["would_prune_ghost"] = sorted(would_prune)
+                    _assign_bounded_list(res, "would_prune_ghost", sorted(would_prune))
             return res
 
+        file_digests: dict[str, str] = manifest.get("_file_digests", {})
+        symlink_targets: dict[str, str] = manifest.get("_symlink_targets", {})
+        prev_synced_set = set(prep.get("prev_synced_files", []))
         uploaded_files: dict[str, str] = {}
         uploaded_symlinks: dict[str, str] = {}
         for code, path in iter_rsync_itemize(out):
-            if code[:2] in (">f", "<f"):
+            if code[:2] in (">f", "<f", ".f", "cf"):
                 try:
                     rel = rel_path(path, "transferred file")
-                    with workspace_file(repo_root, rel) as (directory, name):
-                        uploaded_files[rel] = file_snapshot(directory, name)["sha256"]
-                except (ValueError, FileNotFoundError, NotADirectoryError):
+                except ValueError:
                     continue
-            elif code[:2] in (">L", "<L", "cL"):
+                if rel in file_digests:
+                    uploaded_files[rel] = file_digests[rel]
+            elif code[:2] in (">L", "<L", ".L", "cL"):
                 try:
                     rel = rel_path(path, "transferred symlink")
-                    with workspace_file(repo_root, rel) as (directory, name):
-                        st_l = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                        if stat.S_ISLNK(st_l.st_mode):
-                            uploaded_symlinks[rel] = os.readlink(name, dir_fd=directory)
-                except (ValueError, FileNotFoundError, NotADirectoryError):
+                except ValueError:
                     continue
+                if rel in symlink_targets:
+                    uploaded_symlinks[rel] = symlink_targets[rel]
+        # Register any manifest entries absent from remote .remote-run-synced.json
+        # (for example after an interrupted prior sync where rsync already landed the bytes).
+        for rel in manifest["files"]:
+            if rel in prev_synced_set:
+                continue
+            if rel in file_digests and rel not in uploaded_files:
+                uploaded_files[rel] = file_digests[rel]
+            elif rel in symlink_targets and rel not in uploaded_symlinks:
+                uploaded_symlinks[rel] = symlink_targets[rel]
         rec = ssh_call(host, "reconcile_synced", {
             "workdir": remote_workdir,
             "uploaded_files": uploaded_files,
@@ -518,7 +581,7 @@ def sync_workspace(
             "sync_manifest_sha256": manifest["manifest_sha256"],
         }, **rpc)
         if rec.get("pruned_ghost_files"):
-            res["pruned_ghost_files"] = rec["pruned_ghost_files"]
+            _assign_bounded_list(res, "pruned_ghost_files", rec["pruned_ghost_files"])
         return res
 
 
@@ -530,6 +593,8 @@ _DARWIN_RENAME_EXCL = 0x00000004
 
 def _atomic_rename(src: Path, dst: Path, *, exchange: bool = False) -> bool:
     """Atomic non-replacing rename or in-place directory swap on Linux (renameat2) and macOS (renamex_np)."""
+    import ctypes
+
     s_b, d_b = os.fsencode(src), os.fsencode(dst)
     if sys.platform.startswith("linux"):
         try:
@@ -598,7 +663,7 @@ def pull_run_files(
 
     if run_id is None:
         if not shared_paths:
-            raise ValueError("pull without run_id requires at least one --shared-path (shared_paths)")
+            raise ValueError("pull without run_id requires at least one --shared-path")
         if artifacts or paths or max_file_mib is not None:
             raise ValueError("--artifact, --path, and --max-file-mib require a run_id")
         if not workspace or not workspace.get("project_id") or not workspace.get("shared_dir"):
@@ -628,12 +693,16 @@ def pull_run_files(
             contents = Path(stage) / "contents"
             contents.mkdir(mode=0o755)
             # Pull ONLY from the worker's pinned 0700 stage_dir (rsync never reopens live workspace/run paths).
+            staged_list_bytes = (
+                b"\0".join(os.fsencode(p) for p in staged_files) + b"\0"
+                if staged_files else b""
+            )
             if staged_files and stage_dir:
                 run_local([
                     "rsync", "-aR", "--no-links", *pargs, "--files-from=-", "--from0", "-e", ssh_cmd,
                     *rsync_path_flag(peer),
                     rsync_remote_spec(host["ssh"], stage_dir, peer), str(contents),
-                ], stdin="\0".join(staged_files), timeout=300)
+                ], stdin=staged_list_bytes, timeout=300)
 
             if dest.exists() or dest.is_symlink():
                 if not force:
@@ -656,7 +725,7 @@ def pull_run_files(
                     run_local([
                         "rsync", "-aIR", "--no-implied-dirs", "--files-from=-", "--from0",
                         f"{contents}/", f"{merged}/",
-                    ], stdin="\0".join(staged_files), timeout=120)
+                    ], stdin=staged_list_bytes, timeout=120)
                 if not _atomic_rename(merged, dest, exchange=True):
                     raise RuntimeError(
                         f"Filesystem does not support atomic directory exchange for --force pull into {dest}; "
@@ -680,6 +749,9 @@ def pull_run_files(
     clean_meta = {k: v for k, v in meta.items() if k not in ("stage_id", "stage_dir", "staged_files")}
     base_info = {"run_id": run_id} if run_id is not None else {"host": host["name"]}
     result = {**base_info, "destination": str(dest), **clean_meta}
+    for list_key in ("job_files", "workdir_files", "shared_files", "skipped_artifacts"):
+        if isinstance(result.get(list_key), list):
+            _assign_bounded_list(result, list_key, result[list_key])
     if meta.get("workdir_files"):
         result["workdir_destination"] = str(dest / "workspace")
     if meta.get("shared_files"):
@@ -894,7 +966,7 @@ def _run_push_rsync(
         )
     peer = prep.get("rsync")
     pargs = rsync_protect_args(peer)
-    ssh_cmd = shlex.join(build_ssh_argv(host, allow_control_create=False))
+    ssh_cmd = shlex.join(build_ssh_argv(host, control_mode="none"))
     opts = [
         "-t", "--executability", "--no-links", "--no-devices", "--no-specials",
         "--no-implied-dirs", "--timeout=120",
@@ -995,6 +1067,7 @@ def push_data(
             "workspace": ws_info,
             "dest": dest_rel,
             "files": remote_files,
+            "file_sizes": {item[1]: item[2] for item in local_items},
             "shared_dirs": sync_policy["shared"],
             "overwrite": overwrite,
             "dry_run": dry_run,
@@ -1009,7 +1082,7 @@ def push_data(
         if conflicts and not dry_run:
             preview = ", ".join(conflicts[:5]) + (f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else "")
             raise ValueError(
-                f"Destination already contains different file(s): {preview}. Pass --overwrite (overwrite=true) to replace."
+                f"Destination already contains different file(s): {preview}. Pass --overwrite to replace."
             )
 
         target_dir = prep["target_dir"]
@@ -1020,12 +1093,12 @@ def push_data(
             "target_dir": target_dir,
             "dest": dest_rel,
             "dry_run": dry_run,
-            "skipped_unchanged": skipped_unchanged,
-            "conflicts": conflicts,
             "active_runs_warning": prep.get("active_runs_warning", []),
         }
+        _assign_bounded_list(result, "skipped_unchanged", skipped_unchanged)
+        _assign_bounded_list(result, "conflicts", conflicts)
         if skipped_excluded:
-            result["skipped_excluded"] = skipped_excluded
+            _assign_bounded_list(result, "skipped_excluded", skipped_excluded)
         if dry_run:
             result["files_to_upload"] = len(to_upload)
             result["bytes_to_upload"] = total_upload_bytes

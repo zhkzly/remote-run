@@ -22,13 +22,26 @@ import threading
 import time
 import zlib
 
-from remote_run_local.core import CONTROL_REPLY, PROTOCOL_VERSION, parse_reply, private_directory, reply_line
+from remote_run_local.core import (
+    CONTROL_REPLY,
+    PROTOCOL_VERSION,
+    _has_other_pgid_members,
+    parse_reply,
+    pid_alive,
+    private_directory,
+    reply_line,
+    write_private_text,
+)
 
 CACHE_MISS_PREFIX = "__REMOTE_RUN_CACHE_MISS__:"
+_COLD_WORKER_CACHE: set[tuple[str, str, str]] = set()
+MAX_LOCAL_STDOUT_BYTES = 32 * 1024 * 1024
+MAX_LOCAL_STDERR_BYTES = 1024 * 1024
 
 SSH_BASE = [
     "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
-    "-o", "ConnectionAttempts=1", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+    "-o", "ConnectionAttempts=1", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+    "-o", "ClearAllForwardings=yes",
     "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
 ]
@@ -65,11 +78,8 @@ def _escaped_ctl_path(ctl_dir: Path) -> str | None:
 def build_ssh_argv(
     host: dict,
     *,
-    allow_control_create: bool | None = None,
     control_mode: str = "auto",
 ) -> list[str]:
-    if allow_control_create is not None:
-        control_mode = "auto" if allow_control_create else "none"
     if control_mode not in ("auto", "reuse", "none"):
         raise ValueError(f"Invalid control_mode: {control_mode!r}")
     argv = list(SSH_BASE)
@@ -109,6 +119,80 @@ def build_ssh_argv(
     return argv
 
 
+def _resolve_control_socket_path(host: dict, ctl_dir: Path, ctl_spec: str, target: str) -> Path | None:
+    """Resolve expanded ControlPath via `ssh -G`, returning Path only if strictly inside ctl_dir."""
+    probe_argv = [
+        "ssh", "-G", "-o", f"ControlPath={ctl_spec}",
+    ]
+    if host.get("port"):
+        probe_argv.extend(["-p", str(int(host["port"]))])
+    probe_argv.append(target)
+    try:
+        proc = subprocess.run(probe_argv, capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    sock_raw = ""
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("controlpath "):
+            sock_raw = line.split(" ", 1)[1].strip()
+            break
+    if not sock_raw or sock_raw == "none":
+        return None
+    sock_path = Path(os.path.expanduser(sock_raw))
+    try:
+        ctl_res = ctl_dir.resolve()
+        parent_res = sock_path.parent.resolve()
+        if parent_res != ctl_res or sock_path.name in ("", ".", ".."):
+            return None
+        return sock_path
+    except OSError:
+        return None
+
+
+def _unlink_stale_control_socket(host: dict, ctl_dir: Path, ctl_spec: str, target: str) -> bool:
+    """Resolve expanded ControlPath via `ssh -G` and unlink if it is a stale non-connectable socket inside ctl_dir."""
+    sock_path = _resolve_control_socket_path(host, ctl_dir, ctl_spec, target)
+    if sock_path is None:
+        return False
+    try:
+        st = sock_path.lstat()
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.geteuid():
+            return False
+        if _unix_socket_connectable(str(sock_path)):
+            return False
+        sock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def has_managed_control_socket(host: dict) -> bool:
+    """Return True if a managed ControlMaster socket file currently exists for this host."""
+    if host.get("ssh_mux", "managed") != "managed":
+        return False
+    if os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") == "0":
+        return False
+    target = host.get("ssh")
+    if not isinstance(target, str) or not target:
+        return False
+    ctl_dir = local_cache_dir("ssh")
+    if not _existing_private_ctl_dir(ctl_dir):
+        return False
+    ctl_spec = _escaped_ctl_path(ctl_dir)
+    if ctl_spec is None:
+        return False
+    sock_path = _resolve_control_socket_path(host, ctl_dir, ctl_spec, target)
+    if sock_path is None:
+        return False
+    try:
+        st = sock_path.lstat()
+        return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
 def evict_ssh_control(host: dict) -> bool:
     """Best-effort eviction of a potentially stale SSH ControlMaster socket for this host."""
     if host.get("ssh_mux", "managed") != "managed":
@@ -133,9 +217,11 @@ def evict_ssh_control(host: dict) -> bool:
     argv.extend(["-O", "exit", target])
     try:
         proc = subprocess.run(argv, capture_output=True, timeout=2, check=False)
-        return proc.returncode == 0
+        if proc.returncode == 0:
+            return True
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        pass
+    return _unlink_stale_control_socket(host, ctl_dir, ctl_spec, target)
 
 
 def _unix_socket_connectable(sock_path: str) -> bool:
@@ -179,88 +265,130 @@ def run_local(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     stdin: str | bytes | None = None,
-    timeout: float = 30,
+    timeout: float | None = 30,
     trim: bool = True,
     lease=None,
 ) -> str:
-    text_mode = not isinstance(stdin, bytes)
-    if lease is None:
-        with subprocess.Popen(
-            argv, cwd=cwd, env=env, text=text_mode,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-        ) as proc:
-            try:
-                out, errors = proc.communicate(input=stdin, timeout=timeout)
-            except BrokenPipeError:
-                out, errors = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            with suppress(OSError):
-                                pipe.close()
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=2)
-                raise
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            with suppress(OSError):
-                                pipe.close()
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=2)
-            completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
+    stdin_bytes: bytes | None
+    if stdin is None:
+        stdin_bytes = None
+    elif isinstance(stdin, (bytes, bytearray)):
+        stdin_bytes = bytes(stdin)
     else:
+        stdin_bytes = stdin.encode("utf-8")
+
+    if lease is not None:
         lease()
-        deadline = None if timeout is None else (time.monotonic() + timeout)
-        with subprocess.Popen(
-            argv, cwd=cwd, env=env, text=text_mode,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-        ) as proc:
-            try:
-                while True:
-                    lease()
-                    step_timeout = 0.2
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise subprocess.TimeoutExpired(argv, timeout)
-                        step_timeout = min(remaining, 0.2)
-                    try:
-                        out, errors = proc.communicate(input=stdin, timeout=step_timeout)
-                        break
-                    except BrokenPipeError:
-                        stdin = None
-                        rem = None if deadline is None else max(0.1, deadline - time.monotonic())
-                        out, errors = proc.communicate(timeout=rem)
-                        break
-                    except subprocess.TimeoutExpired:
-                        stdin = None
+    deadline = None if timeout is None else (time.monotonic() + float(timeout))
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        bufsize=0,
+    )
+    writer: threading.Thread | None = None
+    if stdin_bytes is not None:
+        stdin_fd = proc.stdin.fileno() if proc.stdin is not None else None
+        writer = threading.Thread(
+            target=_write_stdin_and_close, args=(proc, stdin_bytes, stdin_fd), daemon=True,
+        )
+        writer.start()
+
+    selector = selectors.DefaultSelector()
+    assert proc.stdout is not None and proc.stderr is not None
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    open_streams = {"stdout": True, "stderr": True}
+    out_buf = bytearray()
+    err_collector = _BoundedStream(MAX_LOCAL_STDERR_BYTES)
+    timed_out = False
+    stdout_overflow = False
+
+    def on_stdout_chunk(chunk: bytes) -> bool:
+        nonlocal stdout_overflow
+        out_buf.extend(chunk)
+        if len(out_buf) > MAX_LOCAL_STDOUT_BYTES:
+            stdout_overflow = True
+            return True
+        return False
+
+    try:
+        while open_streams["stdout"] or open_streams["stderr"]:
+            if lease is not None:
                 lease()
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            with suppress(OSError):
-                                pipe.close()
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=2)
-            completed = subprocess.CompletedProcess(argv, proc.returncode, out, errors)
-    if completed.returncode:
-        err_s = completed.stderr if isinstance(completed.stderr, str) else completed.stderr.decode(errors="replace")
-        out_s = completed.stdout if isinstance(completed.stdout, str) else completed.stdout.decode(errors="replace")
-        detail = err_s.strip() or out_s.strip()
-        hint = _ssh_auth_hint(argv, completed.returncode, detail)
-        raise RuntimeError(f"{argv[0]} exited {completed.returncode}: {detail[-1500:]}{hint}")
-    out_text = completed.stdout if isinstance(completed.stdout, str) else completed.stdout.decode(errors="replace")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                wait_s = min(0.2 if lease is not None else 0.5, remaining)
+            else:
+                wait_s = 0.2 if lease is not None else 0.5
+            for key, _mask in selector.select(wait_s):
+                stream = key.fileobj
+                tag = key.data
+                eof = _drain_fd(
+                    stream.fileno(),
+                    on_stdout_chunk if tag == "stdout" else err_collector.feed,
+                )
+                if stdout_overflow:
+                    break
+                if eof:
+                    with suppress(Exception):
+                        selector.unregister(stream)
+                    open_streams[tag] = False
+            if stdout_overflow:
+                break
+
+        if not timed_out and not stdout_overflow:
+            while proc.poll() is None:
+                if lease is not None:
+                    lease()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    step = min(0.2, remaining) if lease is not None else remaining
+                else:
+                    step = 0.2 if lease is not None else 0.5
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=step)
+            if not timed_out and lease is not None:
+                lease()
+    finally:
+        with suppress(Exception):
+            selector.close()
+        if timed_out or stdout_overflow or proc.returncode is None:
+            _terminate_process_group(proc)
+        if writer is not None:
+            writer.join(timeout=1.0)
+            if not writer.is_alive() and proc.stdin is not None:
+                with suppress(BrokenPipeError, OSError, ValueError):
+                    proc.stdin.close()
+        for stream in (proc.stdout, proc.stderr):
+            with suppress(OSError):
+                if stream is not None:
+                    stream.close()
+
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    if stdout_overflow:
+        raise RuntimeError(f"{argv[0]} stdout exceeded {MAX_LOCAL_STDOUT_BYTES} byte limit")
+
+    out_text = bytes(out_buf).decode("utf-8", errors="replace")
+    if proc.returncode:
+        err_b, _, _ = err_collector.render()
+        err_s = err_b.decode("utf-8", errors="replace")
+        detail = err_s.strip() or out_text.strip()
+        hint = _ssh_auth_hint(argv, proc.returncode, detail)
+        raise RuntimeError(f"{argv[0]} exited {proc.returncode}: {detail[-1500:]}{hint}")
     return out_text.strip() if trim else out_text
 
 
@@ -365,21 +493,43 @@ class _BoundedStream:
 
 
 def _terminate_process_group(proc: subprocess.Popen, *, grace: float = 0.25) -> None:
-    """Kill the local SSH client process group only while the child is unreaped.
+    """Kill the local child process group (leader + descendants) before reaping the leader PID.
 
-    This targets the local ``ssh`` process group (and any local proxy children); it does
-    not reach remote process groups. Once ``proc.poll()`` reports exit the PID has been
-    reaped and may be recycled, so signals are never sent after that point.
+    Uses waitid(WNOWAIT) when available so the leader PID stays pinned until every
+    process-group member exits, preventing both PID recycling and leaked descendants.
     """
-    if proc.poll() is None:
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        deadline = time.monotonic() + grace
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-    if proc.poll() is None:
+    if proc.returncode is not None:
+        return
+    has_waitid = hasattr(os, "waitid") and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT") and hasattr(os, "WNOHANG")
+    has_proc = os.path.isdir("/proc")
+
+    def group_still_active() -> bool:
+        if has_waitid:
+            try:
+                res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                leader_exited = res is not None
+            except ChildProcessError:
+                leader_exited = True
+            except InterruptedError:
+                return True
+            if not leader_exited:
+                return True
+            return _has_other_pgid_members(proc.pid, proc.pid) if has_proc else pid_alive(proc.pid)
+        if has_proc:
+            return _has_other_pgid_members(proc.pid, -1)
+        return proc.poll() is None or pid_alive(proc.pid)
+
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while group_still_active() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if group_still_active():
         with suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 0.5
+        while group_still_active() and time.monotonic() < kill_deadline:
+            time.sleep(0.02)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1.0)
 
@@ -458,13 +608,12 @@ def _cleanup_stream_proc(
     open_streams: dict[str, bool],
     timed_out: bool,
     stopped_early: bool,
-    lease_error: BaseException | None,
     err_collector: _BoundedStream,
     writer: threading.Thread,
 ) -> None:
     with suppress(Exception):
         selector.close()
-    if timed_out or lease_error is not None:
+    if timed_out:
         _terminate_process_group(proc)
     elif stopped_early:
         if proc.poll() is None:
@@ -510,11 +659,10 @@ def _stream_result(
     started: float,
     timed_out: bool,
     stopped_early: bool,
-    lease_error: BaseException | None,
 ) -> dict:
     stdout_b, stdout_omitted, stdout_truncated = out_collector.render()
     stderr_b, stderr_omitted, stderr_truncated = err_collector.render()
-    result = {
+    return {
         "argv": argv,
         "returncode": proc.returncode,
         "stdout": stdout_b,
@@ -529,9 +677,6 @@ def _stream_result(
         "stopped_early": stopped_early,
         "duration_sec": round(time.monotonic() - started, 4),
     }
-    if lease_error is not None:
-        result["lease_error"] = lease_error
-    return result
 
 
 def _flush_parser_output(on_stdout, out_collector: _BoundedStream) -> None:
@@ -553,7 +698,6 @@ def ssh_run_stream(
     timeout_sec: float = 60.0,
     max_output_bytes: int = 32768,
     on_stdout=None,
-    lease=None,
     control_mode: str = "auto",
 ) -> dict:
     """Bounded raw-SSH streaming runner that never raises on non-zero remote exit.
@@ -564,12 +708,12 @@ def ssh_run_stream(
     stderr continues to drain for a short grace period (bounded by
     ``min(0.15, remaining_deadline)``) while waiting for natural ``ssh`` exit. Only
     if the local ``ssh`` client is still alive after that grace (for example a
-    background ``sleep 30 &`` holding pipes open), or on timeout/lease error, is
-    the local SSH client process group terminated. Timeout guarantees only a hard
-    local wall-clock deadline and termination of the local SSH client group:
-    channel close gives a best-effort remote SIGHUP, and detached/nohup remote
-    processes may survive. Use managed ``remote-run exec --timeout`` when enforced
-    remote PGID cleanup is required.
+    background ``sleep 30 &`` holding pipes open), or on timeout, is the local SSH
+    client process group terminated. Timeout guarantees only a hard local
+    wall-clock deadline and termination of the local SSH client group: channel
+    close gives a best-effort remote SIGHUP, and detached/nohup remote processes
+    may survive. Use managed ``remote-run exec --timeout`` when enforced remote
+    PGID cleanup is required.
 
     The writer thread has sole ownership of ``proc.stdin`` (including closing it);
     the main thread reaps the child before joining the writer so a blocked write
@@ -604,7 +748,6 @@ def ssh_run_stream(
     timed_out = False
     stopped_early = False
     grace_deadline: float | None = None
-    lease_error: BaseException | None = None
 
     def on_stdout_chunk(chunk: bytes) -> bool:
         nonlocal stopped_early, grace_deadline
@@ -618,12 +761,6 @@ def ssh_run_stream(
 
     try:
         while True:
-            if lease is not None:
-                try:
-                    lease()
-                except BaseException as exc:  # noqa: BLE001 - cleanup must still run
-                    lease_error = exc
-                    break
             now = time.monotonic()
             effective_deadline = deadline
             if stopped_early and grace_deadline is not None:
@@ -646,7 +783,7 @@ def ssh_run_stream(
                     open_streams[tag] = False
             if not open_streams["stdout"] and not open_streams["stderr"]:
                 break
-        if not timed_out and not stopped_early and lease_error is None:
+        if not timed_out and not stopped_early:
             remaining = max(0.0, deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
@@ -659,7 +796,6 @@ def ssh_run_stream(
             open_streams=open_streams,
             timed_out=timed_out,
             stopped_early=stopped_early,
-            lease_error=lease_error,
             err_collector=err_collector,
             writer=writer,
         )
@@ -673,25 +809,100 @@ def ssh_run_stream(
         started=started,
         timed_out=timed_out,
         stopped_early=stopped_early,
-        lease_error=lease_error,
     )
 
 
-@functools.lru_cache(maxsize=1)
-def worker_source() -> str:
-    """Assemble one self-contained stdlib-only remote worker source stream in memory."""
-    pkg_dir = Path(__file__).resolve().parent
-    mods: dict[str, str] = {
-        "remote_run_local": "",
-        "remote_run_local.core": (pkg_dir / "core.py").read_text(encoding="utf-8"),
-        "remote_run_local.worker": (pkg_dir / "worker" / "__init__.py").read_text(encoding="utf-8"),
-    }
+def _worker_bundle_cache_dir() -> Path:
+    raw = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(raw).resolve() if (raw and os.path.isabs(raw)) else (Path.home().resolve() / ".cache")
+    return base / "remote-run" / "worker-bundle"
+
+
+def _worker_source_files(pkg_dir: Path) -> list[tuple[str, Path]]:
+    files: list[tuple[str, Path]] = [
+        ("remote_run_local.core", pkg_dir / "core.py"),
+        ("remote_run_local.worker", pkg_dir / "worker" / "__init__.py"),
+    ]
     for module_path in sorted((pkg_dir / "worker").glob("*.py")):
         if module_path.name == "__init__.py":
             continue
-        mods[f"remote_run_local.worker.{module_path.stem}"] = module_path.read_text(encoding="utf-8")
+        files.append((f"remote_run_local.worker.{module_path.stem}", module_path))
+    return files
+
+
+def _worker_bundle_fingerprint(files: list[tuple[str, Path]]) -> str:
+    parts: list[str] = ["v1"]
+    for mod_name, path in files:
+        st = path.stat()
+        parts.append(f"{mod_name}:{st.st_mtime_ns}:{st.st_size}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _read_local_worker_cache(fingerprint: str) -> tuple[str, str] | None:
+    cache_dir = _worker_bundle_cache_dir()
+    if not _existing_private_ctl_dir(cache_dir):
+        return None
+    cache_file = cache_dir / f"bundle-{fingerprint}.cache"
+    try:
+        fd = os.open(cache_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o022
+                or st.st_nlink != 1
+            ):
+                return None
+            header = fh.readline().rstrip("\n")
+            if len(header) != 64 or not all(ch in "0123456789abcdef" for ch in header):
+                return None
+            src = fh.read()
+        if hashlib.sha256(src.encode("utf-8")).hexdigest() != header:
+            return None
+        return src, header
+    except (OSError, UnicodeError):
+        return None
+
+
+def _write_local_worker_cache(fingerprint: str, source: str, digest: str) -> None:
+    with suppress(OSError, ValueError):
+        cache_dir = _worker_bundle_cache_dir()
+        if not cache_dir.parent.is_dir():
+            return
+        private_directory(cache_dir)
+        target = cache_dir / f"bundle-{fingerprint}.cache"
+        write_private_text(target, f"{digest}\n{source}")
+        entries: list[tuple[float, Path]] = []
+        for item in cache_dir.iterdir():
+            if item.name.startswith("bundle-") and item.name.endswith(".cache") and not item.is_symlink() and item.is_file():
+                with suppress(OSError):
+                    entries.append((item.stat().st_mtime, item))
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        for _, old_path in entries[2:]:
+            with suppress(OSError):
+                old_path.unlink(missing_ok=True)
+
+
+@functools.lru_cache(maxsize=1)
+def _worker_bundle_pair() -> tuple[str, str]:
+    """Assemble (source, sha256) for the self-contained stdlib-only remote worker bundle."""
+    pkg_dir = Path(__file__).resolve().parent
+    files = _worker_source_files(pkg_dir)
+    fingerprint = ""
+    with suppress(OSError):
+        fingerprint = _worker_bundle_fingerprint(files)
+        cached = _read_local_worker_cache(fingerprint)
+        if cached is not None:
+            return cached
+    mods: dict[str, str] = {"remote_run_local": ""}
+    for mod_name, module_path in files:
+        mods[mod_name] = module_path.read_text(encoding="utf-8")
     blob = json.dumps(mods, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    packed = base64.b64encode(zlib.compress(blob.encode("utf-8"), 6)).decode("ascii")
+    packed = base64.b64encode(zlib.compress(blob.encode("utf-8"), 3)).decode("ascii")
     loader = f"""import base64, importlib.abc, importlib.util, json, sys, types, zlib
 _MODS = json.loads(zlib.decompress(base64.b64decode({json.dumps(packed, ensure_ascii=True)})).decode("utf-8"))
 _PKGS = {{"remote_run_local", "remote_run_local.worker"}}
@@ -720,12 +931,19 @@ if "PAYLOAD" in globals():
 elif __name__ == "__main__":
     _ctrl.run_cli(sys.argv[1:])
 """
-    return loader
+    digest = hashlib.sha256(loader.encode("utf-8")).hexdigest()
+    if fingerprint:
+        _write_local_worker_cache(fingerprint, loader, digest)
+    return loader, digest
 
 
-@functools.lru_cache(maxsize=1)
+def worker_source() -> str:
+    """Assemble one self-contained stdlib-only remote worker source stream in memory."""
+    return _worker_bundle_pair()[0]
+
+
 def worker_digest() -> str:
-    return hashlib.sha256(worker_source().encode("utf-8")).hexdigest()
+    return _worker_bundle_pair()[1]
 
 
 _CACHE_BOOT_B64 = base64.b64encode(
@@ -762,7 +980,6 @@ def control_command(
     action: str,
     data: dict,
     *,
-    allow_control_create: bool | None = None,
     control_mode: str = "auto",
     include_script: bool = True,
     populate_cache: bool = False,
@@ -796,20 +1013,24 @@ def control_command(
         boot = f'import base64;exec(base64.b64decode("{_CACHE_BOOT_B64}").decode())'
     # Use isolated Python (-I -B) on remote host so remote user site/PYTHONPATH cannot hijack bootstrap.
     cmd = shlex.join(["python3", "-I", "-B", "-c", boot])
-    ssh_argv = build_ssh_argv(host, allow_control_create=allow_control_create, control_mode=control_mode)
+    ssh_argv = build_ssh_argv(host, control_mode=control_mode)
     return [*ssh_argv, host["ssh"], cmd], json.dumps(payload, allow_nan=False) + "\n"
+
+
+def _ssh_timeout_error(host: dict, action: str, timeout: float) -> TimeoutError:
+    target = host.get("ssh", "")
+    hname = host.get("name", target)
+    port_s = f":{host['port']}" if host.get("port") else ""
+    return TimeoutError(
+        f"ssh to {hname!r} ({target}{port_s}) timed out after {timeout:g}s (action={action})"
+    )
 
 
 def _run_ssh_command(host: dict, action: str, argv: list[str], payload: str, timeout: float, lease) -> str:
     try:
         return run_local(argv, stdin=payload, timeout=timeout, lease=lease)
     except subprocess.TimeoutExpired as exc:
-        target = host.get("ssh", "")
-        hname = host.get("name", target)
-        port_s = f":{host['port']}" if host.get("port") else ""
-        raise TimeoutError(
-            f"ssh to {hname!r} ({target}{port_s}) timed out after {timeout:g}s (action={action})"
-        ) from exc
+        raise _ssh_timeout_error(host, action, timeout) from exc
 
 
 def ssh_call(
@@ -825,28 +1046,55 @@ def ssh_call(
     ctl_mode = control_mode if control_mode is not None else ("reuse" if read_only_transport else "auto")
     cache_enabled = os.environ.get("REMOTE_RUN_WORKER_CACHE", "1") != "0"
     use_cache = cache_enabled and action != "probe_init" and bool(host.get("root"))
-    if use_cache:
+    cache_key = (str(host.get("ssh", "")), str(host.get("root", "")), worker_digest()) if use_cache else None
+    deadline = None if timeout is None else (time.monotonic() + float(timeout))
+    skip_cold_ro = bool(use_cache and read_only_transport and cache_key in _COLD_WORKER_CACHE)
+    if use_cache and not skip_cold_ro:
         argv, payload = control_command(host, action, data, control_mode=ctl_mode, include_script=False)
         raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
         miss_line = f"{CACHE_MISS_PREFIX}{worker_digest()}"
         lines = raw.splitlines()
         if not any(line.startswith(CONTROL_REPLY) for line in lines) and any(line.strip() == miss_line for line in lines):
+            if read_only_transport and cache_key is not None:
+                _COLD_WORKER_CACHE.add(cache_key)
+            fallback_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _ssh_timeout_error(host, action, timeout)
+                fallback_timeout = remaining
             argv, payload = control_command(
                 host, action, data,
                 control_mode=ctl_mode,
                 include_script=True,
                 populate_cache=not read_only_transport,
             )
-            raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
+            raw = _run_ssh_command(host, action, argv, payload, fallback_timeout, lease)
+            if not read_only_transport and cache_key is not None:
+                _COLD_WORKER_CACHE.discard(cache_key)
     else:
+        populate = cache_enabled and action != "probe_init" and not read_only_transport
         argv, payload = control_command(
             host, action, data,
             control_mode=ctl_mode,
             include_script=True,
-            populate_cache=cache_enabled and action != "probe_init" and not read_only_transport,
+            populate_cache=populate,
         )
         raw = _run_ssh_command(host, action, argv, payload, timeout, lease)
+        if populate and cache_key is not None:
+            _COLD_WORKER_CACHE.discard(cache_key)
     return parse_reply(raw)
+
+
+def _close_lease_process(process: subprocess.Popen) -> None:
+    if process.stdin is not None:
+        with suppress(BrokenPipeError, OSError):
+            process.stdin.close()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 @contextmanager
@@ -861,48 +1109,61 @@ def workspace_lease(
     if lease_target != "workspace":
         data["lease_target"] = lease_target
         data["project_id"] = project_id
-    argv, payload = control_command(host, "workspace_lease", data)
-    with tempfile.TemporaryFile() as stderr, subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-    ) as process:
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            with suppress(BrokenPipeError):
-                process.stdin.write(payload.encode("utf-8"))
-                process.stdin.flush()
-            pending = b""
-            deadline = time.monotonic() + 60
-            expected = reply_line({"locked": True}).encode("utf-8")
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                    raise ValueError(f"Timed out waiting for remote workspace lock: {workdir}")
-                data = os.read(process.stdout.fileno(), 8192)
-                if not data:
-                    stderr.seek(0, os.SEEK_END)
-                    stderr.seek(max(0, stderr.tell() - 1500))
-                    detail = stderr.read().decode(errors="replace").strip()
-                    rc = process.poll()
-                    hint = _ssh_auth_hint(argv, rc if rc is not None else 255, detail)
-                    raise ValueError(f"Could not lock remote workspace: {detail}{hint}")
-                pending += data
-                if len(pending) > 1024 * 1024:
-                    raise ValueError("Unexpected output while locking remote workspace")
-                lines = pending.split(b"\n")
-                pending = lines.pop()
-                if any(line == expected for line in lines):
-                    def verify_lease() -> None:
-                        if process.poll() is not None:
-                            raise RuntimeError(f"Remote workspace lock connection lost: {workdir}")
+    cache_enabled = os.environ.get("REMOTE_RUN_WORKER_CACHE", "1") != "0" and bool(host.get("root"))
+    attempts = ((False, False), (True, True)) if cache_enabled else ((True, False),)
+    expected = reply_line({"locked": True}).encode("utf-8")
+    miss_line = (f"{CACHE_MISS_PREFIX}{worker_digest()}").encode("utf-8")
+    deadline = time.monotonic() + 60.0
 
-                    yield verify_lease
-                    return
-        finally:
-            if process.stdin is not None:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
+    for include_script, populate_cache in attempts:
+        argv, payload = control_command(
+            host, "workspace_lease", data,
+            include_script=include_script,
+            populate_cache=populate_cache,
+        )
+        cache_missed = False
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+        ) as process:
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                assert process.stdin is not None and process.stdout is not None
+                with suppress(BrokenPipeError):
+                    process.stdin.write(payload.encode("utf-8"))
+                    process.stdin.flush()
+                pending = b""
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                        raise ValueError(f"Timed out waiting for remote workspace lock: {workdir}")
+                    chunk = os.read(process.stdout.fileno(), 8192)
+                    if not chunk:
+                        if not include_script and any(line.strip() == miss_line for line in pending.splitlines()):
+                            cache_missed = True
+                            break
+                        stderr.seek(0, os.SEEK_END)
+                        stderr.seek(max(0, stderr.tell() - 1500))
+                        detail = stderr.read().decode(errors="replace").strip()
+                        rc = process.poll()
+                        hint = _ssh_auth_hint(argv, rc if rc is not None else 255, detail)
+                        raise ValueError(f"Could not lock remote workspace: {detail}{hint}")
+                    pending += chunk
+                    if len(pending) > 1024 * 1024:
+                        raise ValueError("Unexpected output while locking remote workspace")
+                    lines = pending.split(b"\n")
+                    pending = lines.pop()
+                    if any(line == expected for line in lines):
+                        if populate_cache:
+                            _COLD_WORKER_CACHE.discard((str(host.get("ssh", "")), str(host.get("root", "")), worker_digest()))
+                        def verify_lease() -> None:
+                            if process.poll() is not None:
+                                raise RuntimeError(f"Remote workspace lock connection lost: {workdir}")
+
+                        yield verify_lease
+                        return
+                    if not include_script and any(line.strip() == miss_line for line in lines):
+                        cache_missed = True
+                        break
+            finally:
+                _close_lease_process(process)
+        if not cache_missed:
+            return

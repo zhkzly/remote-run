@@ -5,13 +5,8 @@ import base64
 import re
 import time
 
+from remote_run_local import transport
 from remote_run_local.shell.protocol import _decode_stderr, _decode_stdout
-
-
-def _ssh_stream(*args, **kwargs):
-    """Resolve ssh_run_stream through the shell package so both shell.* and transport.* patches work."""
-    import remote_run_local.shell as _shell_pkg
-    return _shell_pkg.ssh_run_stream(*args, **kwargs)
 
 
 def _ps_encoded(script: str) -> str:
@@ -55,20 +50,23 @@ def _registry_default_shell(text: str) -> str | None:
 
 
 def _windows_probe_specs() -> list[tuple[str, str]]:
-    ps_b64 = _ps_encoded("$PSVersionTable.PSVersion.ToString()")
+    win_ps_script = "if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') { 'WIN:' + $PSVersionTable.PSVersion.ToString() } else { 'NONWIN' }"
+    ps_b64 = _ps_encoded(win_ps_script)
+    pwsh_b64 = _ps_encoded("if ($IsWindows) { 'WIN:' + $PSVersionTable.PSVersion.ToString() } else { 'NONWIN' }")
     return [
         ("default_os_env", "echo %OS%"),
         ("os_env", "cmd /c echo %OS%"),
         ("ver", "cmd /c ver"),
         ("default_shell_reg", r"reg query HKLM\SOFTWARE\OpenSSH /v DefaultShell"),
         ("powershell", f"powershell -NoProfile -NonInteractive -EncodedCommand {ps_b64}"),
-        ("pwsh", f"pwsh -NoProfile -NonInteractive -EncodedCommand {ps_b64}"),
+        ("pwsh", f"pwsh -NoProfile -NonInteractive -EncodedCommand {pwsh_b64}"),
     ]
 
 
 def _probe_windows(host_cfg: dict, timeout: float) -> dict:
     deadline = time.monotonic() + float(timeout)
     outputs: dict[str, str] = {}
+    stdouts: dict[str, str] = {}
     rcs: dict[str, int | None] = {}
     timed_out = False
     for key, command in _windows_probe_specs():
@@ -77,7 +75,7 @@ def _probe_windows(host_cfg: dict, timeout: float) -> dict:
             timed_out = True
             break
         try:
-            res = _ssh_stream(
+            res = transport.ssh_run_stream(
                 host_cfg,
                 command,
                 timeout_sec=remaining,
@@ -87,19 +85,40 @@ def _probe_windows(host_cfg: dict, timeout: float) -> dict:
         except OSError:
             timed_out = timed_out or (deadline - time.monotonic() <= 0)
             break
-        rcs[key] = res.get("returncode")
-        outputs[key] = (_decode_stdout(res) + "\n" + _decode_stderr(res)).strip()
+        rc = res.get("returncode")
+        rcs[key] = rc
+        out_s = _decode_stdout(res).strip()
+        stdouts[key] = out_s
+        outputs[key] = (out_s + "\n" + _decode_stderr(res)).strip()
         if res.get("timed_out"):
             timed_out = True
             break
-    default_os_env = outputs.get("default_os_env", "")
-    os_env = outputs.get("os_env", "")
-    ver = outputs.get("ver", "")
+        if rc == 255:
+            break
+    default_os_env = stdouts.get("default_os_env", "")
+    os_env = stdouts.get("os_env", "")
+    ver = stdouts.get("ver", "")
     reg_out = outputs.get("default_shell_reg", "")
     ps_rc = rcs.get("powershell")
     pwsh_rc = rcs.get("pwsh")
-    ps_ver = _extract_version(outputs.get("powershell", "")) if (ps_rc is None or ps_rc == 0) else None
-    pwsh_ver = _extract_version(outputs.get("pwsh", "")) if (pwsh_rc is None or pwsh_rc == 0) else None
+    ps_raw = stdouts.get("powershell", "")
+    ps_confirmed_windows = False
+    ps_ver: str | None = None
+    if ps_rc == 0 and "NONWIN" not in ps_raw:
+        if ps_raw.startswith("WIN:"):
+            ps_confirmed_windows = True
+            ps_ver = _extract_version(ps_raw[4:])
+        else:
+            ps_ver = _extract_version(ps_raw)
+    pwsh_raw = stdouts.get("pwsh", "")
+    pwsh_confirmed_windows = False
+    pwsh_ver: str | None = None
+    if pwsh_rc == 0 and "NONWIN" not in pwsh_raw:
+        if pwsh_raw.startswith("WIN:"):
+            pwsh_confirmed_windows = True
+            pwsh_ver = _extract_version(pwsh_raw[4:])
+        else:
+            pwsh_ver = _extract_version(pwsh_raw)
     registry_hint = _registry_default_shell(reg_out)
     if registry_hint:
         hint = registry_hint
@@ -108,13 +127,16 @@ def _probe_windows(host_cfg: dict, timeout: float) -> dict:
     else:
         hint = "unknown"
     windows_marker = (
-        "windows_nt" in os_env.lower()
-        or "windows_nt" in default_os_env.lower()
-        or "microsoft windows" in ver.lower()
-        or bool(ps_ver)
-        or bool(pwsh_ver)
+        (rcs.get("os_env") == 0 and "windows_nt" in os_env.lower())
+        or (rcs.get("default_os_env") == 0 and "windows_nt" in default_os_env.lower())
+        or (rcs.get("ver") == 0 and "microsoft windows" in ver.lower())
+        or (ps_confirmed_windows and bool(ps_ver))
+        or (pwsh_confirmed_windows and bool(pwsh_ver))
     )
     platform = "windows" if windows_marker else "unknown"
+    if not windows_marker:
+        ps_ver = None
+        pwsh_ver = None
     available_shells = {
         "powershell_version": ps_ver,
         "pwsh_version": pwsh_ver,
@@ -165,7 +187,7 @@ def windows_capabilities(win: dict) -> dict:
         shell_ready=False,
         managed_ready=False,
         worker_ok=False,
-        missing_managed_tools=["bash", "tmux", "rsync", "python3>=3.11"],
+        missing_managed_tools=["bash", "tmux", "rsync", "python3>=3.8"],
         python_version="",
         resources={},
         root_state="unknown",

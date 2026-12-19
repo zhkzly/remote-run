@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -111,7 +112,7 @@ def _stop_proc(proc: subprocess.Popen) -> None:
     proc.wait(timeout=5)
 
 
-def _live_scan_fixture(base: Path) -> types.SimpleNamespace:
+def _live_scan_fixture(base: Path, *, child_pgid: int, child_identity) -> types.SimpleNamespace:
     root = base / "rr-v2"
     rw.ensure_root_owned(root)
     runs = root / "runs"
@@ -143,7 +144,7 @@ def _live_scan_fixture(base: Path) -> types.SimpleNamespace:
         "host": "box", "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-B"], "gpus": [1], "shell": "SECRET_SHELL",
     }, state={
         "run_id": "run-dead-worker", "status": "running", "held_gpu_locks": ["gpu-B"],
-        "worker_pid": 999999999, "child_pgid": os.getpgrp(), "started_at": now_dt.isoformat(),
+        "worker_pid": 999999999, "child_pgid": child_pgid, "child_identity": child_identity, "started_at": now_dt.isoformat(),
     }, marker=False)
     no_held_locks = _seed_worker_run(root, "run-no-held-locks", {
         "host": "box", "locks_dir": str(locks_a), "gpu_lock_keys": ["gpu-C"], "gpus": [2], "project_id": "p-noheld1234",
@@ -803,79 +804,86 @@ class RemoteWorkerTests(unittest.TestCase):
     def test_live_scan_holders_grace_truncation_privacy_and_wait(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            fx = _live_scan_fixture(base)
-            orig_read_json, read_paths = rw.read_json, []
+            live_child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                fx = _live_scan_fixture(base, child_pgid=live_child.pid, child_identity=rw.process_identity(live_child.pid))
+                orig_read_json, read_paths = rw.read_json, []
 
-            def spy_read_json(path: Path):
-                read_paths.append(path)
-                return orig_read_json(path)
+                def spy_read_json(path: Path):
+                    read_paths.append(path)
+                    return orig_read_json(path)
 
-            with mock.patch.object(runs_mod, "read_json", side_effect=spy_read_json):
-                self.assertEqual(rw.queue_holder_runs(fx.root, fx.waiter_a, {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A"]}), ["run-holder-ab"])
-                self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-b", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-B"]}), [])
-                self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-ab", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A", "gpu-B"]}, state={"held_gpu_locks": ["gpu-A"], "waiting_for_lock": True}), [])
-                self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-c", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-C"]}), [])
-                st_a = rw.state_of(fx.waiter_a, fx.root, fx.trusted)
-            self.assertNotIn(fx.term_run / "request.json", read_paths)
-            self.assertEqual((st_a["blocked_by_runs"], st_a["blocked_by_details"][0]["project_label"], st_a["blocked_by_details"][0]["git_branch"]), (["run-holder-ab"], "holder-proj", "main"))
-            self.assertTrue(isinstance(st_a["queued_sec"], float) and st_a["queued_sec"] >= 10.0)
-            st_a_dump = json.dumps(st_a)
-            for secret in ("SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
-                self.assertNotIn(secret, st_a_dump)
+                with mock.patch.object(runs_mod, "read_json", side_effect=spy_read_json):
+                    self.assertEqual(rw.queue_holder_runs(fx.root, fx.waiter_a, {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A"]}), ["run-holder-ab"])
+                    self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-b", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-B"]}), [])
+                    self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-ab", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A", "gpu-B"]}, state={"held_gpu_locks": ["gpu-A"], "waiting_for_lock": True}), [])
+                    self.assertEqual(rw.queue_holder_runs(fx.root, fx.runs / "run-waiter-c", {"locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-C"]}), [])
+                    st_a = rw.state_of(fx.waiter_a, fx.root, fx.trusted)
+                self.assertNotIn(fx.term_run / "request.json", read_paths)
+                self.assertEqual((st_a["blocked_by_runs"], st_a["blocked_by_details"][0]["project_label"], st_a["blocked_by_details"][0]["git_branch"]), (["run-holder-ab"], "holder-proj", "main"))
+                self.assertTrue(isinstance(st_a["queued_sec"], float) and st_a["queued_sec"] >= 10.0)
+                st_a_dump = json.dumps(st_a)
+                for secret in ("SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
+                    self.assertNotIn(secret, st_a_dump)
 
-            # Startup grace, future timestamp, .pending-* ignored, starting_by_lock within 15s grace.
-            grace_future = _seed_worker_run(fx.root, "run-grace-future", {"host": "box", "workdir": str(fx.root / "adhoc")}, state={"run_id": "run-grace-future", "status": "queued", "waiting_for_lock": False, "submitted_at": (fx.now_dt + timedelta(days=1)).isoformat()}, marker=False)
-            pending_dir = _seed_worker_run(fx.root, ".pending-staging", None, state={"run_id": ".pending-staging", "status": "queued", "worker_pid": os.getpid(), "worker_identity": fx.ident}, marker=False)
-            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):
-                self.assertEqual((rw.state_of(fx.grace_ok, fx.root, fx.trusted)["status"], rw.state_of(grace_future, fx.root, fx.trusted)["status"], rw._scan_live_runs(fx.root)["active_runs"]), ("queued", "interrupted", 6))
-            shutil.rmtree(grace_future)
-            shutil.rmtree(pending_dir)
+                # Startup grace, future timestamp, .pending-* ignored, starting_by_lock within 15s grace.
+                grace_future = _seed_worker_run(fx.root, "run-grace-future", {"host": "box", "workdir": str(fx.root / "adhoc")}, state={"run_id": "run-grace-future", "status": "queued", "waiting_for_lock": False, "submitted_at": (fx.now_dt + timedelta(days=1)).isoformat()}, marker=False)
+                pending_dir = _seed_worker_run(fx.root, ".pending-staging", None, state={"run_id": ".pending-staging", "status": "queued", "worker_pid": os.getpid(), "worker_identity": fx.ident}, marker=False)
+                with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):
+                    self.assertEqual((rw.state_of(fx.grace_ok, fx.root, fx.trusted)["status"], rw.state_of(grace_future, fx.root, fx.trusted)["status"], rw._scan_live_runs(fx.root)["active_runs"]), ("queued", "interrupted", 6))
+                shutil.rmtree(grace_future)
+                shutil.rmtree(pending_dir)
 
-            bin_dir = base / "bin"
-            for tool in ("bash", "tmux", "rsync"):
-                make_exec(bin_dir / tool)
-            make_exec(bin_dir / "nvidia-smi", "#!/bin/sh\nexit 1\n")
-            boot_trusted = rw.build_trusted_host_path(fx.trusted, [str(bin_dir)])
-            j_boot = _seed_worker_run(fx.root, "run-boot-slow", {"host": "box", "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(fx.locks_a), "gpus": [0]}, state={"run_id": "run-boot-slow", "status": "queued", "waiting_for_lock": False, "submitted_at": (fx.now_dt - timedelta(seconds=15)).isoformat()}, marker=False)
-            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
-                self.assertEqual(rw._scan_live_runs(fx.root, fx.locks_a, trusted_path=boot_trusted)["starting_by_lock"], {"gpu-GPU-0": [j_boot.name]})
-            shutil.rmtree(j_boot)
+                bin_dir = base / "bin"
+                for tool in ("bash", "tmux", "rsync"):
+                    make_exec(bin_dir / tool)
+                make_exec(bin_dir / "nvidia-smi", "#!/bin/sh\nexit 1\n")
+                boot_trusted = rw.build_trusted_host_path(fx.trusted, [str(bin_dir)])
+                j_boot = _seed_worker_run(fx.root, "run-boot-slow", {"host": "box", "gpu_lock_keys": ["gpu-GPU-0"], "locks_dir": str(fx.locks_a), "gpus": [0]}, state={"run_id": "run-boot-slow", "status": "queued", "waiting_for_lock": False, "submitted_at": (fx.now_dt - timedelta(seconds=15)).isoformat()}, marker=False)
+                with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
+                    self.assertEqual(rw._scan_live_runs(fx.root, fx.locks_a, trusted_path=boot_trusted)["starting_by_lock"], {"gpu-GPU-0": [j_boot.name]})
+                shutil.rmtree(j_boot)
 
-            # Truncation at 20, GPU-first sort, symlinked request.json ignored, privacy preserved.
-            _seed_worker_run(fx.root, "run-no-request", None, state={"run_id": "run-no-request", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident, "started_at": "not-a-timestamp"}, marker=False)
-            sym_req = _seed_worker_run(fx.root, "run-sym-req", None, state={"run_id": "run-sym-req", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident}, marker=False)
-            secret_out = base / "outside.json"
-            rw.write_json(secret_out, {"project_id": "LEAK_SYMLINK"})
-            (sym_req / "request.json").symlink_to(secret_out)
-            for i in range(21):
-                _seed_worker_run(fx.root, f"run-cpu-{i:02d}", {"host": "box", "project_id": "cpu-proj", "gpus": []}, state={"run_id": f"run-cpu-{i:02d}", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident, "started_at": fx.now_dt.isoformat()}, marker=False)
-            _seed_worker_run(fx.root, "zz-foreign-waiter", {"host": "box", "locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A"], "gpus": [0], "project_id": "foreign-proj", "project_label": "foreign-proj"}, state={"run_id": "zz-foreign-waiter", "status": "queued", "waiting_for_lock": True, "worker_pid": os.getpid(), "worker_identity": fx.ident, "submitted_at": fx.now_dt.isoformat()}, marker=False)
-            read_paths.clear()
-            with mock.patch.object(runs_mod, "read_json", side_effect=spy_read_json), mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
-                doc = rw.control({"protocol_version": 2, "action": "doctor", "host": {"name": "box", "root": str(fx.root), "path": [], "gpu": {"devices": [0], "locks_dir": str(fx.locks_a)}}, "path_layers": [], "check_cmds": []})
-            self.assertNotIn(fx.term_run / "request.json", read_paths)
-            self.assertEqual((doc["resources"]["active_runs"], doc.get("active_runs_truncated"), len(doc["active_run_details"])), (30, True, 20))
-            detail_ids = {r["run_id"] for r in doc["active_run_details"]}
-            self.assertTrue({"run-holder-ab", "zz-foreign-waiter"}.issubset(detail_ids))
-            self.assertEqual(next(r for r in doc["active_run_details"] if r["run_id"] == "zz-foreign-waiter")["blocked_by_runs"], ["run-holder-ab"])
-            capped = rw._scan_live_runs(fx.root, fx.locks_a, limit=1)
-            self.assertEqual((capped["active_runs"], capped["active_runs_truncated"], len(capped["active_run_details"]), capped["active_gpu_runs"], capped["by_lock"]), (30, True, 1, ["run-holder-ab"], {"gpu-A": ["run-holder-ab"]}))
-            doc_dump = json.dumps(doc)
-            for secret in ("LEAK_SYMLINK", "SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
-                self.assertNotIn(secret, doc_dump)
+                # Truncation at 20, GPU-first sort, symlinked request.json ignored, privacy preserved.
+                _seed_worker_run(fx.root, "run-no-request", None, state={"run_id": "run-no-request", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident, "started_at": "not-a-timestamp"}, marker=False)
+                sym_req = _seed_worker_run(fx.root, "run-sym-req", None, state={"run_id": "run-sym-req", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident}, marker=False)
+                secret_out = base / "outside.json"
+                rw.write_json(secret_out, {"project_id": "LEAK_SYMLINK"})
+                (sym_req / "request.json").symlink_to(secret_out)
+                for i in range(21):
+                    _seed_worker_run(fx.root, f"run-cpu-{i:02d}", {"host": "box", "project_id": "cpu-proj", "gpus": []}, state={"run_id": f"run-cpu-{i:02d}", "status": "running", "worker_pid": os.getpid(), "worker_identity": fx.ident, "started_at": fx.now_dt.isoformat()}, marker=False)
+                _seed_worker_run(fx.root, "zz-foreign-waiter", {"host": "box", "locks_dir": str(fx.locks_a), "gpu_lock_keys": ["gpu-A"], "gpus": [0], "project_id": "foreign-proj", "project_label": "foreign-proj"}, state={"run_id": "zz-foreign-waiter", "status": "queued", "waiting_for_lock": True, "worker_pid": os.getpid(), "worker_identity": fx.ident, "submitted_at": fx.now_dt.isoformat()}, marker=False)
+                read_paths.clear()
+                with mock.patch.object(runs_mod, "read_json", side_effect=spy_read_json), mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                    doc = rw.control({"protocol_version": 2, "action": "doctor", "host": {"name": "box", "root": str(fx.root), "path": [], "gpu": {"devices": [0], "locks_dir": str(fx.locks_a)}}, "path_layers": [], "check_cmds": []})
+                self.assertNotIn(fx.term_run / "request.json", read_paths)
+                self.assertEqual((doc["resources"]["active_runs"], doc.get("active_runs_truncated"), len(doc["active_run_details"])), (30, True, 20))
+                detail_ids = {r["run_id"] for r in doc["active_run_details"]}
+                self.assertTrue({"run-holder-ab", "zz-foreign-waiter"}.issubset(detail_ids))
+                self.assertEqual(next(r for r in doc["active_run_details"] if r["run_id"] == "zz-foreign-waiter")["blocked_by_runs"], ["run-holder-ab"])
+                capped = rw._scan_live_runs(fx.root, fx.locks_a, limit=1)
+                self.assertEqual((capped["active_runs"], capped["active_runs_truncated"], len(capped["active_run_details"]), capped["active_gpu_runs"], capped["by_lock"]), (30, True, 1, ["run-holder-ab"], {"gpu-A": ["run-holder-ab"]}))
+                doc_dump = json.dumps(doc)
+                for secret in ("LEAK_SYMLINK", "SECRET_ARGV", "SECRET_SHELL", "SECRET_CENV", "SECRET_IENV", "/secret/cwd/path", "/secret/workdir/ab", "/secret/shared/ab", "secret-session-ab"):
+                    self.assertNotIn(secret, doc_dump)
 
-            # project_label retry idempotency, wait_job_terminal blocker optimization, return_on_lock_wait_sec fast cutoff.
-            saved_old = _worker_request(fx.trusted, fx.root / "adhoc", "", project_id="p-old", adhoc_existing_dir=False, root_commit="", git_commit="", git_branch="", git_dirty=False, pull_policy={"max_file_mib": 10, "exclude": []}, path_layers=[], ssh_base_env={})
-            retry_job = _seed_worker_run(fx.root, "run-idemp-label", saved_old, state={"run_id": "run-idemp-label", "status": "completed"}, marker=False)
-            self.assertTrue(rw.remote_submit(fx.root, retry_job, {"name": "box", "root": str(fx.root)}, dict(saved_old, project_label="new-label", reuse_only=True), "", fx.trusted, {})["reused"])
+                # project_label retry idempotency, wait_job_terminal blocker optimization, return_on_lock_wait_sec fast cutoff.
+                saved_old = _worker_request(fx.trusted, fx.root / "adhoc", "", project_id="p-old", adhoc_existing_dir=False, root_commit="", git_commit="", git_branch="", git_dirty=False, pull_policy={"max_file_mib": 10, "exclude": []}, path_layers=[], ssh_base_env={})
+                retry_job = _seed_worker_run(fx.root, "run-idemp-label", saved_old, state={"run_id": "run-idemp-label", "status": "completed"}, marker=False)
+                self.assertTrue(rw.remote_submit(fx.root, retry_job, {"name": "box", "root": str(fx.root)}, dict(saved_old, project_label="new-label", reuse_only=True), "", fx.trusted, {})["reused"])
 
-            with mock.patch.object(runs_mod, "_attach_blocker_info") as mock_attach, mock.patch.object(runs_mod, "state_of", return_value={"run_id": "run-waiter-a", "status": "queued", "waiting_for_lock": True}) as mock_st:
-                rw.wait_job_terminal(fx.waiter_a, fx.root, 0.2, fx.trusted, include_log=False)
-            self.assertTrue(mock_st.call_count >= 2 and all(not c.kwargs.get("include_blockers", True) for c in mock_st.call_args_list) and mock_attach.call_count == 1)
+                with mock.patch.object(runs_mod, "_attach_blocker_info") as mock_attach, mock.patch.object(runs_mod, "state_of", return_value={"run_id": "run-waiter-a", "status": "queued", "waiting_for_lock": True}) as mock_st:
+                    rw.wait_job_terminal(fx.waiter_a, fx.root, 0.2, fx.trusted, include_log=False)
+                self.assertTrue(mock_st.call_count >= 2 and all(not c.kwargs.get("include_blockers", True) for c in mock_st.call_args_list) and mock_attach.call_count == 1)
 
-            t0 = time.monotonic()
-            q_fast = rw.wait_job_terminal(fx.waiter_a, fx.root, 4.0, fx.trusted, return_on_lock_wait_sec=0.15)
-            self.assertTrue(time.monotonic() - t0 < 1.5 and q_fast["status"] == "queued" and q_fast["waiting_for_lock"] and q_fast["blocked_by_runs"] == ["run-holder-ab"] and q_fast["blocked_by_details"][0]["project_label"] == "holder-proj")
+                t0 = time.monotonic()
+                q_fast = rw.wait_job_terminal(fx.waiter_a, fx.root, 4.0, fx.trusted, return_on_lock_wait_sec=0.15)
+                self.assertTrue(time.monotonic() - t0 < 1.5 and q_fast["status"] == "queued" and q_fast["waiting_for_lock"] and q_fast["blocked_by_runs"] == ["run-holder-ab"] and q_fast["blocked_by_details"][0]["project_label"] == "holder-proj")
+            finally:
+                _stop_proc(live_child)
 
     def test_pgid_verification_batch_scan_and_metadata_failure_kill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1144,6 +1152,129 @@ class RemoteWorkerTests(unittest.TestCase):
             finally:
                 _stop_proc(cproc)
             self.assertEqual(rw.state_of(j_tc, root, trusted)["status"], "cancelled")
+
+    def test_s3_hardening_identity_bounds_prune_and_py38_worker_compat(self):
+        import ast
+        import pwd
+
+        # Py3.8+ compatibility gate across core.py and all worker/*.py sources.
+        pkg_root = Path(__file__).resolve().parent.parent / "remote_run_local"
+        worker_files = [pkg_root / "core.py", *sorted((pkg_root / "worker").glob("*.py"))]
+        for path in worker_files:
+            src = path.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(path), feature_version=(3, 8))
+            for forbidden in ("file_digest", ".is_relative_to(", ".removesuffix(", ".removeprefix("):
+                self.assertNotIn(forbidden, src, f"{path.name} uses Python 3.9+ API {forbidden}")
+
+        # H1 + M4: owns_process AND alive wrappers refuse None identity on Linux (boot_id present), fall back when empty.
+        self.assertFalse(core.owns_process(os.getpid(), None, group=False))
+        self.assertFalse(core.owns_process(os.getpgrp(), None, group=True))
+        self.assertFalse(core.worker_process_alive({"worker_pid": os.getpid()}))
+        self.assertFalse(core.run_process_alive({"worker_pid": os.getpid(), "child_pgid": os.getpgrp()}))
+        with mock.patch.object(core, "boot_id", return_value=""):
+            self.assertTrue(core.owns_process(os.getpid(), None, group=False))
+            self.assertTrue(core.worker_process_alive({"worker_pid": os.getpid()}))
+            self.assertIsNone(core.process_identity(os.getpid()))
+
+        # M1: is_single_user_group never invokes pwd.getpwall() and rejects shared local primary GIDs.
+        core.is_single_user_group.cache_clear()
+        with mock.patch.object(pwd, "getpwall", side_effect=AssertionError("must not call getpwall")):
+            _ = core.is_single_user_group(os.getegid(), os.geteuid())
+        core.is_single_user_group.cache_clear()
+        with mock.patch.object(core, "_has_other_local_passwd_gid", return_value=True):
+            self.assertFalse(core.is_single_user_group(os.getegid(), os.geteuid()))
+        core.is_single_user_group.cache_clear()
+
+        # H7 + L3: read_log_slice enforces positive bounded tail_bytes and flags >16 KiB filter lines.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log_p = base / "run.log"
+            log_p.write_text("alpha\n" + ("x" * (core.MAX_LOG_FILTER_LINE_CHARS + 50)) + "\nerror: boom\n", encoding="utf-8")
+            for bad_tb in (0, -1, core.MAX_LOG_TAIL_BYTES + 1, True):
+                with self.assertRaisesRegex(ValueError, "tail[-_]bytes"):
+                    core.read_log_slice(log_p, tail_bytes=bad_tb)
+            filtered = core.read_log_slice(log_p, tail_bytes=1024, log_grep="error")
+            self.assertIn("error: boom", filtered["text"])
+            self.assertTrue(filtered.get("filter_line_truncated"))
+
+            # M10: build_trusted_host_path omits missing dirs and checks ancestor symlinks unconditionally.
+            root, _, trusted = _pool_env(base)
+            missing_dir = base / "does-not-exist" / "bin"
+            self.assertNotIn(str(missing_dir), rw.build_trusted_host_path("", [str(missing_dir)]))
+            sym_parent = base / "sym_parent"
+            sym_parent.symlink_to(base)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.build_trusted_host_path("", [str(sym_parent / "nonexistent")])
+
+            # L2: workspace_lease validates target/workdir BEFORE creating uninitialized root.
+            fresh_root = base / "uninit_root"
+            with self.assertRaises(ValueError):
+                rw.control({
+                    "protocol_version": rw.PROTOCOL_VERSION,
+                    "action": "workspace_lease",
+                    "host": {"name": "box", "root": str(fresh_root)},
+                    "lease_target": "bogus",
+                    "workdir": str(fresh_root / "projects" / "p" / "workspaces" / "default"),
+                })
+            self.assertFalse(fresh_root.exists())
+
+            # M7: eligible_pull_files rejects sensitive paths and deduplicates overlapping dirs.
+            wdir, sdir = _demo_workspace(root)
+            (wdir / "out").mkdir()
+            (wdir / "out" / "m.txt").write_text("ok")
+            (wdir / "out" / ".env").write_text("SECRET=1")
+            job = _seed_worker_run(root, "run-pull-s3", _worker_request(trusted, wdir, sdir), state={"run_id": "run-pull-s3", "status": "completed"})
+            with self.assertRaisesRegex(ValueError, "security-excluded"):
+                rw.eligible_pull_files(job, str(wdir), extra_paths=["out/.env"], remote_root=root)
+            _, wf, _ = rw.eligible_pull_files(job, str(wdir), extra_paths=["out", "out/m.txt"], remote_root=root)
+            self.assertEqual(wf, ["out/m.txt"])
+
+            # M6: prune_runs sweeps stale owned retired-runs directories on apply=True.
+            retired = root / "retired-runs"
+            retired.mkdir(mode=0o700, exist_ok=True)
+            stale_ret = retired / ("a" * 32)
+            stale_ret.mkdir()
+            (stale_ret / "junk.bin").write_bytes(b"x" * 1024)
+            old_ts = time.time() - 7200
+            os.utime(stale_ret, (old_ts, old_ts))
+            pr = rw.prune_runs(root, "box", 14.0, True, trusted)
+            self.assertFalse(stale_ret.exists())
+            self.assertGreaterEqual(pr["reclaimed_bytes"], 1024)
+
+            # M3 + M5 + H1: real main-thread subprocess worker on non-Linux (boot_id=="") with NO timeout_sec
+            # honors cancel.request + grace_sec and kills the live child process cleanly.
+            ready_nb = base / "cancel_nb.flag"
+            j_nb = _seed_worker_run(root, "run-cancel-noboot", _worker_request(
+                trusted, wdir, sdir,
+                argv=[sys.executable, "-c", f"import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({str(ready_nb)!r}).write_text('1'); time.sleep(20)"],
+            ))
+            shim = (
+                f"import pathlib, sys; sys.path.insert(0, {str(ROOT)!r}); "
+                "from remote_run_local import core; core.boot_id = lambda: ''; "
+                "from remote_run_local.worker.runtime import worker; "
+                f"worker(pathlib.Path({str(root)!r}), pathlib.Path({str(j_nb)!r}))"
+            )
+            with subprocess.Popen([sys.executable, "-B", "-c", shim], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as wproc:
+                try:
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl and not (ready_nb.is_file() and rw.read_json(j_nb / "state.json").get("child_pgid")):
+                        time.sleep(0.02)
+                    st_live = rw.read_json(j_nb / "state.json")
+                    self.assertEqual(st_live.get("status"), "running")
+                    child_pgid = st_live.get("child_pgid")
+                    self.assertIsInstance(child_pgid, int)
+                    self.assertNotIn("worker_identity", st_live)
+                    self.assertNotIn("child_identity", st_live)
+                    # Write cancel.request directly (simulating remote_cancel whose SSH dropped after writing cancel.request)
+                    # to prove no-timeout worker observes cancel.request and escalates SIGTERM -> SIGKILL!
+                    rw.write_json(j_nb / "cancel.request", {"requested_at": rw.now(), "grace_sec": 0.1})
+                    wproc.wait(timeout=5.0)
+                    self.assertEqual(wproc.returncode, 0, wproc.stderr.read() if wproc.stderr else "")
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(child_pgid, 0)
+                    self.assertEqual(rw.read_json(j_nb / "state.json")["status"], "cancelled")
+                finally:
+                    _stop_proc(wproc)
 
 
 if __name__ == "__main__":

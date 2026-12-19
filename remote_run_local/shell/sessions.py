@@ -28,6 +28,10 @@ class CorruptSessionState(ValueError):
     """Structural session JSON corruption (self-healing), distinct from security refusals."""
 
 
+class SessionStateTooLarge(ValueError):
+    """Serialized session JSON exceeds MAX_SESSION_FILE_BYTES (non-fatal after command completion)."""
+
+
 def host_endpoint_pin(host: dict) -> str:
     return f"{host['ssh']}|{host.get('port') or ''}"
 
@@ -84,6 +88,23 @@ def _ensure_private_dir(path: Path) -> None:
             os.close(fd)
 
 
+def _verify_private_dir_readonly(path: Path) -> None:
+    """Strictly read-only verification of an existing shell state directory (zero mkdir/chmod)."""
+    check_directory_chain(path, "Shell state directory", trusted=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ValueError(f"Unsafe shell state directory: {path} ({exc})") from exc
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise ValueError(f"Unsafe shell state directory ownership: {path}")
+        if info.st_mode & 0o077:
+            raise ValueError(f"Unsafe shell state directory permissions (must be 0700): {path}")
+    finally:
+        os.close(fd)
+
+
 def shell_state_dir(config_id: str, host_name: str) -> Path:
     return transport.local_state_dir("shell") / config_id / host_name
 
@@ -136,7 +157,7 @@ def _write_session_file(path: Path, data: dict) -> None:
         raise ValueError(f"Refusing symlink session state file: {path}")
     text = json.dumps(data, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
     if len(text.encode("utf-8")) > MAX_SESSION_FILE_BYTES:
-        raise ValueError(f"Session state would exceed {MAX_SESSION_FILE_BYTES} bytes: {path}")
+        raise SessionStateTooLarge(f"Session state would exceed {MAX_SESSION_FILE_BYTES} bytes: {path}")
     write_private_text(path, text)
     st = path.lstat()
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -159,14 +180,21 @@ def _acquire_session_lock(lock_path: Path, timeout_sec: float):
     _ensure_private_dir(lock_path.parent)
     lock_file = _open_session_lock(lock_path)
     deadline = time.monotonic() + float(timeout_sec)
-    while True:
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock_file, True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return lock_file, False
+                time.sleep(0.02)
+    except BaseException:
         try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return lock_file, True
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return lock_file, False
-            time.sleep(0.02)
+            lock_file.close()
+        except OSError:
+            pass
+        raise
 
 
 def _sanitize_state(raw: dict, endpoint: str, session: str, host_name: str) -> dict:
@@ -175,7 +203,13 @@ def _sanitize_state(raw: dict, endpoint: str, session: str, host_name: str) -> d
     raw_env = raw.get("env")
     if isinstance(raw_env, dict):
         for k, v in raw_env.items():
-            if isinstance(k, str) and isinstance(v, str) and valid_env_key(k) and not ignored_env_key(k):
+            if (
+                isinstance(k, str)
+                and isinstance(v, str)
+                and "\0" not in v
+                and valid_env_key(k)
+                and not ignored_env_key(k)
+            ):
                 env[k] = v
     unset = []
     raw_unset = raw.get("unset")
@@ -186,7 +220,8 @@ def _sanitize_state(raw: dict, endpoint: str, session: str, host_name: str) -> d
     for k in list(env):
         if k in unset:
             unset.remove(k)
-    cwd = raw.get("cwd") if isinstance(raw.get("cwd"), str) else ""
+    raw_cwd = raw.get("cwd")
+    cwd = raw_cwd if (isinstance(raw_cwd, str) and "\0" not in raw_cwd) else ""
     umask = raw.get("umask") if isinstance(raw.get("umask"), str) else ""
     if umask and not re.fullmatch(r"[0-7]{3,4}", umask):
         umask = ""
@@ -252,11 +287,13 @@ def list_shell_sessions(host_cfg: dict, config_id: str, config_path: Path) -> di
     if sdir.exists() and not sdir.is_dir():
         raise ValueError(f"Shell state path is not a directory: {sdir}")
     if sdir.is_dir():
-        _ensure_private_dir(sdir)
+        _verify_private_dir_readonly(sdir)
         for path in sorted(sdir.glob("*.json")):
             name = path.stem
             try:
                 raw = _read_session_file(path)
+            except FileNotFoundError:
+                continue
             except CorruptSessionState as exc:
                 sessions.append(_corrupt_session_row(name, exc))
                 continue

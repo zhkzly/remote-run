@@ -49,10 +49,14 @@ SKIP_SSH_BASELINE_ENV = {
     "PATH", "BASH_ENV",
 }
 SKIP_SESSION_ENV = SKIP_SSH_BASELINE_ENV | {"CUDA_VISIBLE_DEVICES"}
-SKIP_SESSION_PREFIXES = ("TMUX", "REMOTE_RUN_", "__RR_")
+SKIP_SESSION_PREFIXES = ("TMUX", "REMOTE_RUN_", "__RR_", "__rr_")
 
 ENV_IGNORED_EXACT = {"PWD", "OLDPWD", "SHLVL", "_", "IFS", "ENV", "BASH_ENV"}
-ENV_IGNORED_PREFIXES = ("TMUX", "SSH_", "REMOTE_RUN_", "__RR_")
+ENV_IGNORED_PREFIXES = ("TMUX", "SSH_", "REMOTE_RUN_", "__RR_", "__rr_")
+
+MAX_LOG_TAIL_BYTES = 4 * 1024 * 1024
+MAX_LOG_SCAN_BYTES = 16 * 1024 * 1024
+MAX_LOG_FILTER_LINE_CHARS = 16384
 
 HOST_SSH_MUX_VALUES = ("managed", "config", "off")
 HOST_SHELL_VALUES = ("auto", "bash", "sh")
@@ -137,10 +141,10 @@ def check_env_map(
         if not isinstance(v, str) or "\0" in v:
             raise ValueError(f"{label}.{name} must be a string without NUL")
         if reject_reserved:
-            if name in RESERVED_ENV_KEYS or name.startswith("REMOTE_RUN_"):
+            if name in RESERVED_ENV_KEYS or name.startswith(("REMOTE_RUN_", "__RR_", "__rr_")):
                 raise ValueError(
                     f"{label} cannot set reserved variable {name!r} "
-                    f"(use 'path' for PATH; REMOTE_RUN_* and BASH_ENV are reserved)"
+                    f"(use 'path' for PATH; REMOTE_RUN_*, __RR_*, __rr_*, and BASH_ENV are reserved)"
                 )
             if gpu_managed and name == "CUDA_VISIBLE_DEVICES":
                 raise ValueError(
@@ -466,9 +470,9 @@ def read_log_slice(
     log_grep: str = "",
     log_exclude: str = "",
 ) -> dict:
-    if tail_bytes < 0:
-        raise ValueError("--tail-bytes must be non-negative")
-    if offset is not None and offset < 0:
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
+        raise ValueError(f"--tail-bytes must be between 1 and {MAX_LOG_TAIL_BYTES}")
+    if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):
         raise ValueError("--offset must be non-negative")
     grep_re = _compile_log_filter(log_grep, "log_grep")
     excl_re = _compile_log_filter(log_exclude, "log_exclude")
@@ -496,10 +500,10 @@ def read_log_slice(
             raise ValueError(f"Run log is not a regular file: {log_path}")
         size = info.st_size
         if has_filter:
-            max_scan = max(tail_bytes * 64, 4 * 1024 * 1024)
+            max_scan = min(max(tail_bytes * 64, 4 * 1024 * 1024), MAX_LOG_SCAN_BYTES)
             scan_start = max(0, size - max_scan) if size > max_scan else 0
             f.seek(scan_start)
-            raw_chunk = f.read()
+            raw_chunk = f.read(max_scan)
             if scan_start > 0:
                 skip = 0
                 while skip < min(3, len(raw_chunk)) and (0x80 <= raw_chunk[skip] <= 0xBF):
@@ -514,8 +518,14 @@ def read_log_slice(
             scanned_bytes = len(raw_chunk)
             decoded = fold_cr(raw_chunk.decode("utf-8", errors="replace"))
             matched: list[str] = []
+            filter_line_truncated = False
             for line in decoded.splitlines(keepends=True):
-                probe = line.rstrip("\r\n")
+                raw_line = line.rstrip("\r\n")
+                if len(raw_line) > MAX_LOG_FILTER_LINE_CHARS:
+                    filter_line_truncated = True
+                    probe = raw_line[:MAX_LOG_FILTER_LINE_CHARS]
+                else:
+                    probe = raw_line
                 if grep_re is not None and not grep_re.search(probe):
                     continue
                 if excl_re is not None and excl_re.search(probe):
@@ -543,7 +553,7 @@ def read_log_slice(
                 filtered_text = "".join(kept)
             else:
                 filtered_text = "".join(matched)
-            return {
+            res_f = {
                 "total_bytes": size,
                 "offset": scan_start,
                 "next_offset": size,
@@ -553,11 +563,14 @@ def read_log_slice(
                 "matched_lines": total_matched,
                 "scanned_bytes": scanned_bytes,
             }
+            if filter_line_truncated:
+                res_f["filter_line_truncated"] = True
+            return res_f
         if offset is not None:
             start = max(0, min(offset, size))
             f.seek(start)
-            chunk = f.read(tail_bytes) if tail_bytes > 0 else f.read()
-        elif tail_bytes > 0 and size > tail_bytes:
+            chunk = f.read(tail_bytes)
+        elif size > tail_bytes:
             start = size - tail_bytes
             f.seek(start)
             chunk = f.read(tail_bytes)
@@ -575,7 +588,7 @@ def read_log_slice(
                         chunk = chunk[nl + 1:]
         else:
             start = 0
-            chunk = f.read()
+            chunk = f.read(tail_bytes)
 
         if not binary:
             more_in_file = (start + len(chunk)) < size
@@ -645,8 +658,27 @@ def write_json(path: Path, value) -> None:
     write_private_text(path, json.dumps(value, ensure_ascii=True, allow_nan=False, indent=2) + "\n")
 
 
+def _has_other_local_passwd_gid(gid: int, euid: int) -> bool:
+    """Bounded local /etc/passwd scan (zero NSS/LDAP calls) to detect shared primary GIDs."""
+    gid_s = str(gid)
+    uid_s = str(euid)
+    try:
+        with open("/etc/passwd", "rb") as fh:
+            raw = fh.read(256 * 1024)
+    except OSError:
+        return False
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) >= 4 and parts[3] == gid_s and parts[2] != uid_s:
+            return True
+    return False
+
+
 @functools.lru_cache(maxsize=16)
 def is_single_user_group(gid: int, euid: int) -> bool:
+    """O(1) User Private Group check without enumerating NSS/LDAP via pwd.getpwall()."""
     try:
         pw = pwd.getpwuid(euid)
         gr = grp.getgrgid(gid)
@@ -656,11 +688,27 @@ def is_single_user_group(gid: int, euid: int) -> bool:
         return False
     if any(member != pw.pw_name for member in gr.gr_mem):
         return False
+    return not _has_other_local_passwd_gid(gid, euid)
+
+
+def path_is_relative_to(path: Path, base: Path) -> bool:
+    """Python 3.8+ compatible Path.is_relative_to."""
     try:
-        entries = pwd.getpwall()
-    except OSError:
+        path.relative_to(base)
+        return True
+    except ValueError:
         return False
-    return all(entry.pw_uid == euid for entry in entries if entry.pw_gid == gid)
+
+
+def sha256_stream(stream) -> str:
+    """Python 3.8+ compatible streaming SHA-256 hex digest."""
+    hasher = hashlib.sha256()
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def check_directory_chain(path: Path, label: str, *, trusted: bool = False) -> None:
@@ -801,6 +849,19 @@ def process_identity(pid) -> list[str] | None:
 
 
 def owns_process(pid, expected, *, group: bool = False) -> bool:
+    if expected is None:
+        if boot_id():
+            return False
+        if type(pid) is not int or pid < 1:
+            return False
+        if group:
+            if not pid_alive(pid):
+                return False
+            try:
+                return os.getpgid(pid) == pid
+            except OSError:
+                return True
+        return single_pid_alive(pid)
     identity = process_identity(pid)
     return (
         identity is not None
@@ -810,22 +871,13 @@ def owns_process(pid, expected, *, group: bool = False) -> bool:
 
 
 def worker_process_alive(state: dict) -> bool:
-    worker_pid = state.get("worker_pid")
-    return (
-        owns_process(worker_pid, state["worker_identity"])
-        if "worker_identity" in state
-        else single_pid_alive(worker_pid)
-    )
+    return owns_process(state.get("worker_pid"), state.get("worker_identity"))
 
 
 def run_process_alive(state: dict) -> bool:
-    pgid = state.get("child_pgid")
-    group = (
-        owns_process(pgid, state["child_identity"], group=True)
-        if "child_identity" in state
-        else pid_alive(pgid)
+    return worker_process_alive(state) or owns_process(
+        state.get("child_pgid"), state.get("child_identity"), group=True
     )
-    return worker_process_alive(state) or group
 
 
 # === Workspace File Traversal & Process-Group Helpers ===
@@ -863,7 +915,7 @@ def file_snapshot(directory: int, name: str) -> dict:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Sync manifest path is not a regular file: {name}")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = sha256_stream(stream)
         version = file_version(info)
         if version != file_version(os.fstat(fd)):
             raise ValueError(f"File changed while checking sync ownership: {name}")
@@ -890,26 +942,29 @@ def _is_proc_entry_live(entry: Path, fields: list[str]) -> bool:
 
 def _has_other_pgid_members(pgid: int, exclude_pid: int) -> bool:
     """Return True if any live (non-zombie) process OR thread other than exclude_pid belongs to process group pgid."""
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
+    if not os.path.isdir("/proc"):
         return False
     target = str(pgid)
-    for entry in proc_root.iterdir():
-        name = entry.name
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == exclude_pid:
-            continue
-        try:
-            fields = _read_proc_stat_fields(entry / "stat")
-            # fields[0] is state ('Z' = zombie, 'X'/'x' = dead), fields[2] is pgrp
-            if len(fields) < 3 or fields[2] != target:
-                continue
-            if _is_proc_entry_live(entry, fields):
-                return True
-        except (OSError, IndexError, UnicodeError):
-            continue
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid == exclude_pid:
+                    continue
+                try:
+                    fields = _read_proc_stat_fields(Path(entry.path) / "stat")
+                    # fields[0] is state ('Z' = zombie, 'X'/'x' = dead), fields[2] is pgrp
+                    if len(fields) < 3 or fields[2] != target:
+                        continue
+                    if _is_proc_entry_live(Path(entry.path), fields):
+                        return True
+                except (OSError, IndexError, UnicodeError):
+                    continue
+    except OSError:
+        return False
     return False
 
 
@@ -986,7 +1041,7 @@ def parse_reply(output: str) -> dict:
     replies = [line[len(CONTROL_REPLY):] for line in output.splitlines() if line.startswith(CONTROL_REPLY)]
     if len(replies) != 1:
         raise ValueError(
-            "Could not read the remote worker reply. Check SSH shell startup output and remote Python 3.11+."
+            "Could not read the remote worker reply. Check SSH shell startup output and remote Python 3.8+."
         )
     envelope = json.loads(replies[0])
     if not isinstance(envelope, dict) or envelope.get("protocol_version") != PROTOCOL_VERSION or "data" not in envelope:

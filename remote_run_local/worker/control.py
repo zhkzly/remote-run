@@ -19,6 +19,7 @@ from remote_run_local.core import (
     TERMINAL,
     expand_remote_path,
     identifier,
+    is_single_user_group,
     join_remote_path,
     open_lock,
     private_directory,
@@ -179,8 +180,6 @@ def _prune_action(ctx: ActionContext, *, apply_del: bool) -> dict:
 
 
 def _handle_workspace_lease(ctx: ActionContext) -> None:
-    ensure_root_owned(ctx.root)
-    _maybe_cache(ctx)
     lease_target = ctx.payload.get("lease_target", "workspace")
     if lease_target == "shared":
         wdir = validate_remote_shared_dir(
@@ -191,6 +190,8 @@ def _handle_workspace_lease(ctx: ActionContext) -> None:
         validate_remote_workdir(ctx.root, wdir)
     else:
         raise ValueError(f"Unsupported lease_target: {lease_target!r}")
+    ensure_root_owned(ctx.root)
+    _maybe_cache(ctx)
     lock_dir = ctx.root / "workspace-locks"
     private_directory(lock_dir)
     with ExitStack() as held:
@@ -319,17 +320,20 @@ def _handle_session(ctx: ActionContext) -> dict:
                 items.append({"session_key": p.stem, **data, "env": {key: "<redacted>" for key in data.get("env", {})}})
         return {"sessions": items}
     if sub == "reset":
-        key = session_key_for(wdir_filter, payload["name"])
+        sess_name = identifier(payload["name"], "session")
+        key = session_key_for(wdir_filter, sess_name)
         private_directory(sdir)
         with open_lock(sdir / f"{key}.lock") as slock:
             try:
                 fcntl.flock(slock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ValueError(f"Session {payload['name']!r} is active. Retry after it finishes.") from exc
+                raise ValueError(f"Session {sess_name!r} is active. Retry after it finishes.") from exc
             target = sdir / f"{key}.json"
+            if target.is_symlink():
+                raise ValueError(f"Unsafe symlink session metadata: {target}")
             existed = target.is_file()
             target.unlink(missing_ok=True)
-        return {"reset": True, "name": payload["name"], "existed": existed, "workdir": wdir_filter}
+        return {"reset": True, "name": sess_name, "existed": existed, "workdir": wdir_filter}
     raise ValueError(f"Unknown session subaction: {sub}")
 
 
@@ -452,7 +456,27 @@ HANDLERS = {
 }
 
 _PRE_ROOT_ACTIONS = {"workspace_lease", "probe_init", "doctor", "check_gpu_locks", "pull_shared"}
-_SUBMIT_LOCK_ACTIONS = {"prepare_workspace", "reconcile_synced", "list"}
+_SUBMIT_LOCK_ACTIONS = {"prepare_workspace", "reconcile_synced", "push_prepare"}
+
+
+def _verify_control_subdir(path: Path) -> None:
+    """Validate an immediate child under an already-verified root without re-walking root's ancestor chain."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"Private directory includes a symlink or non-directory: {path}") from exc
+    try:
+        info = os.fstat(fd)
+        euid = os.geteuid()
+        sticky = bool(info.st_mode & stat.S_ISVTX)
+        world_writable = bool(info.st_mode & 0o002) and not sticky
+        group_writable = bool(info.st_mode & 0o020) and not sticky and not is_single_user_group(info.st_gid, euid)
+        if info.st_uid != euid or world_writable or group_writable:
+            raise ValueError(f"Unsafe directory ownership or permissions: {path}")
+    finally:
+        os.close(fd)
 
 
 def _acts_before_root_init(action: str, payload: dict) -> bool:
@@ -501,7 +525,7 @@ def control(payload: dict) -> dict | None:
     if not read_only:
         _maybe_cache(ctx)
     for control_dir in ("runs", "locks", "sessions", "cache", "workspace-locks", "pull-stages"):
-        private_directory(root / control_dir, create=False)
+        _verify_control_subdir(root / control_dir)
 
     if action in _SUBMIT_LOCK_ACTIONS or handler is None:
         with ExitStack() as stack:

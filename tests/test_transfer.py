@@ -322,11 +322,84 @@ class PushAndTransferTests(unittest.TestCase):
                     "box:/tmp/a b;id",
                 )
             with mock.patch.object(transfer, "_rsync_has_modern_default_protection", return_value=True):
-                self.assertEqual(transfer.rsync_protect_args({"secluded": False}), [])
+                self.assertEqual(transfer.rsync_protect_args({"secluded": False}), ["--old-args"])
                 self.assertEqual(
                     transfer.rsync_remote_path("box", path_with_meta, {"secluded": False}),
-                    "box:/tmp/a b;id",
+                    "box:'/tmp/a b;id'",
                 )
+
+    def test_s3_chained_symlink_escape_manifest_recovery_push_sizes_and_bounds(self):
+        # H4: symlink under symlink parent dir and chained relative symlinks escaping repo root are rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "a" / "b").mkdir(parents=True)
+            (repo / "a" / "c").symlink_to("..")
+            (repo / "a" / "b" / "s1").symlink_to("../c/..")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                transfer.build_sync_manifest(repo, in_git=False, sync_policy={"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 16})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo2"
+            repo.mkdir()
+            (repo / "a" / "b").mkdir(parents=True)
+            (repo / "a" / "c").symlink_to("../..")
+            (repo / "a" / "b" / "s2").symlink_to("../c")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                transfer.build_sync_manifest(repo, in_git=False, sync_policy={"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 16})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo3"
+            real_sub = repo / "real"
+            real_sub.mkdir(parents=True)
+            (real_sub / "ok.txt").write_text("hi")
+            (real_sub / "inner_link").symlink_to("ok.txt")
+            (repo / "symdir").symlink_to("real")
+            # Symlink inside symlink parent directory must be refused (plain walk doesn't descend symdir, test via git-style list).
+            with mock.patch.object(transfer, "_plain_collect_tree", return_value=["symdir/inner_link"]):
+                with self.assertRaisesRegex(ValueError, "symlink directory"):
+                    transfer.build_sync_manifest(repo, in_git=False, sync_policy={"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 16})
+
+        # H5: .f metadata-only itemize + files missing from prev_synced_files are registered in reconcile_synced.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_h5"
+            repo.mkdir()
+            (repo / "a.py").write_text("print(1)\n")
+            (repo / "b.py").write_text("print(2)\n")
+            resolved = {
+                "host": {"name": "box", "ssh": "sim-host", "root": "/tmp/rr"},
+                "config_path": str(repo / ".remote-run.toml"),
+                "workspace": {"workdir": "/tmp/rr/projects/p/workspaces/default", "project_id": "p", "workspace_id": "default", "in_git": False, "shared_dir": "/tmp/rr/projects/p/shared", "rel_subdir": "", "root_commit": ""},
+                "sync_policy": {"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 16},
+            }
+            calls = []
+            def fake_ssh(_h, action, data, **kw):
+                calls.append((action, data))
+                if action == "prepare_workspace":
+                    return {"workdir": "/tmp/rr/projects/p/workspaces/default", "workspace_exists": True, "rsync": {"secluded": True}, "prev_synced_files": ["a.py"]}
+                return {"pruned_ghost_files": []}
+            # rsync only reports metadata change on a.py (.f...p.....) and nothing for b.py (already landed earlier).
+            with mock.patch.object(transfer, "workspace_lease", return_value=nullcontext(lambda: None)), \
+                 mock.patch.object(transfer, "ssh_call", side_effect=fake_ssh), \
+                 mock.patch.object(transfer, "run_local", return_value=".f...p..... a.py\n"):
+                transfer.sync_workspace(repo, resolved, dry_run=False)
+            rec_data = calls[-1][1]
+            self.assertEqual(sorted(rec_data["uploaded_files"]), ["a.py", "b.py"])
+
+        # P4: push_prepare skips remote SHA-256 when expected_size mismatches.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            f = base / "big.bin"
+            f.write_bytes(b"12345")
+            from remote_run_local.worker import workspace as worker_ws
+            with mock.patch.object(worker_ws, "file_snapshot", side_effect=AssertionError("must skip hash on size mismatch")):
+                snap = worker_ws._check_existing_path_containment(base, "big.bin", label="push", expected_size=999)
+            self.assertEqual(snap, {"size": 5, "sha256": None})
+
+        # C-05: bounded list helper truncates huge arrays with total count.
+        box: dict = {}
+        transfer._assign_bounded_list(box, "would_update", [f"f{i}.txt" for i in range(250)])
+        self.assertEqual((len(box["would_update"]), box["would_update_total"], box["would_update_truncated"]), (200, 250, True))
 
 
 if __name__ == "__main__":

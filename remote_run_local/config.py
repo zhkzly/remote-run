@@ -437,24 +437,22 @@ def resolve_repo_context(repo_dir: Path) -> dict:
     ):
         raise ValueError(f"Refusing to use Git metadata directory as a project: {target}")
 
-    ok, git_top = git_query(["rev-parse", "--show-toplevel"], cwd=target)
+    ok, rev_out = git_query(["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"], cwd=target)
     common_dir: Path | None = None
     git_dir: Path | None = None
     is_linked_worktree = False
-    if ok and git_top:
-        root = Path(git_top).resolve()
+    rev_lines = rev_out.splitlines() if (ok and rev_out) else []
+    if len(rev_lines) >= 3 and rev_lines[0]:
+        root = Path(rev_lines[0]).resolve()
         try:
             rel = target.relative_to(root).as_posix()
         except ValueError:
             rel = ""
         in_git = True
-        ok_gd, gd_out = git_query(["rev-parse", "--git-dir"], cwd=root)
-        ok_cd, cd_out = git_query(["rev-parse", "--git-common-dir"], cwd=root)
-        if ok_gd and gd_out and ok_cd and cd_out:
-            gp, cp = Path(gd_out), Path(cd_out)
-            git_dir = (root / gp).resolve() if not gp.is_absolute() else gp.resolve()
-            common_dir = (root / cp).resolve() if not cp.is_absolute() else cp.resolve()
-            is_linked_worktree = git_dir != common_dir
+        gp, cp = Path(rev_lines[1]), Path(rev_lines[2])
+        git_dir = (target / gp).resolve() if not gp.is_absolute() else gp.resolve()
+        common_dir = (target / cp).resolve() if not cp.is_absolute() else cp.resolve()
+        is_linked_worktree = git_dir != common_dir
     else:
         _, bare = git_query(["rev-parse", "--is-bare-repository"], cwd=target)
         if bare == "true":

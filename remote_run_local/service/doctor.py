@@ -1,10 +1,10 @@
 """Read-only host doctor: managed worker checks plus shell-tier fallback and fleet shaping."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
 
+from remote_run_local import transport
 from remote_run_local.config import (
     derive_project_identity,
     host_endpoint_id,
@@ -23,11 +23,13 @@ from remote_run_local.core import (
     remote_path,
     validate_check_path_spec,
 )
-
-
-def _pkg():
-    import remote_run_local.service as service_pkg
-    return service_pkg
+from remote_run_local.service.state import (
+    _annotate_active_run_details,
+    _doctor_fallback_eligible,
+    _is_transient_transport_error,
+    resolve_config_path,
+)
+from remote_run_local.shell import probe as shell_probe
 
 
 def _env_check_entry(spec: str, config_env: dict[str, str]) -> dict:
@@ -58,7 +60,6 @@ def _prepare_check_paths(specs: list[str] | tuple[str, ...], config_env: dict[st
 def _prepare_shell_check_paths(
     specs: list[str] | tuple[str, ...],
     config_env: dict[str, str],
-    workspace_info: dict | None = None,
 ) -> list[dict]:
     prepared: list[dict] = []
     for raw in specs:
@@ -95,14 +96,15 @@ def _doctor_ssh_call(
     deadline = time.monotonic() + float(timeout)
     t1 = float(first_timeout) if first_timeout is not None else float(timeout)
     try:
-        return _pkg().ssh_call(host_cfg, "doctor", payload, timeout=t1, read_only_transport=True)
+        return transport.ssh_call(host_cfg, "doctor", payload, timeout=t1, read_only_transport=True)
     except Exception as exc:
-        if not _pkg()._is_transient_transport_error(exc):
+        if not _is_transient_transport_error(exc):
             raise
-        if not _pkg().evict_ssh_control(host_cfg):
+        evicted = transport.evict_ssh_control(host_cfg)
+        if not evicted and not transport.has_managed_control_socket(host_cfg):
             raise
         rem = max(4.0, deadline - time.monotonic())
-        return _pkg().ssh_call(
+        return transport.ssh_call(
             host_cfg, "doctor", payload, timeout=rem, read_only_transport=True, control_mode="none",
         )
 
@@ -134,20 +136,20 @@ def _run_doctor_with_fallback(
     if check_paths:
         payload["check_paths"] = _prepare_check_paths(list(check_paths), config_env)
     try:
-        return _pkg()._doctor_ssh_call(host_cfg, payload, timeout=timeout, first_timeout=first_timeout), None, False
+        return _doctor_ssh_call(host_cfg, payload, timeout=timeout, first_timeout=first_timeout), None, False
     except Exception as exc:
-        if not _pkg()._doctor_fallback_eligible(exc):
+        if not _doctor_fallback_eligible(exc):
             if propagate:
                 raise
             return None, exc, False
         try:
-            shell_doc = _pkg().shell_doctor_host(
+            shell_doc = shell_probe.shell_doctor_host(
                 host_cfg,
                 root_cfg=host_cfg.get("root", DEFAULT_REMOTE_ROOT),
                 paths=_shell_probe_paths_for_resolved(resolved),
                 check_cmds=list(check_cmds),
                 check_paths=(
-                    _prepare_shell_check_paths(list(check_paths), config_env, ws)
+                    _prepare_shell_check_paths(list(check_paths), config_env)
                     if check_paths else []
                 ),
                 timeout=fallback_timeout,
@@ -328,7 +330,7 @@ def _shape_managed_doctor_entry(
         "is_wsl2": bool(res_live.get("is_wsl2", False)),
         "configured_devices": configured_devices,
         "resources": res_live,
-        "active_run_details": _pkg()._annotate_active_run_details(doc.get("active_run_details"), caller_project_id),
+        "active_run_details": _annotate_active_run_details(doc.get("active_run_details"), caller_project_id),
         "gpus": gpu_items,
     }
     gpu_obj = doc.get("gpu")
@@ -502,6 +504,8 @@ def _doctor_all_hosts(
             caller_project_id=caller_project_id,
         )
 
+    from concurrent.futures import ThreadPoolExecutor
+
     host_names = list(hosts)
     with ThreadPoolExecutor(max_workers=min(8, len(host_names))) as pool:
         summaries = list(pool.map(probe_one, host_names))
@@ -534,7 +538,7 @@ def op_doctor(
     all_hosts: bool = False,
     config: str | Path | None = None,
 ) -> dict:
-    cfg_path = _pkg().resolve_config_path(config)
+    cfg_path = resolve_config_path(config)
     if all_hosts:
         if host:
             raise ValueError("Cannot combine all_hosts (--all) with an explicit host")
@@ -576,5 +580,5 @@ def op_doctor(
     if caller_project_id:
         res["project_id"] = caller_project_id
     if "active_run_details" in res:
-        res["active_run_details"] = _pkg()._annotate_active_run_details(res["active_run_details"], caller_project_id)
+        res["active_run_details"] = _annotate_active_run_details(res["active_run_details"], caller_project_id)
     return res

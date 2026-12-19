@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 from pathlib import Path
 
+from remote_run_local import transport
 from remote_run_local.config import (
     delete_binding,
     host_endpoint_id,
@@ -33,11 +34,7 @@ from remote_run_local.core import (
     write_private_text,
 )
 from remote_run_local.service.state import resolve_config_path
-
-
-def _pkg():
-    import remote_run_local.service as service_pkg
-    return service_pkg
+from remote_run_local.shell import probe as shell_probe
 
 
 def _apply_path_mutations(
@@ -209,7 +206,7 @@ def op_host_probe(
         "ssh_mux": effective_mux,
         "shell": DEFAULT_SHELL,
     }
-    caps = _pkg().probe_host_capabilities(
+    caps = shell_probe.probe_host_capabilities(
         probe_host, root_cfg=root_cfg, paths=norm_paths, timeout=15.0,
     )
     platform = caps.get("platform", "unknown")
@@ -227,10 +224,10 @@ def op_host_probe(
     filesystems = [] if platform == "windows" else caps.get("resources", {}).get("filesystems", [])
     wsl_hint = ""
     if platform != "windows" and caps.get("managed_ready"):
-        probe = _pkg().ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30, read_only_transport=True)
+        probe = transport.ssh_call(probe_host, "probe_init", {"root": root_cfg}, timeout=30, read_only_transport=True)
         caps = {
             **caps,
-            "resolved_root": probe["resolved_root"],
+            "root_resolved": probe["resolved_root"],
             "root_state": probe.get("root_state", "unknown"),
             "root_error": probe.get("root_error", ""),
             "root_validation": "worker_authoritative",
@@ -477,7 +474,7 @@ def op_init(
         if host_name in existing_hosts and not force:
             raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --force to update")
 
-    probe = _pkg().op_host_probe(clean_target, port=port, root=root_cfg, ssh_mux=ssh_mux, config=cfg_path)
+    probe = op_host_probe(clean_target, port=port, root=root_cfg, ssh_mux=ssh_mux, config=cfg_path)
     caps = probe.get("capabilities", {})
     platform = probe.get("platform", caps.get("platform", "unknown"))
     if platform == "windows":
@@ -505,7 +502,7 @@ def op_init(
             + (f" ({', '.join(missing_managed)})" if missing_managed else "")
             + "; host added for direct shell usage (remote-run shell) only"
         )
-    up = _pkg().op_host_upsert(
+    up = op_host_upsert(
         host_name,
         ssh=clean_target,
         port=port,

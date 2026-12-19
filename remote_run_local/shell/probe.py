@@ -16,12 +16,6 @@ from remote_run_local.shell.wrapper import _remote_path_expr, _shell_quote
 from remote_run_local.shell.windows import _probe_windows, windows_capabilities
 
 
-def _ssh_stream(*args, **kwargs):
-    """Resolve ssh_run_stream through the shell package so both shell.* and transport.* patches work."""
-    import remote_run_local.shell as _shell_pkg
-    return _shell_pkg.ssh_run_stream(*args, **kwargs)
-
-
 def _empty_tools() -> dict:
     return {
         "sh": None, "bash": None, "tmux": None, "rsync": None, "python3": None,
@@ -31,28 +25,44 @@ def _empty_tools() -> dict:
 
 
 def _emit_probe_header(add, paths: list[str]) -> None:
+    add("LC_ALL=C; export LC_ALL")
     add("IFS=' \t\n'")
     if paths:
         expr_parts = [_remote_path_expr(p) for p in paths]
         add("PATH=" + ":".join(expr_parts) + ':"$PATH"')
         add("export PATH")
-    add("__rr_emit() { printf 'RR\\t%s\\t%s\\n' \"$1\" \"$2\"; }")
-    add("__rr_clean() { printf '%s' \"$1\" | tr '\\t\\r\\n' '   ' 2>/dev/null || printf '%s' \"$1\"; }")
+    add("__rr_tab='\t'")
+    add("__rr_nl='\n'")
+    add("__rr_sanitize() {")
+    add("  case \"$1\" in")
+    add("    *\"$__rr_tab\"*|*\"$__rr_nl\"*)")
+    add("      __rr_v=$(printf '%s' \"$1\" | tr '\\t\\r\\n' '   ' 2>/dev/null || printf '%s' \"$1\")")
+    add("      ;;")
+    add("    *) __rr_v=$1 ;;")
+    add("  esac")
+    add("}")
+    add("__rr_emit() { __rr_sanitize \"$2\"; printf 'RR\\t%s\\t%s\\n' \"$1\" \"$__rr_v\"; }")
     add("__rr_emit begin 1")
 
 
 def _emit_probe_identity(add) -> None:
-    add("__rr_u=$(uname -s 2>/dev/null)")
-    add("__rr_r=$(uname -r 2>/dev/null)")
-    add("__rr_m=$(uname -m 2>/dev/null)")
-    add("__rr_host=$(uname -n 2>/dev/null)")
+    add("__rr_un=$(uname -snrm 2>/dev/null)")
+    add("set -f; set -- $__rr_un; set +f")
+    add("if [ \"$#\" -ge 4 ]; then")
+    add("  __rr_u=$1; __rr_host=$2; __rr_r=$3; __rr_m=$4")
+    add("else")
+    add("  __rr_u=$(uname -s 2>/dev/null)")
+    add("  __rr_r=$(uname -r 2>/dev/null)")
+    add("  __rr_m=$(uname -m 2>/dev/null)")
+    add("  __rr_host=$(uname -n 2>/dev/null)")
+    add("fi")
     add("__rr_user=$(id -un 2>/dev/null)")
-    add("__rr_emit uname_s \"$(__rr_clean \"$__rr_u\")\"")
-    add("__rr_emit uname_r \"$(__rr_clean \"$__rr_r\")\"")
-    add("__rr_emit arch \"$(__rr_clean \"$__rr_m\")\"")
-    add("__rr_emit hostname \"$(__rr_clean \"$__rr_host\")\"")
-    add("__rr_emit user \"$(__rr_clean \"$__rr_user\")\"")
-    add("__rr_emit home \"$(__rr_clean \"$HOME\")\"")
+    add("__rr_emit uname_s \"$__rr_u\"")
+    add("__rr_emit uname_r \"$__rr_r\"")
+    add("__rr_emit arch \"$__rr_m\"")
+    add("__rr_emit hostname \"$__rr_host\"")
+    add("__rr_emit user \"$__rr_user\"")
+    add("__rr_emit home \"$HOME\"")
     add("__rr_os=''")
     add("if [ -r /etc/os-release ]; then")
     add("  while IFS='=' read -r __k __v; do")
@@ -65,10 +75,11 @@ def _emit_probe_identity(add) -> None:
     add("  done < /etc/os-release")
     add("fi")
     add("[ -n \"$__rr_os\" ] || __rr_os=\"$__rr_u $__rr_r\"")
-    add("__rr_emit os_name \"$(__rr_clean \"$__rr_os\")\"")
+    add("__rr_emit os_name \"$__rr_os\"")
     add("__rr_wsl=0")
     add("if [ -r /proc/version ]; then")
-    add("  __rr_pv=$(cat /proc/version 2>/dev/null)")
+    add("  __rr_pv=''")
+    add("  IFS= read -r __rr_pv < /proc/version 2>/dev/null")
     add("  case \"$__rr_pv\" in *Microsoft*|*microsoft*|*WSL*) __rr_wsl=1 ;; esac")
     add("fi")
     add("__rr_emit is_wsl \"$__rr_wsl\"")
@@ -81,27 +92,30 @@ def _emit_probe_tools(add) -> None:
     add("__rr_wcp=$(command -v wc 2>/dev/null)")
     add("case \"$__rr_wcp\" in /*) ;; *) __rr_wcp='' ;; esac")
     add("__rr_emit tool.wc \"$__rr_wcp\"")
+    add("__rr_py=''")
     add("for __rr_t in sh bash tmux rsync python3 timeout nvidia-smi; do")
     add("  __rr_p=$(command -v \"$__rr_t\" 2>/dev/null)")
     add("  case \"$__rr_p\" in /*) ;; *) __rr_p='' ;; esac")
-    add("  __rr_emit \"tool.$__rr_t\" \"$(__rr_clean \"$__rr_p\")\"")
+    add("  [ \"$__rr_t\" = python3 ] && __rr_py=$__rr_p")
+    add("  __rr_emit \"tool.$__rr_t\" \"$__rr_p\"")
     add("done")
     add("__rr_env0=unsupported")
     add("if [ -n \"$__rr_envp\" ] && [ -x \"$__rr_envp\" ]; then")
     add("  if \"$__rr_envp\" -0 >/dev/null 2>&1; then __rr_env0=ok; fi")
     add("fi")
     add("__rr_emit env0 \"$__rr_env0\"")
-    add("__rr_py=$(command -v python3 2>/dev/null)")
     add("__rr_py_ver=''")
     add("if [ -n \"$__rr_py\" ]; then")
-    add("  __rr_py_ver=$(\"$__rr_py\" -c 'import sys;print(\"%d.%d.%d\"%sys.version_info[:3])' 2>/dev/null)")
+    add("  __rr_py_ver=$(\"$__rr_py\" -I -B -V 2>&1)")
+    add("  __rr_py_ver=${__rr_py_ver#Python }")
+    add("  __rr_py_ver=${__rr_py_ver%% *}")
     add("fi")
-    add("__rr_emit python_version \"$(__rr_clean \"$__rr_py_ver\")\"")
+    add("__rr_emit python_version \"$__rr_py_ver\"")
     add("__rr_n=''")
     add("if command -v nproc >/dev/null 2>&1; then __rr_n=$(nproc 2>/dev/null); fi")
     add("if [ -z \"$__rr_n\" ]; then __rr_n=$(getconf _NPROCESSORS_ONLN 2>/dev/null); fi")
     add("if [ -z \"$__rr_n\" ]; then case \"$__rr_u\" in Darwin) __rr_n=$(sysctl -n hw.ncpu 2>/dev/null) ;; esac; fi")
-    add("__rr_emit cpu_count \"$(__rr_clean \"$__rr_n\")\"")
+    add("__rr_emit cpu_count \"$__rr_n\"")
     add("__rr_mt=0; __rr_ma=0")
     add("if [ -r /proc/meminfo ]; then")
     add("  while read -r __k __v __rest; do")
@@ -115,9 +129,14 @@ def _emit_probe_tools(add) -> None:
     add("__rr_load=''")
     add("if [ -r /proc/loadavg ]; then read -r __l1 __l2 __l3 __rest < /proc/loadavg 2>/dev/null; __rr_load=\"$__l1 $__l2 $__l3\"; fi")
     add("if [ -z \"$__rr_load\" ]; then __rr_load=$(sysctl -n vm.loadavg 2>/dev/null); fi")
-    add("__rr_emit loadavg \"$(__rr_clean \"$__rr_load\")\"")
+    add("__rr_emit loadavg \"$__rr_load\"")
     add("if command -v df >/dev/null 2>&1; then")
-    add("  df -Pk 2>/dev/null | while IFS= read -r __line; do __rr_emit fs \"$(__rr_clean \"$__line\")\"; done")
+    add("  __rr_dfc=0")
+    add("  df -Pk 2>/dev/null | while IFS= read -r __line; do")
+    add("    __rr_emit fs \"$__line\"")
+    add("    __rr_dfc=$((__rr_dfc + 1))")
+    add("    [ \"$__rr_dfc\" -ge 128 ] && break")
+    add("  done")
     add("fi")
 
 
@@ -127,7 +146,7 @@ def _emit_probe_root_inspection(add, root_cfg: str) -> None:
     add("while [ \"$__rr_root_norm\" != \"/\" ] && [ \"${__rr_root_norm%/}\" != \"$__rr_root_norm\" ]; do __rr_root_norm=${__rr_root_norm%/}; done")
     add("__rr_home_norm=$HOME")
     add("while [ \"$__rr_home_norm\" != \"/\" ] && [ \"${__rr_home_norm%/}\" != \"$__rr_home_norm\" ]; do __rr_home_norm=${__rr_home_norm%/}; done")
-    add("__rr_emit root_resolved \"$(__rr_clean \"$__rr_root_norm\")\"")
+    add("__rr_emit root_resolved \"$__rr_root_norm\"")
     add("__rr_root_state=unknown")
     add("__rr_root_error=''")
     add("__rr_root_unsafe=0")
@@ -156,17 +175,24 @@ def _emit_probe_root_inspection(add, root_cfg: str) -> None:
     add("  __rr_root_state=invalid; __rr_root_error='invalid v2 ownership marker: symlink'")
     add("elif [ -e \"$__rr_marker\" ]; then")
     add("  if [ -f \"$__rr_marker\" ] && [ -O \"$__rr_marker\" ] && [ -s \"$__rr_marker\" ]; then")
-    add("    __rr_marker_text=$(cat \"$__rr_marker\" 2>/dev/null)")
+    add("    __rr_marker_text=''; __rr_ml=0")
+    add("    while IFS= read -r __rr_mline || [ -n \"$__rr_mline\" ]; do")
+    add("      __rr_marker_text=\"$__rr_marker_text$__rr_mline \"")
+    add("      __rr_ml=$((__rr_ml + 1))")
+    add("      [ \"$__rr_ml\" -ge 32 ] && break")
+    add("    done < \"$__rr_marker\"")
+    add("    __rr_m_ok=0")
     add("    case \"$__rr_marker_text\" in")
-    add('      *"schema_version"*2*"created_at"*|*"created_at"*"schema_version"*2*) __rr_root_state=ready ;;')
-    add("      *) __rr_root_state=invalid; __rr_root_error='invalid v2 ownership marker: schema' ;;")
+    add('      *"\\"schema_version\\": 2"[!0-9]*|*"\\"schema_version\\":2"[!0-9]*)')
+    add('        case "$__rr_marker_text" in *"\\"created_at\\":"*) __rr_m_ok=1 ;; esac ;;')
     add("    esac")
+    add("    if [ \"$__rr_m_ok\" = \"1\" ]; then __rr_root_state=ready; else __rr_root_state=invalid; __rr_root_error='invalid v2 ownership marker: schema'; fi")
     add("  else")
     add("    __rr_root_state=invalid; __rr_root_error='invalid v2 ownership marker: not a regular user-owned file'")
     add("  fi")
     add("elif [ -e \"$__rr_root_norm\" ]; then")
     add("  if [ -d \"$__rr_root_norm\" ]; then")
-    add("    if [ -n \"$(ls -A \"$__rr_root_norm\" 2>/dev/null)\" ]; then __rr_root_state=invalid; __rr_root_error='non-empty unmanaged remote root'; else __rr_root_state=pending; fi")
+    add("    if ls -A \"$__rr_root_norm\" 2>/dev/null | { IFS= read -r __rr_first; [ -n \"$__rr_first\" ]; }; then __rr_root_state=invalid; __rr_root_error='non-empty unmanaged remote root'; else __rr_root_state=pending; fi")
     add("  else __rr_root_state=invalid; __rr_root_error='configured root is not a directory'; fi")
     add("else")
     add("  __rr_root_state=pending")
@@ -185,7 +211,7 @@ def _emit_probe_root_inspection(add, root_cfg: str) -> None:
     add("  fi")
     add("fi")
     add("__rr_emit root_state \"$__rr_root_state\"")
-    add("__rr_emit root_error \"$(__rr_clean \"$__rr_root_error\")\"")
+    add("__rr_emit root_error \"$__rr_root_error\"")
 
 
 def _emit_probe_check_cmd_script(add, check_cmds: list[str] | tuple[str, ...]) -> None:
@@ -195,19 +221,28 @@ def _emit_probe_check_cmd_script(add, check_cmds: list[str] | tuple[str, ...]) -
     add("  case \"$__s\" in")
     add("    */*|~*)")
     add("      __kind=literal_path")
-    add("      case \"$__s\" in ~*) __res=\"$HOME/${__s#\\~/}\" ;; *) __res=$__s ;; esac")
-    add("      if [ -e \"$__res\" ]; then")
-    add("        if [ -f \"$__res\" ]; then")
-    add("          if [ -x \"$__res\" ]; then __ok=1; __reason=ok; else __reason=not_executable; fi")
-    add("        else __reason=not_regular_file; fi")
-    add("      else __reason=not_found; fi")
+    add("      case \"$__s\" in")
+    add("        '~') __res=$HOME ;;")
+    add("        '~/'*) __res=\"$HOME/${__s#~/}\" ;;")
+    add("        '~'*) __res=''; __reason=unsupported_tilde_user ;;")
+    add("        *) __res=$__s ;;")
+    add("      esac")
+    add("      if [ -n \"$__res\" ]; then")
+    add("        if [ -e \"$__res\" ]; then")
+    add("          if [ -f \"$__res\" ]; then")
+    add("            if [ -x \"$__res\" ]; then __ok=1; __reason=ok; else __reason=not_executable; fi")
+    add("          else __reason=not_regular_file; fi")
+    add("        else __reason=not_found; fi")
+    add("      fi")
     add("      ;;")
     add("    *)")
     add("      __p=$(command -v \"$__s\" 2>/dev/null)")
     add("      case \"$__p\" in /*) __ok=1; __reason=ok; __res=$__p ;; *) __res=''; __ok=0; __reason=not_found_in_path ;; esac")
     add("      ;;")
     add("  esac")
-    add("  printf 'RR\\tcmd\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$(__rr_clean \"$__s\")\" \"$__ok\" \"$(__rr_clean \"$__res\")\" \"$__reason\" \"$__kind\"")
+    add("  __rr_sanitize \"$__s\"; __cs=$__rr_v")
+    add("  __rr_sanitize \"$__res\"; __cr=$__rr_v")
+    add("  printf 'RR\\tcmd\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$__cs\" \"$__ok\" \"$__cr\" \"$__reason\" \"$__kind\"")
     add("}")
     for spec in check_cmds:
         if not isinstance(spec, str) or not spec or any(ord(c) < 32 for c in spec):
@@ -226,14 +261,15 @@ def _emit_probe_check_path_script(add, check_paths: list | tuple) -> None:
     add("    if [ -d \"$__target\" ]; then")
     add("      __kind=dir")
     add("      if [ -r \"$__target\" ] && [ -x \"$__target\" ]; then")
-    add("        if [ -n \"$(ls -A \"$__target\" 2>/dev/null)\" ]; then __ok=1; __nonempty=1; __reason=ok; else __reason=empty_dir; fi")
+    add("        if ls -A \"$__target\" 2>/dev/null | { IFS= read -r __rr_first; [ -n \"$__rr_first\" ]; }; then __ok=1; __nonempty=1; __reason=ok; else __reason=empty_dir; fi")
     add("      else __reason=unreadable; fi")
     add("    elif [ -f \"$__target\" ]; then")
     add("      __kind=file")
     add("      if [ -r \"$__target\" ]; then __ok=1; __reason=ok; else __reason=unreadable; fi")
     add("    else __kind=other; __reason=not_file_or_dir; fi")
     add("  fi")
-    add("  printf 'RR\\tpath\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$(__rr_clean \"$__inp\")\" \"$__ok\" \"$__exists\" \"$__kind\" \"$__reason\" \"$__nonempty\"")
+    add("  __rr_sanitize \"$__inp\"")
+    add("  printf 'RR\\tpath\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$__rr_v\" \"$__ok\" \"$__exists\" \"$__kind\" \"$__reason\" \"$__nonempty\"")
     add("}")
     for item in check_paths:
         if isinstance(item, dict):
@@ -291,10 +327,11 @@ def _parse_probe_output(stdout_text: str) -> dict:
     path_rows: list[dict] = []
     seen_begin = False
     seen_end = False
-    for line in stdout_text.splitlines():
+    for raw_line in stdout_text.split("\n"):
+        line = raw_line.rstrip("\r")
         if not line.startswith("RR\t"):
             continue
-        parts = line.split("\t")
+        parts = [p.replace("\r", " ") for p in line.split("\t")]
         tag = parts[1] if len(parts) > 1 else ""
         if tag == "begin":
             seen_begin = True
@@ -470,18 +507,20 @@ def _build_posix_capabilities(parsed: dict, root_cfg: str) -> dict:
         "env -0": env0_ok,
         "nvidia-smi": raw_tools.get("nvidia_smi"),
     }
-    py_ver = kv.get("python_version", "")
+    py_ver = kv.get("python_version", "").strip()
+    if py_ver.startswith("Python "):
+        py_ver = py_ver[len("Python "):].split()[0]
     py_tuple: tuple[int, ...] = ()
     if py_ver:
         try:
             py_tuple = tuple(int(x) for x in py_ver.split(".")[:2])
         except ValueError:
             py_tuple = ()
-    worker_ok = bool(py_ver) and py_tuple >= (3, 11)
+    worker_ok = bool(py_ver) and py_tuple >= (3, 8)
     shell_ready = platform == "posix" and parsed["complete"]
     missing_managed = [t for t in ("bash", "tmux", "rsync") if not raw_tools.get(t)]
     if not worker_ok:
-        missing_managed.append("python3>=3.11")
+        missing_managed.append("python3>=3.8")
     managed_ready = bool(shell_ready and not missing_managed)
     resources = _probe_resources(kv, parsed["fs_lines"], uname_s, is_wsl)
     notes: list[str] = []
@@ -578,7 +617,7 @@ def _probe_incomplete_capabilities(root_cfg: str, *, truncated: bool, notes: lis
         complete=False,
         truncated=truncated,
         tools=_empty_tools(),
-        missing_managed_tools=["bash", "tmux", "rsync", "python3>=3.11"],
+        missing_managed_tools=["bash", "tmux", "rsync", "python3>=3.8"],
         python_version="",
         resources={},
         root_state="unknown",
@@ -613,7 +652,7 @@ def probe_host_capabilities(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError(f"shell capability probe timed out after {timeout:g}s")
-    res = _ssh_stream(
+    res = transport.ssh_run_stream(
         host_cfg,
         SHELL_COMMAND_SH,
         stdin_bytes=script,

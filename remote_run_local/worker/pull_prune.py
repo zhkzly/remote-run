@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -26,13 +27,13 @@ from remote_run_local.core import (
     is_hard_excluded,
     match_pattern,
     open_lock,
-    pid_alive,
+    path_is_relative_to,
     private_directory,
     read_json,
     rel_path,
     remote_rsync_info,
+    run_process_alive,
     session_name,
-    single_pid_alive,
     validate_pattern,
     workspace_file,
     write_json,
@@ -44,6 +45,62 @@ from remote_run_local.worker.workspace import (
     active_runs_for_project,
     validate_remote_shared_dir,
 )
+def _walk_pinned_dir(
+    start_fd: int,
+    rel_prefix: str,
+    *,
+    base_dir: Path,
+    allowed_root: Path,
+    private_path,
+    seen: set[str],
+    out_files: list[str],
+    resolve_relative_to_base: bool = False,
+) -> int:
+    """FD-safe O_NOFOLLOW walk of a pinned directory with consistent sensitive-file filtering and dedup."""
+    found = 0
+    stack_dirs: list[tuple[int, str]] = [(start_fd, rel_prefix)]
+    try:
+        while stack_dirs:
+            cur_fd, cur_rel = stack_dirs.pop()
+            sub_dirs: list[tuple[int, str]] = []
+            try:
+                for name in sorted(os.listdir(cur_fd)):
+                    child_rel = f"{cur_rel}/{name}" if cur_rel else name
+                    if is_hard_excluded(child_rel) or _is_private_remote_run_state(child_rel):
+                        continue
+                    st_ent = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st_ent.st_mode):
+                        continue
+                    if stat.S_ISDIR(st_ent.st_mode):
+                        sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        sub_dirs.append((sub_fd, child_rel))
+                    elif stat.S_ISREG(st_ent.st_mode):
+                        if resolve_relative_to_base:
+                            candidate_res = (base_dir / Path(child_rel).relative_to(rel_prefix)).resolve()
+                        else:
+                            candidate_res = (allowed_root / child_rel).resolve()
+                        if not private_path(candidate_res) and path_is_relative_to(candidate_res, allowed_root):
+                            found += 1
+                            if child_rel not in seen:
+                                seen.add(child_rel)
+                                out_files.append(child_rel)
+                for pair in reversed(sub_dirs):
+                    stack_dirs.append(pair)
+            except BaseException:
+                for sfd, _ in sub_dirs:
+                    with suppress(OSError):
+                        os.close(sfd)
+                raise
+            finally:
+                os.close(cur_fd)
+    except BaseException:
+        for rem_fd, _ in stack_dirs:
+            with suppress(OSError):
+                os.close(rem_fd)
+        raise
+    return found
+
+
 def eligible_pull_files(
     job: Path,
     workdir: str,
@@ -81,7 +138,7 @@ def eligible_pull_files(
                 target = art_root / rel_art
                 if target.is_symlink() or not target.is_file():
                     raise ValueError(f"Requested artifact missing or not a regular file: {raw_art!r}")
-                if not target.resolve().is_relative_to(art_resolved):
+                if not path_is_relative_to(target.resolve(), art_resolved):
                     raise ValueError(f"Requested artifact escapes artifacts directory: {raw_art!r}")
                 rel_job = f"artifacts/{rel_art}"
                 if rel_job not in seen_art:
@@ -93,7 +150,7 @@ def eligible_pull_files(
             for item in sorted(art_root.rglob("*")):
                 if item.is_symlink() or not item.is_file():
                     continue
-                if not item.resolve().is_relative_to(art_resolved):
+                if not path_is_relative_to(item.resolve(), art_resolved):
                     continue
                 rel_art = item.relative_to(art_root).as_posix()
                 rel_job = f"artifacts/{rel_art}"
@@ -131,38 +188,13 @@ def eligible_pull_files(
             remote_controls.append(locks_dir.resolve())
 
         def private_path(path: Path) -> bool:
-            return any(path.is_relative_to(control_path) for control_path in remote_controls)
+            return any(path_is_relative_to(path, control_path) for control_path in remote_controls)
 
-        def walk_pinned_dir(base_dir: Path, rel_prefix: str, allowed_root: Path) -> None:
-            dir_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                stack_dirs: list[tuple[int, str]] = [(dir_fd, rel_prefix)]
-                while stack_dirs:
-                    cur_fd, cur_rel = stack_dirs.pop()
-                    try:
-                        entries = sorted(os.listdir(cur_fd))
-                        sub_dirs: list[tuple[int, str]] = []
-                        for name in entries:
-                            st_ent = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-                            child_rel = f"{cur_rel}/{name}" if cur_rel else name
-                            if stat.S_ISLNK(st_ent.st_mode):
-                                continue
-                            if stat.S_ISDIR(st_ent.st_mode):
-                                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-                                sub_dirs.append((sub_fd, child_rel))
-                            elif stat.S_ISREG(st_ent.st_mode):
-                                candidate_res = (allowed_root / child_rel).resolve() if allowed_root == wroot else (base_dir / Path(child_rel).relative_to(rel_prefix)).resolve()
-                                if not private_path(candidate_res) and candidate_res.is_relative_to(allowed_root):
-                                    workdir_files.append(child_rel)
-                        for pair in reversed(sub_dirs):
-                            stack_dirs.append(pair)
-                    finally:
-                        os.close(cur_fd)
-            except BaseException:
-                raise
-
+        seen_wd: set[str] = set()
         for raw_rel in extra_paths:
             rel = rel_path(raw_rel, "pull path")
+            if is_hard_excluded(rel) or _is_private_remote_run_state(rel):
+                raise ValueError(f"Refusing security-excluded pull path: {raw_rel!r}")
             # Check if rel enters a registered workspace share link (pinning to shared root without following arbitrary symlinks).
             matched_share = next(
                 (s_rel for s_rel in registered_shares if rel == s_rel or rel.startswith(s_rel + "/")),
@@ -177,35 +209,55 @@ def eligible_pull_files(
                 sub_rel = rel[len(matched_share):].lstrip("/")
                 base_target = (sroot / matched_share / sub_rel) if sub_rel else (sroot / matched_share)
                 # Ensure no symlink hops under sroot.
-                with workspace_file(sroot, f"{matched_share}/{sub_rel}" if sub_rel else matched_share) as (s_fd, s_leaf):
-                    st_t = os.stat(s_leaf, dir_fd=s_fd, follow_symlinks=False)
-                    if stat.S_ISLNK(st_t.st_mode):
-                        raise ValueError(f"Requested workspace path cannot be a symlink: {raw_rel!r}")
-                if not base_target.exists():
-                    raise ValueError(f"Requested workspace path missing: {raw_rel!r}")
-                resolved = base_target.resolve()
-                if private_path(resolved) or not resolved.is_relative_to(sroot):
-                    raise ValueError(f"Path escapes workspace shared root: {raw_rel!r}")
-                if stat.S_ISDIR(st_t.st_mode):
-                    walk_pinned_dir(base_target, rel, sroot)
-                elif stat.S_ISREG(st_t.st_mode):
-                    workdir_files.append(rel)
+                start_fd: int | None = None
+                try:
+                    with workspace_file(sroot, f"{matched_share}/{sub_rel}" if sub_rel else matched_share) as (s_fd, s_leaf):
+                        st_t = os.stat(s_leaf, dir_fd=s_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st_t.st_mode):
+                            raise ValueError(f"Requested workspace path cannot be a symlink: {raw_rel!r}")
+                        resolved = base_target.resolve()
+                        if private_path(resolved) or not path_is_relative_to(resolved, sroot):
+                            raise ValueError(f"Path escapes workspace shared root: {raw_rel!r}")
+                        if stat.S_ISDIR(st_t.st_mode):
+                            start_fd = os.open(s_leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=s_fd)
+                        elif stat.S_ISREG(st_t.st_mode):
+                            if rel not in seen_wd:
+                                seen_wd.add(rel)
+                                workdir_files.append(rel)
+                except FileNotFoundError as exc:
+                    raise ValueError(f"Requested workspace path missing: {raw_rel!r}") from exc
+                if start_fd is not None:
+                    _walk_pinned_dir(
+                        start_fd, rel,
+                        base_dir=base_target, allowed_root=sroot,
+                        private_path=private_path, seen=seen_wd, out_files=workdir_files,
+                        resolve_relative_to_base=True,
+                    )
             else:
+                start_fd = None
                 try:
                     with workspace_file(wroot, rel) as (p_fd, leaf):
                         st_t = os.stat(leaf, dir_fd=p_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st_t.st_mode):
+                            raise ValueError(f"Requested workspace path cannot be an arbitrary symlink: {raw_rel!r}")
+                        target = wroot / rel
+                        resolved = target.resolve()
+                        if private_path(resolved) or not path_is_relative_to(resolved, wroot):
+                            raise ValueError(f"Path escapes workspace: {raw_rel!r}")
+                        if stat.S_ISDIR(st_t.st_mode):
+                            start_fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=p_fd)
+                        elif stat.S_ISREG(st_t.st_mode):
+                            if rel not in seen_wd:
+                                seen_wd.add(rel)
+                                workdir_files.append(rel)
                 except FileNotFoundError as exc:
                     raise ValueError(f"Requested workspace path missing: {raw_rel!r}") from exc
-                if stat.S_ISLNK(st_t.st_mode):
-                    raise ValueError(f"Requested workspace path cannot be an arbitrary symlink: {raw_rel!r}")
-                target = wroot / rel
-                resolved = target.resolve()
-                if private_path(resolved) or not resolved.is_relative_to(wroot):
-                    raise ValueError(f"Path escapes workspace: {raw_rel!r}")
-                if stat.S_ISDIR(st_t.st_mode):
-                    walk_pinned_dir(target, rel, wroot)
-                elif stat.S_ISREG(st_t.st_mode):
-                    workdir_files.append(rel)
+                if start_fd is not None:
+                    _walk_pinned_dir(
+                        start_fd, rel,
+                        base_dir=wroot / rel, allowed_root=wroot,
+                        private_path=private_path, seen=seen_wd, out_files=workdir_files,
+                    )
     return job_files, workdir_files, skipped
 
 
@@ -235,7 +287,7 @@ def eligible_shared_pull_files(
         remote_controls.append(locks_dir.resolve())
 
     def private_path(path: Path) -> bool:
-        return any(path.is_relative_to(control_path) for control_path in remote_controls)
+        return any(path_is_relative_to(path, control_path) for control_path in remote_controls)
 
     files: list[str] = []
     seen: set[str] = set()
@@ -250,7 +302,7 @@ def eligible_shared_pull_files(
                     raise ValueError(f"Requested shared path cannot be a symlink: {raw_rel!r}")
                 target = sroot / rel
                 resolved = target.resolve()
-                if private_path(resolved) or not resolved.is_relative_to(sroot):
+                if private_path(resolved) or not path_is_relative_to(resolved, sroot):
                     raise ValueError(f"Path escapes shared root: {raw_rel!r}")
                 if stat.S_ISREG(st_t.st_mode):
                     if rel not in seen:
@@ -265,44 +317,11 @@ def eligible_shared_pull_files(
         except NotADirectoryError as exc:
             raise ValueError(f"Symlink or non-directory parent in shared pull path: {raw_rel!r}") from exc
 
-        found_under_dir = 0
-        stack_dirs: list[tuple[int, str]] = [(start_fd, rel)]
-        try:
-            while stack_dirs:
-                cur_fd, cur_rel = stack_dirs.pop()
-                sub_dirs: list[tuple[int, str]] = []
-                try:
-                    for name in sorted(os.listdir(cur_fd)):
-                        child_rel = f"{cur_rel}/{name}"
-                        if is_hard_excluded(child_rel) or _is_private_remote_run_state(child_rel):
-                            continue
-                        st_ent = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-                        if stat.S_ISLNK(st_ent.st_mode):
-                            continue
-                        if stat.S_ISDIR(st_ent.st_mode):
-                            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-                            sub_dirs.append((sub_fd, child_rel))
-                        elif stat.S_ISREG(st_ent.st_mode):
-                            candidate_res = (sroot / child_rel).resolve()
-                            if not private_path(candidate_res) and candidate_res.is_relative_to(sroot):
-                                found_under_dir += 1
-                                if child_rel not in seen:
-                                    seen.add(child_rel)
-                                    files.append(child_rel)
-                    for pair in reversed(sub_dirs):
-                        stack_dirs.append(pair)
-                except BaseException:
-                    for sfd, _ in sub_dirs:
-                        with suppress(OSError):
-                            os.close(sfd)
-                    raise
-                finally:
-                    os.close(cur_fd)
-        except BaseException:
-            for rem_fd, _ in stack_dirs:
-                with suppress(OSError):
-                    os.close(rem_fd)
-            raise
+        found_under_dir = _walk_pinned_dir(
+            start_fd, rel,
+            base_dir=sroot / rel, allowed_root=sroot,
+            private_path=private_path, seen=seen, out_files=files,
+        )
         if found_under_dir == 0:
             raise ValueError(f"No pullable regular files found under shared path: {raw_rel!r}")
 
@@ -383,7 +402,7 @@ def prune_runs(root: Path, host_name: str, days: float, apply_del: bool, trusted
             if raw_st.get("run_id") != child.name or not isinstance(raw_req.get("host"), str) or not raw_req["host"]:
                 record_skip(child, "unrecognized_metadata")
                 continue
-            if single_pid_alive(raw_st.get("worker_pid")) or pid_alive(raw_st.get("child_pgid")):
+            if run_process_alive(raw_st):
                 continue
             mtime = original.st_mtime
             if mtime > cutoff:
@@ -444,6 +463,25 @@ def prune_runs(root: Path, host_name: str, days: float, apply_del: bool, trusted
             pruned.append({"run_id": child.name, "status": status_label, "bytes": sz})
             reclaimed_bytes += sz
 
+    if apply_del:
+        retired_root = root / "retired-runs"
+        if private_directory(retired_root, create=False):
+            stale_cutoff = time.time() - 3600.0
+            for item in list(retired_root.iterdir()):
+                if not re.fullmatch(r"[0-9a-f]{32}", item.name):
+                    continue
+                try:
+                    st_r = item.lstat()
+                    if (
+                        stat.S_ISDIR(st_r.st_mode)
+                        and st_r.st_uid == os.geteuid()
+                        and st_r.st_mtime < stale_cutoff
+                    ):
+                        reclaimed_bytes += dir_size_bytes(item)
+                        shutil.rmtree(item)
+                except OSError:
+                    continue
+
     workspaces = []
     proj_dir = root / "projects"
     if proj_dir.is_dir():
@@ -473,7 +511,7 @@ def _stage_pinned_regular_file(src_root: Path, rel: str, dst_root: Path, *, max_
     """
     with workspace_file(src_root, rel) as (parent_fd, leaf):
         fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
-        with os.fdopen(fd, "rb") as src_stream:
+        try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Pull path changed to non-regular file: {rel!r}")
@@ -481,19 +519,43 @@ def _stage_pinned_regular_file(src_root: Path, rel: str, dst_root: Path, *, max_
                 raise ValueError(f"Artifact {rel!r} grew beyond max_file_mib cap ({max_bytes} bytes)")
             dst = dst_root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            copied = 0
-            with dst.open("wb") as out_stream:
+            out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                copied = 0
+                use_cfr = hasattr(os, "copy_file_range")
                 while True:
-                    chunk = src_stream.read(1024 * 1024)
-                    if not chunk:
+                    chunk_cap = min(16 * 1024 * 1024, max_bytes - copied + 1) if max_bytes > 0 else 16 * 1024 * 1024
+                    if use_cfr:
+                        try:
+                            n = os.copy_file_range(fd, out_fd, chunk_cap)
+                        except OSError as exc:
+                            if exc.errno in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM):
+                                use_cfr = False
+                                continue
+                            raise
+                        if n == 0:
+                            break
+                        copied += n
+                        if max_bytes > 0 and copied > max_bytes:
+                            raise ValueError(f"Artifact {rel!r} exceeded max_file_mib cap during staging")
+                        continue
+                    data = os.read(fd, min(1024 * 1024, chunk_cap))
+                    if not data:
                         break
-                    copied += len(chunk)
+                    copied += len(data)
                     if max_bytes > 0 and copied > max_bytes:
                         raise ValueError(f"Artifact {rel!r} exceeded max_file_mib cap during staging")
-                    out_stream.write(chunk)
+                    view = memoryview(data)
+                    while view:
+                        written = os.write(out_fd, view)
+                        view = view[written:]
+            finally:
+                os.close(out_fd)
             with suppress(OSError):
                 os.chmod(dst, stat.S_IMODE(info.st_mode))
                 os.utime(dst, ns=(info.st_atime_ns, info.st_mtime_ns))
+        finally:
+            os.close(fd)
 
 
 def _is_owned_stage_dir(child: Path, *, prefix: str, marker_name: str, key: str) -> bool:

@@ -12,14 +12,16 @@ import sys
 import time
 from uuid import uuid4
 
+from remote_run_local import transfer, transport
 from remote_run_local.config import resolve_effective_config
-from remote_run_local.core import TERMINAL, identifier, join_remote_path, remote_path
-from remote_run_local.service.state import resolve_config_path
-
-
-def _pkg():
-    import remote_run_local.service as service_pkg
-    return service_pkg
+from remote_run_local.core import MAX_LOG_TAIL_BYTES, TERMINAL, identifier, join_remote_path, remote_path
+from remote_run_local.service.state import (
+    _is_transient_transport_error,
+    _other_bound_hosts,
+    _record_run_host,
+    continuation,
+    resolve_config_path,
+)
 
 
 def op_sync(
@@ -40,7 +42,7 @@ def op_sync(
         max_untracked_mib=max_untracked_mib,
         inspect_dirty=False,
     )
-    return _pkg().sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, dry_run=dry_run)
+    return transfer.sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, dry_run=dry_run)
 
 
 def op_push(
@@ -69,7 +71,7 @@ def op_push(
         workspace_override=workspace,
         inspect_dirty=False,
     )
-    return _pkg().push_data(
+    return transfer.push_data(
         resolved["repo_ctx"]["repo_root"],
         resolved,
         Path(source),
@@ -87,6 +89,7 @@ def wait_for_status(
     run_id: str,
     wait_sec: float,
     *,
+    include_log: bool | str = True,
     offset: int | None = None,
     tail_bytes: int = 8192,
     raw_log: bool = False,
@@ -98,9 +101,11 @@ def wait_for_status(
 ) -> dict:
     if not math.isfinite(wait_sec) or wait_sec < 0:
         raise ValueError("--wait must be a finite non-negative number of seconds")
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
+        raise ValueError(f"--tail-bytes must be an integer between 1 and {MAX_LOG_TAIL_BYTES}")
     status_payload: dict = {
         "run_id": run_id,
-        "include_log": True,
+        "include_log": include_log,
         "offset": offset,
         "tail_bytes": tail_bytes,
         "raw_log": raw_log,
@@ -112,7 +117,7 @@ def wait_for_status(
         status_payload["log_exclude"] = log_exclude
     if return_on_lock_wait_sec is not None:
         status_payload["return_on_lock_wait_sec"] = return_on_lock_wait_sec
-    res = _pkg().ssh_call(
+    res = transport.ssh_call(
         host,
         "status",
         status_payload,
@@ -121,7 +126,7 @@ def wait_for_status(
     )
     res["detached"] = res["status"] not in TERMINAL
     if res["detached"]:
-        res["next_action"] = _pkg().continuation(
+        res["next_action"] = continuation(
             host, run_id, config_path, state=res, other_bound_hosts=other_bound_hosts,
         )
     return res
@@ -148,15 +153,16 @@ def wait_until_done(
     outage_started: float | None = None
     while True:
         try:
-            res = _pkg().wait_for_status(
+            res = wait_for_status(
                 host, run_id, poll_sec,
+                include_log="terminal",
                 offset=offset, tail_bytes=tail_bytes, raw_log=raw_log,
                 log_grep=log_grep, log_exclude=log_exclude, config_path=config_path,
             )
             consecutive_errors = 0
             outage_started = None
         except Exception as exc:
-            if not _pkg()._is_transient_transport_error(exc):
+            if not _is_transient_transport_error(exc):
                 raise
             consecutive_errors += 1
             now_m = time.monotonic()
@@ -165,7 +171,7 @@ def wait_until_done(
             elapsed_outage = now_m - outage_started
             if retry_window == 0 or consecutive_errors > max_retries or elapsed_outage >= retry_window:
                 raise
-            _pkg().evict_ssh_control(host)
+            transport.evict_ssh_control(host)
             delay = min(60.0, 2.0 * (2 ** min(consecutive_errors - 1, 5)))
             delay = min(delay, max(0.5, float(retry_window) - elapsed_outage))
             time.sleep(delay)
@@ -190,7 +196,7 @@ def follow_run(host: dict, run_id: str, *, raw_log: bool = False) -> dict:
     offset = 0
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     while True:
-        res = _pkg().ssh_call(
+        res = transport.ssh_call(
             host,
             "status",
             {
@@ -254,8 +260,8 @@ def _validate_exec_request(
         raise ValueError("shell command cannot contain NUL bytes")
     if not math.isfinite(wait) or wait < 0:
         raise ValueError("wait must be a finite non-negative number of seconds")
-    if tail_bytes < 0:
-        raise ValueError("tail_bytes must be non-negative")
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
+        raise ValueError(f"tail_bytes must be an integer between 1 and {MAX_LOG_TAIL_BYTES}")
     if follow and (wait != 15.0 or tail_bytes != 8192):
         raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
     if no_project and not no_sync:
@@ -315,7 +321,7 @@ def _busy_preflight(
 ) -> dict | None:
     if effective_if_busy != "fail" or not (resolved["gpus"] or (not no_sync and not no_project)):
         return None
-    chk = _pkg().ssh_call(
+    chk = transport.ssh_call(
         host_cfg,
         "check_gpu_locks",
         {
@@ -420,7 +426,7 @@ def _submit_exec_run(
     lease_ctx = (
         nullcontext(None)
         if (no_project and not adhoc_existing)
-        else _pkg().workspace_lease(host_cfg, ws_info["workdir"])
+        else transport.workspace_lease(host_cfg, ws_info["workdir"])
     )
     active_warning: list[str] = []
     with lease_ctx as lease:
@@ -430,7 +436,7 @@ def _submit_exec_run(
         skipped_for_existing_run = False
         sync_manifest_sha = ""
         if not no_sync:
-            synced = _pkg().sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, run_id=chosen_run_id, lease=lease)
+            synced = transfer.sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, run_id=chosen_run_id, lease=lease)
             workdir = synced.get("workdir", workdir)
             skipped_for_existing_run = bool(synced.get("skipped_for_existing_run"))
             sync_manifest_sha = str(synced.get("sync_manifest_sha256") or "")
@@ -452,13 +458,13 @@ def _submit_exec_run(
             shared_dir=shared_dir,
             sync_manifest_sha=sync_manifest_sha,
         )
-        _pkg()._record_run_host(chosen_run_id, host_cfg["name"], cfg_path, ws_info["project_id"])
+        _record_run_host(chosen_run_id, host_cfg["name"], cfg_path, ws_info["project_id"])
         submit_state_box["state"] = "submitting"
         submit_payload: dict = {"run_id": chosen_run_id, "request": request}
         if no_sync and not no_project and resolved["sync_policy"]["shared"]:
             submit_payload["shared_dirs"] = list(resolved["sync_policy"]["shared"])
         try:
-            receipt = _pkg().ssh_call(host_cfg, "submit", submit_payload, **rpc)
+            receipt = transport.ssh_call(host_cfg, "submit", submit_payload, **rpc)
         except Exception as exc:
             msg = str(exc)
             if "exited 1: remote-run:" in msg:
@@ -487,10 +493,10 @@ def _wait_for_exec(
     receipt: dict,
 ) -> dict:
     if follow:
-        return _pkg().follow_run(host_cfg, chosen_run_id, raw_log=raw_log)
+        return follow_run(host_cfg, chosen_run_id, raw_log=raw_log)
     if wait > 0:
         try:
-            return _pkg().wait_for_status(
+            return wait_for_status(
                 host_cfg, chosen_run_id, wait, tail_bytes=tail_bytes, raw_log=raw_log,
                 config_path=cfg_path, other_bound_hosts=other_hosts,
                 return_on_lock_wait_sec=3.0 if wait > 3.0 else None,
@@ -501,7 +507,7 @@ def _wait_for_exec(
                 **receipt,
                 "detached": True,
                 "wait_error": str(exc),
-                "next_action": _pkg().continuation(
+                "next_action": continuation(
                     host_cfg, chosen_run_id, cfg_path, state=receipt, other_bound_hosts=other_hosts,
                 ),
             }
@@ -544,7 +550,7 @@ def _finalize_exec_result(
     out["reused"] = receipt.get("reused", False)
     out["detached"] = out["status"] not in TERMINAL
     if out["detached"]:
-        out["next_action"] = _pkg().continuation(
+        out["next_action"] = continuation(
             host_cfg, chosen_run_id, cfg_path, state=out, other_bound_hosts=other_hosts,
         )
     if active_warning:
@@ -569,7 +575,7 @@ def _resolve_exec_context(
     env_vars: dict[str, str] | None,
     max_untracked_mib: int | None,
 ) -> tuple[Path, dict, dict]:
-    cfg_path = _pkg().resolve_config_path(config)
+    cfg_path = resolve_config_path(config)
     resolved = resolve_effective_config(
         cfg_path,
         repo_dir=None if no_project else Path(repo),  # type: ignore[arg-type]
@@ -648,8 +654,8 @@ def op_exec(
     if busy is not None:
         return busy
     sess_name = identifier(session, "session") if session else ""
-    other_hosts = _pkg()._other_bound_hosts(resolved, host_cfg["name"])
-    resume = _pkg().continuation(host_cfg, chosen_run_id, cfg_path)
+    other_hosts = _other_bound_hosts(resolved, host_cfg["name"])
+    resume = continuation(host_cfg, chosen_run_id, cfg_path)
     submit_state_box = {"state": "before_submit"}
     try:
         receipt, active_warning = _submit_exec_run(
