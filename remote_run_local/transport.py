@@ -25,8 +25,10 @@ import zlib
 from remote_run_local.core import (
     CONTROL_REPLY,
     PROTOCOL_VERSION,
+    STREAM_EVENT_PREFIX,
     _has_other_pgid_members,
     parse_reply,
+    parse_stream_event,
     pid_alive,
     private_directory,
     reply_line,
@@ -116,6 +118,46 @@ def build_ssh_argv(
         argv.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
     if host.get("port"):
         argv.extend(["-p", str(int(host["port"]))])
+    return argv
+
+
+def build_interactive_ssh_argv(host: dict, *, remote_command: str = "", control_mode: str = "auto") -> list[str]:
+    """Build hardened interactive PTY ssh argv (-t, BatchMode=yes, ForwardAgent=no, ClearAllForwardings=yes)."""
+    argv = build_ssh_argv(host, control_mode=control_mode)
+    if "-T" in argv:
+        argv[argv.index("-T")] = "-t"
+    argv.append(host["ssh"])
+    if remote_command:
+        argv.append(remote_command)
+    return argv
+
+
+def build_tunnel_ssh_argv(host: dict, forwards: list[tuple[int, int]]) -> list[str]:
+    """Build hardened loopback-only port-forwarding ssh argv (-N, ExitOnForwardFailure=yes, 127.0.0.1 only)."""
+    if not forwards:
+        raise ValueError("tunnel requires at least one port forward specification")
+    argv = [
+        "ssh", "-N", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+        "-o", "ConnectionAttempts=1", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+    ]
+    ssh_mux = host.get("ssh_mux", "managed")
+    if ssh_mux not in ("managed", "config", "off"):
+        raise ValueError(f"Invalid host ssh_mux: {ssh_mux!r}")
+    if os.environ.get("REMOTE_RUN_SSH_CONTROL", "1") == "0" or ssh_mux != "config":
+        argv.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+    if host.get("port"):
+        argv.extend(["-p", str(int(host["port"]))])
+    for local_port, remote_port in forwards:
+        if (
+            isinstance(local_port, bool) or not isinstance(local_port, int) or not (1 <= local_port <= 65535)
+            or isinstance(remote_port, bool) or not isinstance(remote_port, int) or not (1 <= remote_port <= 65535)
+        ):
+            raise ValueError(f"Invalid tunnel port pair ({local_port}, {remote_port}); ports must be 1..65535")
+        argv.extend(["-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"])
+    argv.append(host["ssh"])
     return argv
 
 
@@ -712,7 +754,7 @@ def ssh_run_stream(
     client process group terminated. Timeout guarantees only a hard local
     wall-clock deadline and termination of the local SSH client group: channel
     close gives a best-effort remote SIGHUP, and detached/nohup remote processes
-    may survive. Use managed ``remote-run exec --timeout`` when enforced remote
+    may survive. Use managed ``remote-run run --timeout`` when enforced remote
     PGID cleanup is required.
 
     The writer thread has sole ownership of ``proc.stdin`` (including closing it);
@@ -1084,6 +1126,151 @@ def ssh_call(
         if populate and cache_key is not None:
             _COLD_WORKER_CACHE.discard(cache_key)
     return parse_reply(raw)
+
+
+def ssh_call_stream(
+    host: dict,
+    action: str,
+    data: dict,
+    *,
+    on_event,
+    read_only_transport: bool = True,
+    control_mode: str | None = None,
+    idle_timeout: float = 45.0,
+) -> None:
+    """Single-connection streaming worker RPC invoking on_event(dict) per framed stream line."""
+    ctl_mode = control_mode if control_mode is not None else ("reuse" if read_only_transport else "auto")
+    cache_enabled = os.environ.get("REMOTE_RUN_WORKER_CACHE", "1") != "0"
+    use_cache = cache_enabled and bool(host.get("root"))
+    cache_key = (str(host.get("ssh", "")), str(host.get("root", "")), worker_digest()) if use_cache else None
+    skip_cold_ro = bool(use_cache and read_only_transport and cache_key in _COLD_WORKER_CACHE)
+    miss_line = f"{CACHE_MISS_PREFIX}{worker_digest()}"
+    attempts = (
+        ((False, False), (True, not read_only_transport))
+        if (use_cache and not skip_cold_ro)
+        else ((True, cache_enabled and not read_only_transport),)
+    )
+    max_line_bytes = 2 * 1024 * 1024
+
+    for include_script, populate_cache in attempts:
+        argv, payload = control_command(
+            host, action, data,
+            control_mode=ctl_mode,
+            include_script=include_script,
+            populate_cache=populate_cache,
+        )
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            bufsize=0,
+        )
+        payload_bytes = payload.encode("utf-8")
+        stdin_fd = proc.stdin.fileno() if proc.stdin is not None else None
+        writer = threading.Thread(
+            target=_write_stdin_and_close, args=(proc, payload_bytes, stdin_fd), daemon=True,
+        )
+        writer.start()
+
+        selector = selectors.DefaultSelector()
+        assert proc.stdout is not None and proc.stderr is not None
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        open_streams = {"stdout": True, "stderr": True}
+        err_collector = _BoundedStream(MAX_LOCAL_STDERR_BYTES)
+        line_buf = bytearray()
+        cache_missed = False
+        got_any_event = False
+        last_activity = time.monotonic()
+        timed_out = False
+
+        def handle_line(raw_line: bytes) -> None:
+            nonlocal cache_missed, got_any_event, last_activity
+            text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not include_script and not got_any_event and text.strip() == miss_line:
+                cache_missed = True
+                return
+            ev = parse_stream_event(text)
+            if ev is not None:
+                got_any_event = True
+                last_activity = time.monotonic()
+                on_event(ev)
+
+        def on_stdout_chunk(chunk: bytes) -> bool:
+            nonlocal last_activity
+            last_activity = time.monotonic()
+            line_buf.extend(chunk)
+            if len(line_buf) > max_line_bytes:
+                raise RuntimeError("Remote stream line exceeded 2 MiB limit")
+            while True:
+                nl = line_buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw_line = bytes(line_buf[:nl + 1])
+                del line_buf[:nl + 1]
+                handle_line(raw_line)
+                if cache_missed:
+                    return True
+            return False
+
+        try:
+            while open_streams["stdout"] or open_streams["stderr"]:
+                if idle_timeout > 0 and (time.monotonic() - last_activity) >= idle_timeout:
+                    timed_out = True
+                    break
+                wait_s = 0.25 if idle_timeout <= 0 else min(0.25, max(0.02, idle_timeout - (time.monotonic() - last_activity)))
+                for key, _mask in selector.select(wait_s):
+                    stream = key.fileobj
+                    tag = key.data
+                    eof = _drain_fd(
+                        stream.fileno(),
+                        on_stdout_chunk if tag == "stdout" else err_collector.feed,
+                    )
+                    if cache_missed:
+                        break
+                    if eof:
+                        with suppress(Exception):
+                            selector.unregister(stream)
+                        open_streams[tag] = False
+                if cache_missed:
+                    break
+            if not timed_out and not cache_missed and line_buf:
+                handle_line(bytes(line_buf))
+                line_buf.clear()
+            if not timed_out and not cache_missed:
+                proc.wait(timeout=5.0)
+        finally:
+            with suppress(Exception):
+                selector.close()
+            if timed_out or proc.returncode is None:
+                _terminate_process_group(proc)
+            writer.join(timeout=1.0)
+            if not writer.is_alive() and proc.stdin is not None:
+                with suppress(BrokenPipeError, OSError, ValueError):
+                    proc.stdin.close()
+            for stream in (proc.stdout, proc.stderr):
+                with suppress(OSError):
+                    if stream is not None:
+                        stream.close()
+
+        if cache_missed:
+            if read_only_transport and cache_key is not None:
+                _COLD_WORKER_CACHE.add(cache_key)
+            continue
+        if timed_out:
+            raise _ssh_timeout_error(host, action, idle_timeout)
+        if proc.returncode:
+            err_b, _, _ = err_collector.render()
+            detail = err_b.decode("utf-8", errors="replace").strip()
+            hint = _ssh_auth_hint(argv, proc.returncode, detail)
+            raise RuntimeError(f"{argv[0]} exited {proc.returncode}: {detail[-1500:]}{hint}")
+        if populate_cache and cache_key is not None:
+            _COLD_WORKER_CACHE.discard(cache_key)
+        return
 
 
 def _close_lease_process(process: subprocess.Popen) -> None:

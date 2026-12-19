@@ -21,7 +21,6 @@ from remote_run_local.core import (
     private_directory,
     rel_path,
     remote_rsync_info,
-    session_key_for,
     validate_gpu_indices,
 )
 from remote_run_local.worker.gpu import (
@@ -525,8 +524,6 @@ def handle_doctor(
     ssh_base_path: str,
 ) -> dict:
     """Strictly read-only, zero arbitrary code execution, zero filesystem mutations."""
-    from remote_run_local.worker.runtime import load_session
-
     tools = {t: shutil.which(t, path=trusted_path) for t in ("bash", "tmux", "rsync")}
     missing_tools = [t for t, found in tools.items() if not found]
     root_state = ensure_root_owned(root, dry_run=True)
@@ -564,12 +561,6 @@ def handle_doctor(
         rel_sub = payload.get("rel_subdir", "")
         cand = (workdir / rel_sub) if rel_sub else workdir
         cmd_cwd = cand if cand.is_dir() else workdir
-        # If an opt-in session is specified on doctor, match worker's saved session cwd!
-        sess_name = payload.get("session", "")
-        if sess_name:
-            s_key = session_key_for(str(workdir), identifier(sess_name, "session"))
-            sess_cwd, _, _ = load_session(root, s_key, str(cmd_cwd))
-            cmd_cwd = Path(sess_cwd)
     cmd_results = [
         probe_executable(spec, effective_path, cwd=cmd_cwd)
         for spec in payload.get("check_cmds", [])

@@ -324,7 +324,6 @@ def _mark_windows_result(
     windows: dict,
     default_shell_hint: str,
     notes: list[str],
-    capabilities: dict | None = None,
     available_shells: dict | None = None,
 ) -> dict:
     out["status"] = "unsupported_platform"
@@ -335,8 +334,6 @@ def _mark_windows_result(
     out["windows"] = windows
     out["default_shell_hint"] = default_shell_hint
     out["notes"] = notes
-    if capabilities is not None:
-        out["capabilities"] = capabilities
     if available_shells is not None:
         out["available_shells"] = available_shells
     out["exit_code"] = None
@@ -475,14 +472,12 @@ def _classify_shell_result(
             win = {}
         if win.get("detected"):
             caps = windows_capabilities(win)
-            caps["root_cfg"] = host_cfg.get("root", "")
             return _mark_windows_result(
                 out,
                 error="Windows host detected; Direct Shell Plane Windows support is planned for Phase 2",
                 windows=caps.get("windows", {}),
                 default_shell_hint=caps.get("default_shell_hint", "unknown"),
                 notes=caps.get("notes", []),
-                capabilities=caps,
                 available_shells=caps.get("available_shells", {}),
             )
         if win.get("timed_out") or deadline - time.monotonic() <= 0:
@@ -556,8 +551,14 @@ def op_shell(
     )
     deadline = started + req["timeout_sec"]
     cfg_path = Path(config) if config else config_mod.default_hosts_config_path()
-    default_host, hosts = config_mod.load_hosts_config(cfg_path)
-    host_cfg, host_origin = config_mod.select_host_from_catalog(default_host, hosts, cli_host=host)
+    default_host, hosts = (
+        config_mod.load_hosts_config_optional(cfg_path)
+        if host
+        else config_mod.load_hosts_config(cfg_path)
+    )
+    host_cfg, host_origin = config_mod.select_host_from_catalog(
+        default_host, hosts, cli_host=host, allow_ephemeral=True,
+    )
     explicit_cwd = _effective_cwd_guard(host_cfg, cwd)
     config_id = shell_config_id(cfg_path)
     endpoint = host_endpoint_pin(host_cfg)

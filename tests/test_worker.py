@@ -491,31 +491,30 @@ class RemoteWorkerTests(unittest.TestCase):
             }, "", sub_trusted, {"PATH": sub_trusted})
             self.assertTrue(expected_shared.is_dir())
 
-            # Env precedence, no PYTHONUNBUFFERED magic, GPU-managed CPU run hides CUDA, REMOTE_RUN_SHARED, worker.py cleanup, session persistence.
+            # Env precedence, no PYTHONUNBUFFERED magic, GPU-managed CPU run hides CUDA, REMOTE_RUN_SHARED, worker.py cleanup, label & cmd_preview.
             (wdir / "sub").mkdir(parents=True, exist_ok=True)
             out1 = root / "runs" / "run-1" / "artifacts" / "out.json"
             req1 = _worker_request(
                 trusted, wdir, expected_shared, gpu_managed=True, locks_dir=str(root / "locks"),
                 ssh_base_env={"PATH": trusted, "SSH_VAR": "base", "OVERRIDE": "ssh"},
                 config_env={"OVERRIDE": "cfg", "CFG_VAR": "1"}, invocation_env={"OVERRIDE": "inv"},
-                session="dev", session_key=rw.session_key_for(str(wdir), "dev"), argv=[],
-                shell=f'cd sub && export PERSISTED=hello && {sys.executable} -c "import json,os; open({str(out1)!r}, \'w\').write(json.dumps(dict(os.environ)))"',
+                label="exp-fold1", argv=[],
+                shell=f'{sys.executable} -c "import json,os; open({str(out1)!r}, \'w\').write(json.dumps(dict(os.environ)))"',
             )
             job1 = _seed_worker_run(root, "run-1", req1)
             (job1 / "worker.py").write_text("# large worker copy\n")
             rw.worker(root, job1)
             st1 = rw.state_of(job1, root, trusted)
             env1 = json.loads(out1.read_text())
-            self.assertEqual((st1["status"], st1["exit_code"], (job1 / "worker.py").exists(), st1["artifacts_dir"]), ("completed", 0, False, str(job1 / "artifacts")))
+            self.assertEqual((st1["status"], st1["exit_code"], (job1 / "worker.py").exists(), st1["artifacts_dir"], st1["label"]), ("completed", 0, False, str(job1 / "artifacts"), "exp-fold1"))
+            self.assertIn("python", st1["cmd_preview"].lower())
             self.assertNotIn("PYTHONUNBUFFERED", env1)
             self.assertEqual((env1["OVERRIDE"], env1["CFG_VAR"], env1["SSH_VAR"], env1["CUDA_VISIBLE_DEVICES"], env1["REMOTE_RUN_ID"], env1["REMOTE_RUN_WORKSPACE"], env1["REMOTE_RUN_SHARED"]), ("inv", "1", "base", "", "run-1", str(wdir), str(expected_shared)))
 
-            out2 = root / "runs" / "run-2" / "artifacts" / "out2.json"
-            job2 = _seed_worker_run(root, "run-2", dict(req1, invocation_env={"PERSISTED": "from_inv"}, shell="", argv=[
-                sys.executable, "-c", f"import json,os; open({str(out2)!r}, 'w').write(json.dumps({{'cwd': os.getcwd(), 'p': os.environ.get('PERSISTED')}}))"
-            ]))
-            rw.worker(root, job2)
-            self.assertEqual((rw.read_json(job2 / "state.json")["status"], json.loads(out2.read_text())), ("completed", {"cwd": str((wdir / "sub").resolve()), "p": "from_inv"}))
+            listed = rw.list_runs(root, {"limit": 10}, trusted)
+            row1 = next(r for r in listed["runs"] if r["run_id"] == "run-1")
+            self.assertEqual(row1["label"], "exp-fold1")
+            self.assertIn("python", row1["cmd_preview"].lower())
 
             # Ad-hoc worker omits REMOTE_RUN_SHARED.
             adhoc_dir = root / "adhoc"
@@ -1026,7 +1025,7 @@ class RemoteWorkerTests(unittest.TestCase):
             rw._maybe_populate_worker_cache(root, "")
             self.assertEqual(sorted(p.name for p in (root / "cache").glob("worker-*.py")), names)
 
-    def test_oom_score_adj_and_gpu_then_session_lock_ordering(self):
+    def test_oom_score_adj_and_stream_run_log(self):
         oom_writer = "import os; open(os.path.join(os.environ['REMOTE_RUN_ARTIFACTS'], 'oom.txt'), 'w').write(open('/proc/self/oom_score_adj').read().strip())"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1038,14 +1037,14 @@ class RemoteWorkerTests(unittest.TestCase):
             # 1. oom_score_adj raised ONLY for CPU job while a GPU lock is held; restored/untouched otherwise.
             ext_proc = _spawn_holding_lock(locks_dir / "gpu-GPU-0.lock", "LOCK_EX", "locked")
             gpu_proc = None
-            j_gpu = _seed_worker_run(root, "run-gpu-sess", _worker_request(trusted, wdir, sdir, gpu_managed=True, gpus=[0], gpu_uuids=["GPU-0"], gpu_lock_keys=["gpu-GPU-0"], locks_dir=str(locks_dir), session="s1", session_key=rw.session_key_for(str(wdir), "s1")))
+            j_gpu = _seed_worker_run(root, "run-gpu-wait", _worker_request(trusted, wdir, sdir, gpu_managed=True, gpus=[0], gpu_uuids=["GPU-0"], gpu_lock_keys=["gpu-GPU-0"], locks_dir=str(locks_dir)))
             try:
                 gpu_proc = subprocess.Popen([sys.executable, "-B", str(bundle), "_worker", str(root), str(j_gpu)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 dl = time.monotonic() + 5.0
                 while time.monotonic() < dl and not rw.read_json(j_gpu / "state.json").get("waiting_for_lock"):
                     time.sleep(0.05)
                 self.assertTrue(rw.read_json(j_gpu / "state.json").get("waiting_for_lock"))
-                j_cpu = _seed_worker_run(root, "run-cpu-sess", _worker_request(trusted, wdir, sdir, gpu_managed=True, locks_dir=str(locks_dir), session="s1", session_key=rw.session_key_for(str(wdir), "s1"), argv=[sys.executable, "-c", oom_writer]))
+                j_cpu = _seed_worker_run(root, "run-cpu-oom", _worker_request(trusted, wdir, sdir, gpu_managed=True, locks_dir=str(locks_dir), argv=[sys.executable, "-c", oom_writer]))
                 parent_oom_before = int(Path("/proc/self/oom_score_adj").read_text().strip()) if sys.platform.startswith("linux") else 0
                 rw.worker(root, j_cpu)
                 self.assertEqual(rw.state_of(j_cpu, root, trusted)["status"], "completed")
@@ -1069,30 +1068,21 @@ class RemoteWorkerTests(unittest.TestCase):
                     rw.worker(root, jr)
                     self.assertEqual((rw.state_of(jr, root, trusted)["status"], int((jr / "artifacts" / "oom.txt").read_text().strip())), ("completed", parent_oom))
 
-            # 2. GPU-then-session lock ordering clears waiting_for_lock once GPU locks acquired.
-            sess_dir = root / "sessions"
-            rw.private_directory(sess_dir)
-            skey = rw.session_key_for(str(wdir), "sess-wait")
-            sess_holder = _spawn_holding_lock(sess_dir / f"{skey}.lock", "LOCK_EX", "held")
-            sess_worker = None
-            j_sw = _seed_worker_run(root, "run-gpu-sess-wait", _worker_request(trusted, wdir, sdir, gpu_managed=True, gpus=[0], gpu_uuids=["GPU-0"], gpu_lock_keys=["gpu-GPU-0"], locks_dir=str(locks_dir), session="sess-wait", session_key=skey))
-            try:
-                sess_worker = subprocess.Popen([sys.executable, "-B", str(bundle), "_worker", str(root), str(j_sw)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                dl, obs = time.monotonic() + 5.0, {}
-                while time.monotonic() < dl:
-                    obs = rw.read_json(j_sw / "state.json")
-                    if obs.get("held_gpu_locks") == ["gpu-GPU-0"] and not obs.get("waiting_for_lock"):
-                        break
-                    time.sleep(0.05)
-                self.assertEqual((obs.get("status"), obs.get("held_gpu_locks"), obs.get("waiting_for_lock")), ("queued", ["gpu-GPU-0"], False))
-            finally:
-                _stop_proc(sess_holder)
-                if sess_worker is not None:
-                    try:
-                        sess_worker.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        _stop_proc(sess_worker)
-            self.assertEqual(rw.state_of(j_sw, root, trusted)["status"], "completed")
+            # 2. Single-connection stream_run_log emits framed chunks and terminal done event in order.
+            j_str = _seed_worker_run(root, "run-stream-1", _worker_request(trusted, wdir, sdir, label="stream-test"))
+            (j_str / "run.log").write_bytes(b"line-1\nline-2\n")
+            rw.write_json(j_str / "state.json", {"run_id": "run-stream-1", "status": "completed", "exit_code": 0, "submitted_at": rw.now(), "finished_at": rw.now()})
+            import io
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rw.stream_run_log(j_str, root, trusted, offset=0)
+            events = [core.parse_stream_event(line) for line in buf.getvalue().splitlines() if line.startswith(core.STREAM_EVENT_PREFIX)]
+            self.assertTrue(len(events) >= 2)
+            self.assertEqual(events[-1]["event"], "done")
+            self.assertEqual(events[-1]["state"]["status"], "completed")
+            import base64
+            reconstructed = b"".join(base64.b64decode(e["data"]) for e in events if e["event"] == "chunk")
+            self.assertEqual(reconstructed, b"line-1\nline-2\n")
 
     def test_worker_timeout_pgid_reclaim_noboot_and_cancel_race(self):
         with tempfile.TemporaryDirectory() as tmp:

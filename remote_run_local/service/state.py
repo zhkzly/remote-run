@@ -32,8 +32,15 @@ def _canonical_config_str(cfg_path: Path) -> str:
         return os.path.abspath(os.path.expanduser(str(cfg_path)))
 
 
-def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: str = "") -> None:
-    """Best-effort local hint ledger mapping run_id -> host (remote host remains authoritative)."""
+def _record_run_host(
+    run_id: str,
+    host_name: str,
+    cfg_path: Path,
+    project_id: str = "",
+    label: str = "",
+    ephemeral_ssh: str = "",
+) -> None:
+    """Best-effort local hint ledger mapping run_id/label -> host (remote host remains authoritative)."""
     if not run_id or not host_name:
         return
     with suppress(OSError, ValueError):
@@ -41,13 +48,17 @@ def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: st
         private_directory(state_dir)
         index_path = state_dir / "run-index.jsonl"
         cfg_str = _canonical_config_str(cfg_path)
-        entry = {
+        entry: dict = {
             "run_id": run_id,
             "host": host_name,
             "config": cfg_str,
             "project_id": project_id,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         }
+        if label:
+            entry["label"] = label
+        if ephemeral_ssh:
+            entry["ephemeral_ssh"] = ephemeral_ssh
         with open_lock(state_dir / "run-index.lock") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             kept: list[str] = []
@@ -69,21 +80,21 @@ def _record_run_host(run_id: str, host_name: str, cfg_path: Path, project_id: st
             write_private_text(index_path, "\n".join(kept) + "\n")
 
 
-def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | None:
-    """Read-only hint lookup from run-index.jsonl (never creates files or directories)."""
-    if not run_id or not valid_hosts:
-        return None
+def _read_run_index(cfg_path: Path) -> list[dict]:
+    """Strictly read-only loader for run-index.jsonl entries matching cfg_path (newest first)."""
+    out: list[dict] = []
     with suppress(OSError, ValueError):
         state_dir = transport.local_cache_dir("state")
         if not private_directory(state_dir, create=False, tighten=False):
-            return None
+            return out
         uid = os.geteuid()
         index_path = state_dir / "run-index.jsonl"
         fd = os.open(index_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
         try:
             idx_st = os.fstat(fd)
             if not stat.S_ISREG(idx_st.st_mode) or idx_st.st_uid != uid or (idx_st.st_mode & 0o022):
-                return None
+                os.close(fd)
+                return out
         except BaseException:
             os.close(fd)
             raise
@@ -97,14 +108,78 @@ def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict) -> str | No
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(obj, dict) or obj.get("run_id") != run_id:
-                continue
-            if obj.get("config") != cfg_str:
-                continue
-            hname = obj.get("host")
-            if isinstance(hname, str) and hname in valid_hosts:
-                return hname
+            if isinstance(obj, dict) and obj.get("config") == cfg_str:
+                out.append(obj)
+    return out
+
+
+def _lookup_run_host(run_id: str, cfg_path: Path, valid_hosts: dict | None) -> str | None:
+    """Read-only hint lookup from run-index.jsonl (never creates files or directories)."""
+    if not run_id:
+        return None
+    for obj in _read_run_index(cfg_path):
+        if obj.get("run_id") != run_id:
+            continue
+        hname = obj.get("host")
+        if isinstance(hname, str) and hname and (
+            valid_hosts is None or hname in valid_hosts or bool(obj.get("ephemeral_ssh"))
+        ):
+            return hname
     return None
+
+
+def _lookup_run_hint(
+    target: str,
+    cfg_path: Path,
+    *,
+    host_filter: str = "",
+    project_id: str = "",
+    valid_hosts: dict | None = None,
+) -> tuple[str | None, str | None]:
+    """Look up (run_id, host) from run-index.jsonl for 'last', exact run_id, or exact label (newest-wins).
+
+    When ``project_id`` is non-empty, ``last`` and label lookups stay strictly within that project
+    and never fall back to another project's run. Entries with ``ephemeral_ssh`` remain visible
+    even when ``hosts.toml`` has configured catalog hosts.
+    """
+    if not target:
+        return None, None
+    entries = _read_run_index(cfg_path)
+    if not entries:
+        return None, None
+
+    def host_ok(obj: dict) -> bool:
+        h = obj.get("host")
+        if not isinstance(h, str) or not h:
+            return False
+        eph = obj.get("ephemeral_ssh") or ""
+        if host_filter:
+            return h == host_filter or (isinstance(eph, str) and bool(eph) and eph == host_filter)
+        if valid_hosts is not None and valid_hosts and h not in valid_hosts and not eph:
+            return False
+        return True
+
+    if target == "last":
+        for obj in entries:
+            if project_id and obj.get("project_id") != project_id:
+                continue
+            if host_ok(obj):
+                rid = obj.get("run_id")
+                if isinstance(rid, str) and rid:
+                    return rid, obj["host"]
+        return None, None
+
+    for obj in entries:
+        if obj.get("run_id") == target and host_ok(obj):
+            return target, obj["host"]
+    for obj in entries:
+        if project_id and obj.get("project_id") != project_id:
+            continue
+        if obj.get("label") == target and host_ok(obj):
+            rid = obj.get("run_id")
+            if isinstance(rid, str) and rid:
+                return rid, obj["host"]
+    return None, None
 
 
 def _other_bound_hosts(resolved: dict | None, current_host: str) -> list[str]:
@@ -207,18 +282,17 @@ def continuation(
         if cfg_abs != _canonical_config_str(xdg_config_root() / "hosts.toml"):
             prefix.extend(["--config", cfg_abs])
     prefix.extend(["--host", host["name"]])
-    status_cmd = shlex.join([*prefix, "status", run_id, "--wait", "30"])
-    until_done_cmd = shlex.join([*prefix, "status", run_id, "--until-done"])
+    follow_cmd = shlex.join([*prefix, "logs", run_id, "-f"])
+    wait_cmd = shlex.join([*prefix, "logs", run_id, "--wait", "--json"])
     cancel_cmd = shlex.join([*prefix, "cancel", run_id])
     base = (
-        f"Check with `{status_cmd}`, wait to completion via CLI `{until_done_cmd}` "
-        f"(omit --offset to return final tail; keep at most one watcher per run_id), or cancel with `{cancel_cmd}`"
+        f"Stream with `{follow_cmd}`, wait via `{wait_cmd}`, or cancel with `{cancel_cmd}`"
     )
     if isinstance(state, dict) and state.get("status") == "queued" and state.get("waiting_for_lock"):
         holders = _lock_holder_summary(state)
         alt = (
             f" Other bound host(s) for this repo: {', '.join(other_bound_hosts)} "
-            "(check availability with `remote-run doctor --all`; cancel and re-submit there if idle and suitable)."
+            "(check availability with `remote-run host doctor --all`; cancel and re-submit there if idle and suitable)."
             if other_bound_hosts else ""
         )
         if holders:
@@ -252,6 +326,8 @@ _TRANSIENT_SSH_ERROR_MARKERS = (
 
 
 def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, BrokenPipeError):
+        return False
     if isinstance(exc, (subprocess.TimeoutExpired, OSError)):
         return True
     if isinstance(exc, RuntimeError):

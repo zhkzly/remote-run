@@ -1,4 +1,4 @@
-"""Host catalog operations: listing, read-only probing, incremental upsert, init, bind/unbind, and config view."""
+"""Host catalog operations: listing, read-only probing, add/update/remove, bind/unbind, and config inspect."""
 from __future__ import annotations
 
 import fcntl
@@ -62,7 +62,7 @@ def _apply_path_mutations(
     return out
 
 
-def op_hosts(*, config: str | Path | None = None) -> dict:
+def op_host_ls(*, config: str | Path | None = None) -> dict:
     cfg_path = resolve_config_path(config)
     if not cfg_path.is_file():
         return {"configured": False, "default_host": None, "config_path": str(cfg_path), "hosts": {}}
@@ -134,7 +134,8 @@ def _shape_host_probe_result(
     filesystems: list,
     wsl_nvidia_smi_hint: str,
 ) -> dict:
-    result = {
+    """Single flat deduplicated probe response (no duplicate nested capabilities mirror)."""
+    result: dict = {
         "ssh": clean_target,
         "port": port,
         "root": root_cfg,
@@ -144,6 +145,12 @@ def _shape_host_probe_result(
         "root_validation": root_validation,
         "suggested_name": suggested_name,
         "existing_matches": existing_matches,
+        "ssh_mux": ssh_mux,
+        "platform": platform,
+        "os_family": caps.get("os_family", "unknown"),
+        "shell_ready": shell_ready,
+        "managed_ready": managed_ready,
+        "worker_ok": bool(caps.get("worker_ok")),
         "tools": tools,
         "missing_tools": missing_tools,
         "gpus": gpus,
@@ -151,13 +158,11 @@ def _shape_host_probe_result(
         "system": system,
         "filesystems": filesystems,
         "wsl_nvidia_smi_hint": wsl_nvidia_smi_hint,
-        "ssh_mux": ssh_mux,
-        "platform": platform,
-        "shell_ready": shell_ready,
-        "managed_ready": managed_ready,
-        "capabilities": caps,
         "notes": list(caps.get("notes", [])),
     }
+    missing_managed = list(caps.get("missing_managed_tools", []))
+    if missing_managed:
+        result["missing_managed_tools"] = missing_managed
     if platform == "windows":
         result.update({
             "windows": caps.get("windows", {}),
@@ -444,7 +449,7 @@ def op_host_upsert(
     }
 
 
-def op_init(
+def op_host_add_probe(
     target: str,
     *,
     name: str = "",
@@ -452,11 +457,12 @@ def op_init(
     root: str = "",
     note: str = "",
     default: bool = False,
-    force: bool = False,
+    replace: bool = False,
     ssh_mux: str | None = None,
     shell: str | None = None,
     config: str | Path | None = None,
 ) -> dict:
+    """Probe an SSH target read-only and save it into hosts.toml (`remote-run host add --probe`)."""
     cfg_path = resolve_config_path(config)
     clean_target = ssh_target(target, "target")
     if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)):
@@ -471,23 +477,22 @@ def op_init(
 
     if cfg_path.exists():
         _, existing_hosts = load_hosts_config(cfg_path)
-        if host_name in existing_hosts and not force:
-            raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --force to update")
+        if host_name in existing_hosts and not replace:
+            raise ValueError(f"Host {host_name!r} already exists in {cfg_path}; pass --replace to overwrite")
 
     probe = op_host_probe(clean_target, port=port, root=root_cfg, ssh_mux=ssh_mux, config=cfg_path)
-    caps = probe.get("capabilities", {})
-    platform = probe.get("platform", caps.get("platform", "unknown"))
+    platform = probe.get("platform", "unknown")
     if platform == "windows":
-        hint = probe.get("default_shell_hint", caps.get("default_shell_hint", "unknown"))
+        hint = probe.get("default_shell_hint", "unknown")
         raise ValueError(
-            "Refusing init for Windows host: managed worker and Direct Shell Plane Windows support "
+            "Refusing host add for Windows host: managed worker and Direct Shell Plane Windows support "
             f"is planned for Phase 2 (default_shell_hint={hint}). Probe succeeded read-only; no host was written."
         )
-    shell_ready = bool(probe.get("shell_ready", caps.get("shell_ready", False)))
-    managed_ready = bool(probe.get("managed_ready", caps.get("managed_ready", False)))
+    shell_ready = bool(probe.get("shell_ready", False))
+    managed_ready = bool(probe.get("managed_ready", False))
     warnings: list[str] = []
     if not shell_ready:
-        missing = probe.get("missing_tools") or caps.get("missing_managed_tools") or []
+        missing = probe.get("missing_tools") or probe.get("missing_managed_tools") or []
         raise ValueError(f"Compute host missing required tool(s): {', '.join(missing) if missing else 'unknown'}")
     if managed_ready and probe.get("missing_tools"):
         raise ValueError(f"Compute host missing required tool(s): {', '.join(probe['missing_tools'])}")
@@ -496,30 +501,31 @@ def op_init(
     gpu_indices = [g["index"] for g in observed_gpus if isinstance(g.get("index"), int)]
     init_paths = [probe["wsl_nvidia_smi_hint"]] if (managed_ready and probe.get("wsl_nvidia_smi_hint")) else []
     if not managed_ready:
-        missing_managed = caps.get("missing_managed_tools") or probe.get("missing_tools") or []
+        missing_managed = probe.get("missing_managed_tools") or probe.get("missing_tools") or []
         warnings.append(
             "Shell-only POSIX host: managed worker tooling missing"
             + (f" ({', '.join(missing_managed)})" if missing_managed else "")
-            + "; host added for direct shell usage (remote-run shell) only"
+            + "; host added for direct shell usage (`remote-run ssh`) only"
         )
     up = op_host_upsert(
         host_name,
         ssh=clean_target,
         port=port,
-        clear_port=(port is None and force),
+        clear_port=(port is None and replace),
         root=root_cfg,
         gpus=gpu_indices if gpu_indices else None,
-        clear_gpus=((not gpu_indices and force) or (not managed_ready and force)),
+        clear_gpus=((not gpu_indices and replace) or (not managed_ready and replace)),
         paths=init_paths,
         note=note,
         default=default,
-        replace=force,
+        replace=replace,
         ssh_mux=ssh_mux,
         shell=shell,
         config=cfg_path,
     )
     return {
         "config_path": up["config_path"],
+        "created": up["created"],
         "host": host_name,
         "default_host": up["default_host"],
         "ssh": clean_target,
@@ -535,11 +541,44 @@ def op_init(
         "ssh_mux": up.get("ssh_mux", ssh_mux or DEFAULT_SSH_MUX),
         "shell": up.get("shell", shell or DEFAULT_SHELL),
         "platform": platform,
+        "os_family": probe.get("os_family", "unknown"),
         "shell_ready": shell_ready,
         "managed_ready": managed_ready,
         "warnings": warnings,
-        "capabilities": caps,
     }
+
+
+def op_host_rm(name: str, *, config: str | Path | None = None) -> dict:
+    """Atomically remove a host entry from hosts.toml (unlinks hosts.toml if the last host is removed)."""
+    host_name = identifier(name, "name")
+    cfg_path = resolve_config_path(config)
+    cfg_path = cfg_path.parent.resolve() / cfg_path.name
+    if not cfg_path.parent.is_dir():
+        return {"removed": False, "existed": False, "host": host_name, "config_path": str(cfg_path), "file_deleted": False, "default_host": None}
+    check_directory_chain(cfg_path.parent, "Host configuration directory", trusted=True)
+    with open_lock(cfg_path.with_name(f".{cfg_path.name}.lock")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cfg_path.is_symlink():
+            raise ValueError(f"Refusing to update symlink host config: {cfg_path}")
+        if not cfg_path.exists():
+            return {"removed": False, "existed": False, "host": host_name, "config_path": str(cfg_path), "file_deleted": False, "default_host": None}
+        current_default, hosts = load_hosts_config(cfg_path)
+        if host_name not in hosts:
+            return {"removed": False, "existed": False, "host": host_name, "config_path": str(cfg_path), "file_deleted": False, "default_host": current_default}
+        updated = {k: v for k, v in hosts.items() if k != host_name}
+        if not updated:
+            cfg_path.unlink(missing_ok=True)
+            return {"removed": True, "existed": True, "host": host_name, "config_path": str(cfg_path), "file_deleted": True, "default_host": None}
+        new_default = current_default if current_default in updated else (next(iter(updated)) if len(updated) == 1 else None)
+        write_private_text(cfg_path, render_hosts_toml(new_default, updated))
+        return {
+            "removed": True,
+            "existed": True,
+            "host": host_name,
+            "config_path": str(cfg_path),
+            "file_deleted": False,
+            "default_host": new_default,
+        }
 
 
 def _resolve_bind_target(
@@ -694,12 +733,13 @@ def _mutate_binding(
 def op_bind(
     repo: str | Path,
     *,
-    scope: str = "checkout",
+    scope: str = "repo",
     host: str = "",
     workspace: str = "",
     gpus: list[int] | None = None,
     clear_gpus: bool = False,
     note: str | None = None,
+    venv: str = "",
     paths: list[str] | None = None,
     add_paths: list[str] = (),
     remove_paths: list[str] = (),
@@ -715,6 +755,22 @@ def op_bind(
         raise ValueError("--workspace is only allowed for checkout-scoped bindings (not --scope repo)")
     if clear_gpus and gpus is not None:
         raise ValueError("Cannot combine --gpus and --clear-gpus")
+
+    eff_paths = list(paths) if paths is not None else None
+    eff_add_paths = list(add_paths)
+    eff_env = dict(env_vars) if env_vars else None
+    if venv:
+        norm_venv = remote_path(venv, "venv")
+        if not norm_venv.startswith("/"):
+            raise ValueError("--venv requires an absolute remote path (e.g. /opt/venv); '~' is not expanded in VIRTUAL_ENV")
+        venv_bin = join_remote_path(norm_venv, "bin")
+        if eff_paths is not None:
+            if venv_bin not in eff_paths:
+                eff_paths.insert(0, venv_bin)
+        elif venv_bin not in eff_add_paths:
+            eff_add_paths.insert(0, venv_bin)
+        eff_env = dict(eff_env or {})
+        eff_env.setdefault("VIRTUAL_ENV", norm_venv)
 
     cfg_path = resolve_config_path(config)
     _, hosts = load_hosts_config(cfg_path)
@@ -734,10 +790,10 @@ def op_bind(
             gpus=gpus,
             clear_gpus=clear_gpus,
             note=note,
-            paths=paths,
-            add_paths=add_paths,
+            paths=eff_paths,
+            add_paths=eff_add_paths,
             remove_paths=remove_paths,
-            env_vars=env_vars,
+            env_vars=eff_env,
             unset_env=unset_env,
             edited_host_box=edited_host_box,
         )
@@ -761,7 +817,7 @@ def op_bind(
     }
 
 
-def op_unbind(repo: str | Path, *, scope: str = "checkout", host: str = "") -> dict:
+def op_bind_rm(repo: str | Path, *, scope: str = "repo", host: str = "") -> dict:
     if scope not in ("repo", "checkout"):
         raise ValueError("scope must be 'repo' or 'checkout'")
     repo_ctx = resolve_repo_context(Path(repo))
@@ -777,7 +833,7 @@ def op_unbind(repo: str | Path, *, scope: str = "checkout", host: str = "") -> d
     }
 
 
-def op_config(
+def op_bind_inspect(
     *,
     repo: str | Path | None = None,
     host: str | None = None,

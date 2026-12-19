@@ -72,7 +72,7 @@ def match_binding_slot(slot: dict | None, host_name: str, host_ep: str) -> tuple
     if slot_has_host_fields(slot) and slot.get("host_endpoint") != host_ep:
         return None, (
             f"host {host_name!r} endpoint does not match binding "
-            f"(re-run `remote-run bind --host {host_name}`)"
+            f"(re-run `remote-run bind {host_name}`)"
         )
     if slot.get("host_endpoint") and slot["host_endpoint"] != host_ep:
         return None, f"host {host_name!r} endpoint changed since binding was saved"
@@ -197,9 +197,41 @@ def git_query(
 
 # === Layer 1: Host Catalog (~/.config/remote-run/hosts.toml) ===
 
+def ephemeral_host_entry(target: str) -> dict:
+    """Build an in-memory Day-0 zero-config host entry from an ~/.ssh/config alias or user@host (never writes hosts.toml)."""
+    clean_target = ssh_target(target, "host")
+    if "@" not in clean_target:
+        name = clean_target
+    else:
+        name = sanitize_id(clean_target.split("@", 1)[1], "host")
+    return {
+        "name": name,
+        "ssh": clean_target,
+        "port": None,
+        "root": DEFAULT_REMOTE_ROOT,
+        "note": "",
+        "path": [],
+        "env": {},
+        "gpu": None,
+        "ssh_mux": DEFAULT_SSH_MUX,
+        "shell": DEFAULT_SHELL,
+        "ephemeral": True,
+    }
+
+
+def load_hosts_config_optional(path: Path) -> tuple[str | None, dict[str, dict]]:
+    """Load hosts.toml if present, returning (None, {}) when absent without mutating anything."""
+    if not path.is_file():
+        return None, {}
+    return load_hosts_config(path)
+
+
 def load_hosts_config(path: Path) -> tuple[str | None, dict[str, dict]]:
     if not path.is_file():
-        raise ValueError(f"Host config not found: {path}. Run `remote-run init <ssh-target>` or create {path}")
+        raise ValueError(
+            f"Host config not found: {path}. Pass --host <ssh-target> for zero-config use, "
+            f"or run `remote-run host add --probe <ssh-target>`"
+        )
     with path.open("rb") as f:
         cfg = tomllib.load(f)
     check_schema_version(cfg, str(path))
@@ -321,10 +353,17 @@ def select_host_from_catalog(
     cli_host: str | None = None,
     checkout_host: str | None = None,
     repo_host: str | None = None,
+    allow_ephemeral: bool = True,
 ) -> tuple[dict, str]:
-    """Deterministic host selection: CLI -> checkout binding -> repo binding -> default_host -> sole host."""
+    """Deterministic host selection: CLI (catalog or Day-0 ephemeral SSH) -> checkout binding -> repo binding -> default_host -> sole host."""
+    if cli_host:
+        if cli_host in hosts:
+            return hosts[cli_host], "cli"
+        if allow_ephemeral:
+            return ephemeral_host_entry(cli_host), "ephemeral_ssh"
+        name = identifier(cli_host, "host")
+        raise ValueError(f"Unknown host {name!r} (from cli); configured: {', '.join(hosts)}")
     for candidate, origin in (
-        (cli_host, "cli"),
         (checkout_host, "checkout_binding"),
         (repo_host, "repo_binding"),
         (default_host, "default_host"),
@@ -337,9 +376,14 @@ def select_host_from_catalog(
     if len(hosts) == 1:
         sole = next(iter(hosts.values()))
         return sole, "sole_host"
+    if not hosts:
+        raise ValueError(
+            "No hosts configured and no --host given; pass --host <ssh-alias-or-user@host> for Day-0 use "
+            "or run `remote-run host add --probe <ssh-target>`"
+        )
     raise ValueError(
         f"Multiple hosts configured ({', '.join(hosts)}) and no default_host or binding selected; "
-        "pass --host, set default_host in hosts.toml, or run `remote-run bind`"
+        "pass --host, set default_host in hosts.toml, or run `remote-run bind <host>`"
     )
 
 
@@ -426,11 +470,76 @@ def load_project_config(repo_root: Path) -> dict:
 
 # === Repository / Worktree Identity & Layer 3 Private Bindings ===
 
+_SENSITIVE_DIR_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".pki"})
+
+
+def _is_sensitive_project_dir(target: Path) -> bool:
+    """Return True if target is or resides inside a credential or private config/state directory."""
+    if any(part in _SENSITIVE_DIR_NAMES for part in target.parts):
+        return True
+    try:
+        home = Path.home().resolve()
+    except OSError:
+        home = None
+    if home is not None and target != home and target.is_relative_to(home):
+        rel_parts = target.relative_to(home).parts
+        if rel_parts and rel_parts[0].startswith("."):
+            return True
+    for env_key, fallback_rel in (
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ):
+        raw = os.environ.get(env_key, "")
+        base = Path(raw) if (raw and os.path.isabs(raw)) else (home / fallback_rel if home is not None else None)
+        if base is None:
+            continue
+        try:
+            rr_dir = (base / "remote-run").resolve()
+        except OSError:
+            continue
+        if target.is_relative_to(rr_dir):
+            return True
+    return False
+
+
+def is_safe_project_dir(path: Path) -> bool:
+    """Return True if path is an auto-detectable project directory (git worktree or .remote-run.toml).
+
+    Excludes '/', ancestors of $HOME, git metadata/bare repos, and credential/config directories
+    such as ~/.ssh, ~/.aws, ~/.gnupg, and ~/.config/remote-run.
+    """
+    try:
+        target = path.resolve()
+        if not target.is_dir():
+            return False
+        if target == Path("/") or Path.home().resolve().is_relative_to(target):
+            return False
+        if _is_sensitive_project_dir(target):
+            return False
+        if ".git" in target.parts or (
+            (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "config").is_file()
+        ):
+            return False
+        ok, rev_out = git_query(["rev-parse", "--show-toplevel"], cwd=target)
+        if ok and rev_out:
+            root = Path(rev_out.splitlines()[0]).resolve()
+            if root == Path("/") or Path.home().resolve().is_relative_to(root) or _is_sensitive_project_dir(root):
+                return False
+            return True
+        _, bare = git_query(["rev-parse", "--is-bare-repository"], cwd=target)
+        if bare == "true":
+            return False
+        return (target / ".remote-run.toml").is_file()
+    except OSError:
+        return False
+
+
 def resolve_repo_context(repo_dir: Path) -> dict:
     target = repo_dir.resolve()
     if not target.is_dir():
         raise ValueError(f"Directory does not exist: {target}")
-    if target == Path("/") or Path.home().resolve().is_relative_to(target):
+    if target == Path("/") or Path.home().resolve().is_relative_to(target) or _is_sensitive_project_dir(target):
         raise ValueError(f"Refusing unsafe local project directory: {target}")
     if ".git" in target.parts or (
         (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "config").is_file()
@@ -849,6 +958,11 @@ def _select_gpus(
         gpus, gpus_origin = [], "default_cpu"
     gpu_managed = host["gpu"] is not None
     if gpus and not gpu_managed:
+        if host.get("ephemeral"):
+            raise ValueError(
+                f"Host {host['name']!r} is an ad-hoc SSH target without declared [gpu].devices; "
+                f"run `remote-run host add --probe {host['ssh']}` to enable GPU locking, or omit --gpus"
+            )
         raise ValueError(f"Host {host['name']!r} has no [gpu] configured; cannot request GPUs {gpus}")
     if gpus and gpu_managed:
         declared = host["gpu"]["devices"]
@@ -938,9 +1052,13 @@ def _load_effective_layers(
     repo_dir: Path | None,
     _preloaded_catalog: tuple[str | None, dict[str, dict]] | None,
     _preloaded_repo: tuple[dict, dict, dict, dict] | None,
+    *,
+    optional_catalog: bool = False,
 ) -> tuple[str | None, dict[str, dict], dict | None, dict, dict, dict]:
     if _preloaded_catalog is not None:
         default_host, hosts = _preloaded_catalog
+    elif optional_catalog:
+        default_host, hosts = load_hosts_config_optional(config_path)
     else:
         default_host, hosts = load_hosts_config(config_path)
     if _preloaded_repo is not None:
@@ -971,6 +1089,7 @@ def resolve_effective_config(
     max_untracked_mib: int | None = None,
     inspect_dirty: bool = False,
     inspect_git_refs: bool = True,
+    allow_ephemeral: bool = True,
     _preloaded_catalog: tuple[str | None, dict[str, dict]] | None = None,
     _preloaded_repo: tuple[dict, dict, dict, dict] | None = None,
 ) -> dict:
@@ -979,6 +1098,7 @@ def resolve_effective_config(
         raise ValueError("Cannot combine --no-gpu with --gpus")
     default_host, hosts, repo_ctx, proj_cfg, repo_bind, checkout_bind = _load_effective_layers(
         config_path, repo_dir, _preloaded_catalog, _preloaded_repo,
+        optional_catalog=bool(allow_ephemeral and cli_host),
     )
 
     host, host_origin = select_host_from_catalog(
@@ -986,6 +1106,7 @@ def resolve_effective_config(
         cli_host=cli_host,
         checkout_host=checkout_bind["default_host"] or None,
         repo_host=repo_bind["default_host"] or None,
+        allow_ephemeral=allow_ephemeral,
     )
     gpu_managed = host["gpu"] is not None
 

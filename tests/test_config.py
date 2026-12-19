@@ -144,8 +144,8 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertEqual(view["environment"]["env_keys"]["SHARED_KEY"], {"value": "<redacted>", "origin": "checkout_binding"})
         self.assertEqual(view["environment"]["note"], "Prebuilt toolchain ready")
 
-    def test_hosts_upsert_multi_host_slot_bindings_and_scoped_unbind(self):
-        cold = svc.op_hosts(config=self.hosts_file)
+    def test_hosts_upsert_rm_multi_host_slot_bindings_venv_and_scoped_unbind(self):
+        cold = svc.op_host_ls(config=self.hosts_file)
         self.assertEqual((cold["configured"], cold["hosts"], cold["default_host"]), (False, {}, None))
 
         h1 = svc.op_host_upsert("box1", ssh="ssh-box1", root="/srv/rr-v2", gpus=[0], paths=["~/.local/bin"], env_vars={"HF_HOME": "/srv/hf"}, note="12GB host", config=self.hosts_file)
@@ -155,17 +155,20 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
         h2 = svc.op_host_upsert("box2", ssh="ssh-box2", root="/data/rr-v2", gpus=[0, 1], note="24GB host", config=self.hosts_file)
         self.assertEqual(h2["default_host"], "box1")
-        listed = svc.op_hosts(config=self.hosts_file)
+        listed = svc.op_host_ls(config=self.hosts_file)
         self.assertEqual((listed["configured"], listed["hosts"]["box1"]["env"]["HF_HOME"], listed["hosts"]["box1"]["note"], listed["hosts"]["box2"]["note"]), (True, "<redacted>", "12GB host updated", "24GB host"))
 
         repo = self.tmp / "multi-host-repo"
         init_git_repo(repo)
         repo_ctx = cfg.resolve_repo_context(repo)
-        svc.op_bind(repo, scope="repo", host="box1", gpus=[0], note="12GB venv", paths=["/data/venv/bin"], env_vars={"DATA_DIR": "/data/ds1"}, config=self.hosts_file)
+        # Default scope is 'repo' and --venv expands to <venv>/bin + VIRTUAL_ENV.
+        b1 = svc.op_bind(repo, host="box1", gpus=[0], note="12GB venv", venv="/data/venv", env_vars={"DATA_DIR": "/data/ds1"}, config=self.hosts_file)
+        self.assertEqual((b1["scope"], b1["path"]), ("repo", ["/data/venv/bin"]))
+        self.assertIn("VIRTUAL_ENV", b1["env_keys"])
         b2 = svc.op_bind(repo, scope="repo", host="box2", gpus=[0, 1], note="24GB venv", paths=["/opt/heavy/bin"], env_vars={"DATA_DIR": "/srv/ds2"}, config=self.hosts_file)
         self.assertEqual((b2["host"], b2["default_host"], b2["bound_hosts"]), ("box2", "box1", ["box1", "box2"]))
 
-        view1 = svc.op_config(repo=repo, config=self.hosts_file)
+        view1 = svc.op_bind_inspect(repo=repo, config=self.hosts_file)
         self.assertEqual((view1["host"]["name"], view1["host"]["note"], view1["environment"]["note"], view1["resources"]["gpus"]), ("box1", "12GB host updated", "12GB venv", [0]))
         self.assertEqual((view1["bound_hosts"]["box1"]["is_default"], view1["bound_hosts"]["box1"]["is_selected"], view1["bound_hosts"]["box2"]["is_selected"]), (True, True, False))
         self.assertEqual(view1["bound_hosts"]["box2"]["env_keys"], ["DATA_DIR"])
@@ -182,10 +185,18 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
         b_def = svc.op_bind(repo, scope="repo", host="box2", default=True, config=self.hosts_file)
         self.assertEqual((b_def["default_host"], cfg.resolve_effective_config(self.hosts_file, repo_dir=repo)["host"]["name"]), ("box2", "box2"))
-        ub = svc.op_unbind(repo, scope="repo", host="box2")
+        ub = svc.op_bind_rm(repo, scope="repo", host="box2")
         self.assertEqual((ub["existed"], ub["file_deleted"]), (True, False))
         loaded = cfg.load_binding("repo", repo_ctx["repo_binding_key"])
         self.assertEqual((loaded["default_host"], list(loaded["hosts"])), ("", ["box1"]))
+
+        # host rm removes entries cleanly and unlinks hosts.toml when last host is deleted.
+        rm_miss = svc.op_host_rm("nonexistent", config=self.hosts_file)
+        self.assertFalse(rm_miss["removed"])
+        rm2 = svc.op_host_rm("box2", config=self.hosts_file)
+        self.assertEqual((rm2["removed"], rm2["file_deleted"], rm2["default_host"]), (True, False, "box1"))
+        rm1 = svc.op_host_rm("box1", config=self.hosts_file)
+        self.assertEqual((rm1["removed"], rm1["file_deleted"], self.hosts_file.exists()), (True, True, False))
 
     def test_project_label_variants_submodule_and_separate_git_dir(self):
         main_repo = self.tmp / "alpha-main"
@@ -280,17 +291,17 @@ class ConfigAndBindingsTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int(child_pid_file.read_text().strip()), 0)
 
-    def test_op_exec_lifecycle_leases_no_sync_unconfirmed_and_cancel_pull_guards(self):
+    def test_op_run_lifecycle_leases_no_sync_unconfirmed_and_cancel_pull_guards(self):
         self._write_single_box()
         with self.assertRaisesRegex(ValueError, "--workspace cannot be used with --no-project"):
-            svc.op_exec(repo=None, no_project=True, no_sync=True, workspace="exp-a", argv=["true"], config=self.hosts_file)
+            svc.op_run(repo=None, no_project=True, no_sync=True, workspace="exp-a", argv=["true"], config=self.hosts_file)
 
         # Post-submit wait timeout preserves run_id + detached; lock_wait fast-return threshold.
         receipt = {"run_id": "rr-test-1", "host": "box", "status": "queued", "waiting_for_lock": True, "reused": False}
         with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
              mock.patch.object(transport, "ssh_call", return_value=dict(receipt)), \
              mock.patch.object(svc_exec, "wait_for_status", side_effect=subprocess.TimeoutExpired(["ssh"], 75)):
-            out = svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], run_id="rr-test-1", wait=15.0, config=self.hosts_file)
+            out = svc.op_run(repo=None, no_project=True, no_sync=True, argv=["true"], run_id="rr-test-1", wait=15.0, config=self.hosts_file)
         self.assertEqual((out["run_id"], out["host"], out["detached"]), ("rr-test-1", "box", True))
         self.assertIn("timed out", out["wait_error"])
         self.assertIn("rr-test-1", out["next_action"])
@@ -299,21 +310,21 @@ class ConfigAndBindingsTests(unittest.TestCase):
         with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)) as mlease, \
              mock.patch.object(transport, "ssh_call", return_value=dict(receipt)), \
              mock.patch.object(svc_exec, "wait_for_status", return_value=dict(receipt)) as mwait:
-            svc.op_exec(repo=None, no_project=True, no_sync=True, remote_dir="/tmp/existing", argv=["true"], run_id="rr-adhoc-2", wait=0.0, config=self.hosts_file)
+            svc.op_run(repo=None, no_project=True, no_sync=True, remote_dir="/tmp/existing", argv=["true"], run_id="rr-adhoc-2", wait=0.0, config=self.hosts_file)
             mlease.assert_called_once_with(mock.ANY, "/tmp/existing")
-            svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], wait=15.0, config=self.hosts_file)
+            svc.op_run(repo=None, no_project=True, no_sync=True, argv=["true"], wait=15.0, config=self.hosts_file)
             self.assertEqual(mwait.call_args.kwargs["return_on_lock_wait_sec"], 3.0)
-            svc.op_exec(repo=None, no_project=True, no_sync=True, argv=["true"], wait=2.0, config=self.hosts_file)
+            svc.op_run(repo=None, no_project=True, no_sync=True, argv=["true"], wait=2.0, config=self.hosts_file)
             self.assertIsNone(mwait.call_args.kwargs["return_on_lock_wait_sec"])
 
         # Submit transport failure reports unconfirmed; clean worker refusal passes through verbatim.
         with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 255: connection dropped")):
             with self.assertRaises(RuntimeError) as ctx:
-                svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-unconf", config=self.hosts_file)
+                svc.op_run(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-unconf", config=self.hosts_file)
         self.assertTrue(all(tok in str(ctx.exception) for tok in ("rr-unconf", "box", "unconfirmed")))
         with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 1: remote-run: clean worker refusal")):
             with self.assertRaises(RuntimeError) as ctx2:
-                svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-ref", config=self.hosts_file)
+                svc.op_run(host="box", no_project=True, no_sync=True, argv=["true"], run_id="rr-ref", config=self.hosts_file)
         self.assertEqual(str(ctx2.exception), "ssh exited 1: remote-run: clean worker refusal")
 
         # --no-sync skips prepare_workspace and passes shared_dirs directly to submit.
@@ -322,11 +333,16 @@ class ConfigAndBindingsTests(unittest.TestCase):
         (repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "demo"\n[workspace]\nshared = ["data"]\n')
         with mock.patch.object(transport, "workspace_lease", return_value=nullcontext(lambda: None)), \
              mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-ns", "status": "completed", "host": "box", "exit_code": 0, "reused": False, "active_runs_warning": ["rr-prev"]}) as mssh:
-            ns_out = svc.op_exec(repo=repo, host="box", no_sync=True, argv=["true"], wait=0.0, run_id="rr-ns", config=self.hosts_file)
+            ns_out = svc.op_run(repo=repo, host="box", no_sync=True, argv=["true"], wait=0.0, run_id="rr-ns", config=self.hosts_file)
         self.assertEqual((mssh.call_count, mssh.call_args.args[1], mssh.call_args.args[2]["shared_dirs"], ns_out["active_runs_warning"]), (1, "submit", ["data"], ["rr-prev"]))
 
-        # op_cancel grace_sec & op_pull shared_paths validation.
-        with mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-c1", "status": "cancelled"}) as mssh:
+        # op_cancel grace_sec & op_pull shared:<rel> validation.
+        with mock.patch.object(transport, "ssh_call", side_effect=[
+            {"runs": []},
+            {"run_id": "rr-c1", "status": "cancelled"},
+            {"runs": []},
+            {"run_id": "rr-c1", "status": "cancelled"},
+        ]) as mssh:
             svc.op_cancel("rr-c1", grace_sec=25.0, config=self.hosts_file)
             self.assertEqual((mssh.call_args.args[2], mssh.call_args.kwargs["timeout"]), ({"run_id": "rr-c1", "grace_sec": 25.0}, 60.0))
             svc.op_cancel("rr-c1", grace_sec=45.0, config=self.hosts_file)
@@ -335,27 +351,27 @@ class ConfigAndBindingsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "between 0 and 60"):
                 svc.op_cancel("rr-c1", grace_sec=bad_grace, config=self.hosts_file)
         dest = self.tmp / "out_pull_sh"
-        for kwargs, needle in (
-            ({"repo": repo}, "--shared-path"),
-            ({"shared_paths": ["m.json"]}, "requires repo"),
-            ({"repo": repo, "shared_paths": ["m.json"], "artifacts": ["a.txt"]}, "require a run_id"),
-            ({"repo": repo, "shared_paths": ["m.json"], "paths": ["out.txt"]}, "require a run_id"),
-            ({"repo": repo, "shared_paths": ["m.json"], "max_file_mib": 5}, "require a run_id"),
+        for target_arg, kwargs, needle in (
+            ("shared:m.json", {}, "requires a project"),
+            ("shared:m.json", {"repo": repo, "artifacts": ["a.txt"]}, "require a run_id"),
+            ("shared:m.json", {"repo": repo, "paths": ["out.txt"]}, "require a run_id"),
+            ("shared:m.json", {"repo": repo, "max_file_mib": 5}, "require a run_id"),
         ):
             with self.assertRaisesRegex(ValueError, needle):
-                svc.op_pull(None, dest, config=self.hosts_file, **kwargs)
+                svc.op_pull(target_arg, dest, config=self.hosts_file, **kwargs)
 
-    def test_op_status_until_done_and_continuation_formatting(self):
+    def test_op_logs_wait_retry_continuation_and_day0_ephemeral_ssh(self):
         self._write_single_box()
         for kwargs, needle in (
-            ({"until_done": True}, "require a run_id"),
-            ({"run_id": "rr-u1", "until_done": True, "wait": 5}, "--until-done cannot be combined"),
-            ({"run_id": "rr-u1", "until_done": True, "follow": True}, "--until-done cannot be combined"),
-            ({"run_id": "rr-u1", "retry_window": 30}, "requires --until-done"),
-            ({"run_id": "rr-u1", "until_done": True, "retry_window": -1}, "finite non-negative"),
+            ({"wait": "done", "follow": True}, "cannot be combined"),
+            ({"retry_window": 30}, "requires bare --wait"),
+            ({"wait": 5.0, "retry_window": 10}, "requires bare --wait"),
+            ({"wait": "done", "retry_window": -1}, "finite non-negative"),
+            ({"wait": -2.0}, "finite non-negative"),
+            ({"offset": -1}, "non-negative integer"),
         ):
             with self.assertRaisesRegex(ValueError, needle):
-                svc.op_status(config=self.hosts_file, **kwargs)
+                svc.op_logs("rr-u1", config=self.hosts_file, **kwargs)
 
         # Permanent errors fail immediately without eviction/sleep.
         for perm_err in (
@@ -366,7 +382,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
                  mock.patch.object(transport, "evict_ssh_control") as mevict, \
                  mock.patch.object(svc_exec.time, "sleep") as msleep:
                 with self.assertRaises(RuntimeError):
-                    svc.op_status(run_id="rr-perm", until_done=True, config=self.hosts_file)
+                    svc.op_logs("rr-20261220T000000-perm0001", wait="done", config=self.hosts_file)
             self.assertEqual((mwait.call_count, mevict.call_count, msleep.call_count), (1, 0, 0))
 
         # Transient errors evict, back off exponentially (2, 4, 8), and recover; retry_window caps retries.
@@ -374,12 +390,12 @@ class ConfigAndBindingsTests(unittest.TestCase):
             TimeoutError("ssh to 'box' timed out after 60s"),
             RuntimeError("ssh exited 255: Connection timed out"),
             OSError("No route to host"),
-            {"run_id": "rr-ok", "status": "completed", "exit_code": 0, "detached": False},
+            {"run_id": "rr-20261220T000000-ok000001", "status": "completed", "exit_code": 0, "detached": False},
         ]
         with mock.patch.object(svc_exec, "wait_for_status", side_effect=seq) as mwait, \
              mock.patch.object(transport, "evict_ssh_control") as mevict, \
              mock.patch.object(svc_exec.time, "sleep") as msleep:
-            out = svc.op_status(run_id="rr-ok", until_done=True, retry_window=600, config=self.hosts_file)
+            out = svc.op_logs("rr-20261220T000000-ok000001", wait="done", retry_window=600, config=self.hosts_file)
         self.assertEqual((out["status"], mwait.call_count, mevict.call_count), ("completed", 4, 3))
         self.assertEqual([c.args[0] for c in msleep.call_args_list], [2.0, 4.0, 8.0])
 
@@ -388,17 +404,15 @@ class ConfigAndBindingsTests(unittest.TestCase):
              mock.patch.object(svc_exec.time, "sleep") as msleep, \
              mock.patch.object(svc_exec.time, "monotonic", side_effect=[100.0, 105.0, 125.0]):
             with self.assertRaises(TimeoutError):
-                svc.op_status(run_id="rr-drop", until_done=True, retry_window=20, config=self.hosts_file)
+                svc.op_logs("rr-20261220T000000-drop0001", wait="done", retry_window=20, config=self.hosts_file)
         self.assertEqual((mwait.call_count, msleep.call_count), (3, 2))
 
         # Continuation command hygiene, queued details, control-char stripping, and --config propagation.
         msg = svc.continuation({"name": "box"}, "rr-c1")
-        for tok in ("status rr-c1 --wait 30", "status rr-c1 --until-done", "omit --offset", "one watcher", "cancel rr-c1"):
+        for tok in ("logs rr-c1 -f", "logs rr-c1 --wait --json", "cancel rr-c1"):
             self.assertIn(tok, msg)
-        self.assertNotIn("--wait 30 --until-done", msg)
-        self.assertNotIn("--until-done --wait", msg)
         queued = svc.continuation({"name": "gpu-b"}, "rr-q1", state={"status": "queued", "waiting_for_lock": True, "blocked_by_runs": ["rr-prev"]}, other_bound_hosts=["gpu-a"])
-        self.assertTrue(all(tok in queued for tok in ("Queued waiting for GPU lock (held by rr-prev)", "Other bound host(s) for this repo: gpu-a", "remote-run doctor --all")))
+        self.assertTrue(all(tok in queued for tok in ("Queued waiting for GPU lock (held by rr-prev)", "Other bound host(s) for this repo: gpu-a", "remote-run host doctor --all")))
         self.assertNotIn("Other bound host", svc.continuation({"name": "gpu-b"}, "rr-q1", state={"status": "queued", "waiting_for_lock": True, "blocked_by_runs": ["rr-prev"]}, other_bound_hosts=()))
         rich = svc.continuation(
             {"name": "gpu-b"}, "rr-q1",
@@ -416,6 +430,26 @@ class ConfigAndBindingsTests(unittest.TestCase):
         self.assertIn("--config", cont_custom)
         self.assertIn(str(custom_cfg), cont_custom)
 
+        # Day-0 zero-config ~/.ssh/config passthrough works with NO hosts.toml (and never writes hosts.toml).
+        missing_cfg = self.tmp / "day0" / "hosts.toml"
+        res_day0 = cfg.resolve_effective_config(missing_cfg, cli_host="alice@gpu-box")
+        self.assertEqual((res_day0["host"]["ssh"], res_day0["host"]["name"], res_day0["host_origin"], res_day0["host"]["ephemeral"]), ("alice@gpu-box", "gpu-box", "ephemeral_ssh", True))
+        self.assertFalse(missing_cfg.exists())
+        with self.assertRaisesRegex(ValueError, "host add --probe alice@gpu-box"):
+            cfg.resolve_effective_config(missing_cfg, cli_host="alice@gpu-box", cli_gpus=[0])
+
+        # Tunnel spec validation enforces loopback-only 127.0.0.1 forwards.
+        self.assertEqual(svc.parse_tunnel_spec("6006"), (6006, 6006))
+        self.assertEqual(svc.parse_tunnel_spec("8080:6006"), (8080, 6006))
+        for bad_spec in ("", "0", "70000", "0.0.0.0:6006:6006", "abc"):
+            with self.assertRaises(ValueError):
+                svc.parse_tunnel_spec(bad_spec)
+        t_dry = svc.op_tunnel(["6006", "8888:8889"], host="alice@gpu-box", dry_run=True, config=missing_cfg)
+        self.assertEqual(t_dry["status"], "dry_run")
+        self.assertIn("127.0.0.1:6006:127.0.0.1:6006", t_dry["argv"])
+        self.assertIn("127.0.0.1:8888:127.0.0.1:8889", t_dry["argv"])
+        self.assertNotIn("ClearAllForwardings=yes", t_dry["argv"])
+
     def test_op_doctor_fleet_sorting_isolation_agreement_check_paths_and_eviction(self):
         svc.op_host_upsert("alpha", ssh="ssh-alpha", gpus=[0, 1], note="WSL2 host", default=True, config=self.hosts_file)
         svc.op_host_upsert("beta", ssh="ssh-beta", gpus=[0], note="Beta 32GB", config=self.hosts_file)
@@ -428,8 +462,6 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "explicit host"):
             svc.op_doctor(all_hosts=True, host="alpha", config=self.hosts_file)
-        with self.assertRaisesRegex(ValueError, "session"):
-            svc.op_doctor(all_hosts=True, session="s1", config=self.hosts_file)
 
         ctx = cfg.resolve_repo_context(repo)
         cfg.write_private_text(cfg.binding_path("checkout", ctx["checkout_binding_key"]), (
@@ -547,11 +579,11 @@ class ConfigAndBindingsTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
             with mock.patch.object(transport, "ssh_call", return_value={"run_id": "rr-on-b", "status": "completed"}) as mssh:
-                svc.op_status(run_id="rr-on-b", repo=repo, config=self.hosts_file)
+                svc.op_logs("rr-on-b", repo=repo, config=self.hosts_file)
                 self.assertEqual(mssh.call_args.args[0]["name"], "box-b")
                 svc.op_cancel("rr-on-b", repo=repo, config=self.hosts_file)
                 self.assertEqual(mssh.call_args.args[0]["name"], "box-b")
-                svc.op_status(run_id="rr-on-b", host="box-a", repo=repo, config=self.hosts_file)
+                svc.op_logs("rr-on-b", host="box-a", repo=repo, config=self.hosts_file)
                 self.assertEqual(mssh.call_args.args[0]["name"], "box-a")
 
             self.assertEqual(svc._select_host_for_run_op(self.hosts_file, "", repo, run_id="rr-on-b")[0]["name"], "box-b")
@@ -574,12 +606,12 @@ class ConfigAndBindingsTests(unittest.TestCase):
 
         with mock.patch.object(transport, "ssh_call", return_value={"busy": True, "reason": "gpu_busy", "busy_gpus": [0]}) as mchk, \
              mock.patch.object(transfer, "sync_workspace", side_effect=AssertionError("must not sync when busy")):
-            busy_res = svc.op_exec(repo=repo, host="box-a", argv=["true"], if_busy="fail", config=self.hosts_file)
+            busy_res = svc.op_run(repo=repo, host="box-a", argv=["true"], if_busy="fail", config=self.hosts_file)
         self.assertEqual((busy_res["status"], busy_res["_exec_failed"], mchk.call_args.args[1]), ("busy", True, "check_gpu_locks"))
 
         with mock.patch.object(transport, "ssh_call", return_value={"busy": True, "reason": "workspace_active", "active_workdir_runs": ["rr-live"]}) as mchk_cpu, \
              mock.patch.object(transfer, "sync_workspace", side_effect=AssertionError("must not sync when workspace active")):
-            busy_cpu = svc.op_exec(repo=repo, host="box-a", no_gpu=True, argv=["true"], if_busy="fail", config=self.hosts_file)
+            busy_cpu = svc.op_run(repo=repo, host="box-a", no_gpu=True, argv=["true"], if_busy="fail", config=self.hosts_file)
         self.assertEqual((busy_cpu["status"], busy_cpu["reason"], busy_cpu["_exec_failed"], mchk_cpu.call_args.args[1], mchk_cpu.call_args.args[2]["check_active_workdir"]), ("busy", "workspace_active", True, "check_gpu_locks", True))
 
     def test_worker_cache_fast_path_tamper_fallback_and_readonly_sync_dry_run(self):
@@ -605,7 +637,6 @@ class ConfigAndBindingsTests(unittest.TestCase):
             worker_ws.ensure_root_owned(root)
             mrun.reset_mock()
             self.assertEqual(transport.ssh_call(host, "list", {"limit": 5, "project_id": ""}, read_only_transport=True)["runs"], [])
-            self.assertEqual(transport.ssh_call(host, "session", {"subaction": "list", "workdir": ""}, read_only_transport=True)["sessions"], [])
             self.assertFalse(transport.ssh_call(host, "prune", {"days": 14.0, "apply": False}, read_only_transport=True)["applied"])
             transport.ssh_call(host, "list", {"limit": 5, "project_id": ""}, read_only_transport=False)
             self.assertFalse((root / "cache").exists())
@@ -725,13 +756,150 @@ class ConfigAndBindingsTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int(bg_pid_file.read_text().strip()), 0)
 
-        # H7: service status/exec reject tail_bytes <= 0 and > MAX_LOG_TAIL_BYTES.
+        # H7: service logs/run reject tail_bytes <= 0 and > MAX_LOG_TAIL_BYTES.
         self._write_single_box()
         for bad_tb in (0, -5, 5 * 1024 * 1024):
             with self.assertRaisesRegex(ValueError, "tail_bytes|--tail-bytes"):
-                svc.op_status(run_id="rr-tb", tail_bytes=bad_tb, config=self.hosts_file)
+                svc.op_logs("rr-tb", tail_bytes=bad_tb, config=self.hosts_file)
             with self.assertRaisesRegex(ValueError, "tail_bytes"):
-                svc.op_exec(host="box", no_project=True, no_sync=True, argv=["true"], tail_bytes=bad_tb, config=self.hosts_file)
+                svc.op_run(host="box", no_project=True, no_sync=True, argv=["true"], tail_bytes=bad_tb, config=self.hosts_file)
+
+    def test_s4_audit_regressions_pipe_safety_scoping_ephemeral_and_render(self):
+        import io
+        import remote_run as rr
+        from remote_run_local import render
+        from remote_run_local.service import run_ops, state as svc_state
+
+        self._write_single_box()
+        host = {"name": "box", "ssh": "sim-box"}
+
+        # H1: BrokenPipeError in follow_run never retries or evicts ControlMaster; main --json exits cleanly.
+        def emit_chunk_then_pipe(host_cfg, action, payload, *, on_event, **kw):
+            on_event({"event": "chunk", "offset": 0, "next_offset": 3, "data": "aGkK"})
+        with mock.patch.object(transport, "ssh_call_stream", side_effect=emit_chunk_then_pipe) as mstream, \
+             mock.patch.object(svc_exec, "output_log_bytes", side_effect=BrokenPipeError("pipe closed")), \
+             mock.patch.object(transport, "evict_ssh_control") as mevict, \
+             mock.patch.object(svc_exec.time, "sleep") as msleep:
+            with self.assertRaises(BrokenPipeError):
+                svc_exec.follow_run(host, "rr-bp1")
+        self.assertEqual((mstream.call_count, mevict.call_count, msleep.call_count), (1, 0, 0))
+        self.assertFalse(svc_state._is_transient_transport_error(BrokenPipeError("pipe")))
+
+        class _BrokenStdout:
+            def write(self, _s):
+                raise BrokenPipeError("broken stdout")
+            def flush(self):
+                pass
+        with mock.patch.object(sys, "stdout", _BrokenStdout()):
+            with self.assertRaises(SystemExit) as cm:
+                rr.main(["--config", str(self.hosts_file), "--json", "host", "ls"])
+        self.assertEqual(cm.exception.code, 0)
+
+        # L2: follow_run clean-EOF without events stops after bounded retries instead of hot-looping.
+        with mock.patch.object(transport, "ssh_call_stream", return_value=None) as mempty, \
+             mock.patch.object(svc_exec.time, "sleep") as msleep_eof:
+            with self.assertRaisesRegex(RuntimeError, "without emitting events"):
+                svc_exec.follow_run(host, "rr-empty")
+        self.assertEqual((mempty.call_count, msleep_eof.call_count), (4, 3))
+
+        # H2: credential/config dirs under $HOME and plain non-project dirs are excluded from auto-detection.
+        fake_home = self.tmp / "fake_home"
+        ssh_dir = fake_home / ".ssh"
+        rr_cfg_dir = fake_home / ".config" / "remote-run"
+        downloads = fake_home / "Downloads"
+        toml_proj = fake_home / "toml_proj"
+        git_proj = fake_home / "git_proj"
+        for d in (ssh_dir, rr_cfg_dir, downloads, toml_proj, git_proj):
+            d.mkdir(parents=True, exist_ok=True)
+        (toml_proj / ".remote-run.toml").write_text("schema_version = 2\n")
+        init_git_repo(git_proj)
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            self.assertFalse(cfg.is_safe_project_dir(fake_home))
+            self.assertFalse(cfg.is_safe_project_dir(ssh_dir))
+            self.assertFalse(cfg.is_safe_project_dir(rr_cfg_dir))
+            self.assertFalse(cfg.is_safe_project_dir(downloads))
+            self.assertTrue(cfg.is_safe_project_dir(toml_proj))
+            self.assertTrue(cfg.is_safe_project_dir(git_proj))
+            for bad_d in (ssh_dir, rr_cfg_dir):
+                with self.assertRaisesRegex(ValueError, "Refusing unsafe local project directory"):
+                    cfg.resolve_repo_context(bad_d)
+
+        # H3 + M1: repo-scoped last/label never cross projects; Day-0 ephemeral entries stay discoverable alongside hosts.toml.
+        state_dir = self.tmp / "state_h3_m1"
+        _, cat_hosts = cfg.load_hosts_config(self.hosts_file)
+        with mock.patch.object(transport, "local_cache_dir", return_value=state_dir):
+            svc._record_run_host("rr-b1", "box", self.hosts_file, "projB", label="train")
+            svc._record_run_host("rr-b2", "box", self.hosts_file, "projB", label="train")
+            svc._record_run_host("rr-eph1", "gpu05", self.hosts_file, "", label="debug", ephemeral_ssh="alice@gpu05")
+            self.assertEqual(svc_state._lookup_run_hint("last", self.hosts_file, project_id="projA", valid_hosts=cat_hosts), (None, None))
+            self.assertEqual(svc_state._lookup_run_hint("train", self.hosts_file, project_id="projA", valid_hosts=cat_hosts), (None, None))
+            self.assertEqual(svc_state._lookup_run_hint("train", self.hosts_file, project_id="projB", valid_hosts=cat_hosts), ("rr-b2", "box"))
+            self.assertEqual(svc_state._lookup_run_hint("last", self.hosts_file, valid_hosts=cat_hosts), ("rr-eph1", "gpu05"))
+            self.assertEqual(svc_state._lookup_run_hint("debug", self.hosts_file, valid_hosts=cat_hosts), ("rr-eph1", "gpu05"))
+            self.assertEqual(svc._lookup_run_host("rr-eph1", self.hosts_file, cat_hosts), "gpu05")
+            h_eph, _, rid_eph = run_ops._resolve_run_target("debug", self.hosts_file, None, None)
+            self.assertEqual((h_eph["ssh"], rid_eph), ("alice@gpu05", "rr-eph1"))
+            with mock.patch.object(transport, "ssh_call", return_value={"runs": []}) as mlist:
+                with self.assertRaisesRegex(ValueError, "--no-project"):
+                    run_ops._resolve_run_target("last", self.hosts_file, "box", git_proj)
+            self.assertEqual(mlist.call_count, 1)
+
+            # M5: failed submit does not overwrite existing run-index host/label mapping.
+            svc._record_run_host("rr-keep", "box", self.hosts_file, "", label="orig-lbl")
+            with mock.patch.object(transport, "ssh_call", side_effect=RuntimeError("ssh exited 255: timeout")):
+                with self.assertRaises(RuntimeError):
+                    svc.op_run(host="alice@other", no_project=True, no_sync=True, argv=["true"], run_id="rr-keep", label="bad-lbl", config=self.hosts_file)
+            self.assertEqual(svc_state._lookup_run_hint("orig-lbl", self.hosts_file, valid_hosts=cat_hosts), ("rr-keep", "box"))
+            self.assertEqual(svc_state._lookup_run_hint("bad-lbl", self.hosts_file, valid_hosts=cat_hosts), (None, None))
+
+        # M4: ssh --dry-run does not create XDG_CACHE_HOME/remote-run/ssh ControlMaster dir.
+        dry_cache = self.tmp / "dry_xdg_cache"
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(dry_cache), "REMOTE_RUN_SSH_CONTROL": "1"}):
+            res_dry = svc.op_ssh_interactive(host="box", no_project=True, dry_run=True, config=self.hosts_file)
+        self.assertEqual(res_dry["status"], "dry_run")
+        self.assertFalse((dry_cache / "remote-run" / "ssh").exists())
+
+        # M3 + L3: human renderer matches sync/push schemas, prints busy reason even if streamed=True, includes tunnel argv.
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf), mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            render.render_human("run_sync", {"host": "h", "workdir": "/w", "manifest_files": 5, "sync_manifest_sha256": "abcdef1234567890", "dry_run": True, "would_update": ["a.py", "b.py"]})
+            render.render_human("push", {"host": "h", "target": "shared", "target_dir": "/r/shared", "dest": "ds", "dry_run": True, "files_to_upload": 2, "bytes_to_upload": 2048, "skipped_unchanged": ["u1", "u2"]})
+            render.render_human("run", {"host": "h", "status": "busy", "reason": "gpu_busy", "blocked_by_runs": ["rr-other"], "next_action": "Retry later"}, streamed=True)
+            render.render_human("tunnel", {"status": "dry_run", "host": "h", "forwards": [{"url": "http://127.0.0.1:6006", "remote_target": "127.0.0.1:6006"}], "argv": ["ssh", "-N", "sim-box"]})
+        rendered = buf.getvalue()
+        for tok in ("5 manifest file(s) (2 to update)", "2 file(s) (2.0 KiB, skipped 2 unchanged) -> h:/r/shared/ds", "Busy on h: gpu_busy (blocked by: rr-other)", "argv: ssh -N sim-box"):
+            self.assertIn(tok, rendered)
+
+        # M2, L1, L3, L4, L5, L6, L7, L10: CLI dispatch validation & --json boundary hygiene.
+        self.assertFalse(rr._argv_wants_json(["run", "--repo", "/nonexistent", "echo", "--json"]))
+        self.assertFalse(rr._argv_wants_json(["ssh", "-c", "--json"]))
+        self.assertTrue(rr._argv_wants_json(["--json", "host", "ls"]))
+        with self.assertRaises(rr._CliUsageError):
+            rr.build_parser().parse_args(["--js", "host", "ls"])
+        with self.assertRaisesRegex(ValueError, "absolute remote path"):
+            svc.op_bind(git_proj, host="box", venv="~/venvs/ml", config=self.hosts_file)
+        with self.assertRaisesRegex(ValueError, "reserved shorthand"):
+            svc.op_run(host="box", no_project=True, no_sync=True, argv=["true"], run_id="last", config=self.hosts_file)
+
+        # Bare bind --path/--gpus/--env stay read-only inspect; invalid combinations rejected.
+        rkind_ro, _, _, _ = rr.cli(["--config", str(self.hosts_file), "bind", "--repo", str(git_proj), "--path", "/opt/bin"])
+        self.assertEqual(rkind_ro, "bind_inspect")
+        for bad_cli, needle in (
+            (["--config", str(self.hosts_file), "bind", "--repo", str(git_proj), "--scope", "repo", "--workspace", "ws1"], "checkout-scoped"),
+            (["--config", str(self.hosts_file), "bind", "box", "--repo", str(git_proj), "--rm", "--gpus", "0"], "cannot be combined"),
+            (["--config", str(self.hosts_file), "run", "--sync-only", "--repo", str(git_proj), "--gpus", "0"], "cannot be combined"),
+            (["--config", str(self.hosts_file), "ssh", "--sessions", "--host", "box", "--cwd", "/tmp"], "cannot be combined"),
+            (["--config", str(self.hosts_file), "ssh", "--host", "box", "--no-project", "--workspace", "ws1", "--dry-run"], "requires a project"),
+            (["--config", str(self.hosts_file), "tunnel", "--json", "6006"], "cannot be used with --json"),
+            (["--config", str(self.hosts_file), "tunnel", "--dry-run", "6006x", "8080"], "Invalid tunnel"),
+            (["--config", str(self.hosts_file), "logs", "last", "--wait", "-1"], "finite non-negative"),
+            (["--config", str(self.hosts_file), "host", "doctor", "--no-project", "--repo", str(git_proj)], "Cannot combine --no-project with --repo"),
+        ):
+            with self.assertRaisesRegex(ValueError, needle, msg=bad_cli):
+                rr.cli(bad_cli)
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}), mock.patch.object(Path, "cwd", return_value=fake_home):
+            with self.assertRaisesRegex(ValueError, "requires a project directory"):
+                rr.cli(["--config", str(self.hosts_file), "pull", "shared:data.bin"])
 
 
 if __name__ == "__main__":

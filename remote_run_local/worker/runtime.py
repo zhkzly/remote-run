@@ -1,4 +1,4 @@
-"""Worker execution runtime: sessions, lock ordering, PID-pinned wait/timeout, and job lifecycle."""
+"""Worker execution runtime: lock ordering, PID-pinned wait/timeout, and job lifecycle."""
 from __future__ import annotations
 
 from contextlib import ExitStack, suppress
@@ -13,18 +13,13 @@ import time
 
 from remote_run_local.core import (
     RESERVED_ENV_KEYS,
-    SKIP_SESSION_ENV,
-    SKIP_SESSION_PREFIXES,
     _has_other_pgid_members,
     check_env_map,
     expand_remote_path,
-    identifier,
     kill_pgid,
-    merge_env_delta,
     now,
     open_lock,
     owns_process,
-    parse_env0,
     private_directory,
     process_identity,
     read_json,
@@ -36,71 +31,6 @@ from remote_run_local.worker.gpu import _any_gpu_lock_held
 from remote_run_local.worker.probe import probe_executable
 from remote_run_local.worker.runs import _kill_pinned_pgid, queue_holder_runs
 from remote_run_local.worker.workspace import validate_remote_shared_dir
-def session_file(root: Path, session_key: str) -> Path:
-    return root / "sessions" / f"{session_key}.json"
-
-
-def load_session(root: Path, session_key: str, fallback_cwd: str) -> tuple[str, dict[str, str], set[str]]:
-    if not session_key:
-        return fallback_cwd, {}, set()
-    path = session_file(root, session_key)
-    if path.is_symlink():
-        raise ValueError("Symlink session metadata")
-    if not path.is_file():
-        return fallback_cwd, {}, set()
-    data = read_json(path)
-    cwd = data.get("cwd", fallback_cwd)
-    if not isinstance(cwd, str) or not cwd or not Path(cwd).is_dir():
-        cwd = fallback_cwd
-    raw_env = {
-        k: v for k, v in dict(data.get("env", {})).items()
-        if k not in SKIP_SESSION_ENV and not k.startswith(SKIP_SESSION_PREFIXES)
-    }
-    raw_unset = {
-        k for k in set(data.get("unset", []))
-        if k not in SKIP_SESSION_ENV and not k.startswith(SKIP_SESSION_PREFIXES)
-    }
-    return cwd, raw_env, raw_unset
-
-
-def update_session(
-    root: Path,
-    session_key: str,
-    session_name_user: str,
-    workdir: str,
-    cwd_out: Path,
-    env_out: Path,
-    baseline_env: dict[str, str],
-    prev_session_env: dict[str, str],
-    prev_unset: set[str],
-) -> str | None:
-    if not session_key or not cwd_out.is_file() or not env_out.is_file():
-        return None
-    raw_cwd = cwd_out.read_bytes()
-    new_cwd = os.fsdecode(raw_cwd[:-1] if raw_cwd.endswith(b"\n") else raw_cwd)
-    if not new_cwd or not Path(new_cwd).is_dir():
-        new_cwd = None
-    env_bytes = env_out.read_bytes()
-    after_env = parse_env0(env_bytes)
-    if not after_env:
-        return None
-    merged, unset = merge_env_delta(
-        prev_session_env,
-        sorted(prev_unset),
-        baseline_env,
-        after_env,
-        ignored_exact=SKIP_SESSION_ENV,
-        ignored_prefixes=SKIP_SESSION_PREFIXES,
-    )
-    write_json(session_file(root, session_key), {
-        "name": session_name_user,
-        "workdir": workdir,
-        "cwd": new_cwd or workdir,
-        "env": merged,
-        "unset": unset,
-        "updated_at": now(),
-    })
-    return new_cwd
 
 
 def _make_child_preexec(raise_oom_adj: bool):
@@ -303,10 +233,9 @@ def _acquire_execution_locks(
     state_path: Path,
     lock_keys: list[str],
     locks_dir: Path | None,
-    session_key: str,
     stack: ExitStack,
 ) -> bool:
-    """Acquire GPU locks FIRST, session_lock SECOND (total order gpu-* < session-* -> deadlock-free)."""
+    """Acquire UUID-ordered GPU locks cleanly (deadlock-free)."""
     held_locks: list[str] = []
     if_busy = request.get("if_busy", "queue")
     if lock_keys:
@@ -346,44 +275,20 @@ def _acquire_execution_locks(
     if lock_keys:
         state.update(waiting_for_lock=False)
         write_json(state_path, state)
-    if session_key:
-        identifier(session_key, "session key")
-        session_dir = root / "sessions"
-        private_directory(session_dir)
-        session_lock = stack.enter_context(open_lock(session_dir / f"{session_key}.lock"))
-        fcntl.flock(session_lock, fcntl.LOCK_EX)
     if (job / "cancel.request").exists():
         state.update(waiting_for_lock=False, status="cancelled")
         write_json(state_path, state)
         return False
-    state.update(waiting_for_lock=False)
-    write_json(state_path, state)
     return True
 
 
 def _build_worker_env(
     root: Path,
-    job: Path,
     request: dict,
-    workdir: Path,
-    session_key: str,
     env: dict[str, str],
     gpu_managed: bool,
-    cwd_out: Path,
-    env_out: Path,
-) -> tuple[dict[str, str], str]:
-    """Strict literal env assembly with reserved-key enforcement at worker boundary too."""
-    if session_key:
-        wrapper = (
-            "__rr_finish() { local rc=$?; trap - EXIT; set +e +u +a +x +f; "
-            "pwd -P > \"$__RR_CWD_FILE\" 2>/dev/null || true; "
-            "(/usr/bin/env -0 || env -0) > \"$__RR_ENV_FILE\" 2>/dev/null || true; exit \"$rc\"; }; "
-            "trap __rr_finish EXIT; "
-        )
-        env["__RR_CWD_FILE"] = str(cwd_out)
-        env["__RR_ENV_FILE"] = str(env_out)
-    else:
-        wrapper = ""
+) -> dict[str, str]:
+    """Attach managed shared dir and GPU visibility to worker environment."""
     if request.get("shared_dir") and request.get("project_id"):
         sdir_w = validate_remote_shared_dir(
             root, Path(expand_remote_path(request["shared_dir"], "shared_dir")), request["project_id"],
@@ -396,7 +301,7 @@ def _build_worker_env(
             env["CUDA_VISIBLE_DEVICES"] = ",".join(request["gpu_uuids"])
         else:
             env["CUDA_VISIBLE_DEVICES"] = ""
-    return env, wrapper
+    return env
 
 
 def _build_launch_argv(
@@ -404,11 +309,9 @@ def _build_launch_argv(
     env: dict[str, str],
     cwd: str,
     bash_bin: str,
-    wrapper: str,
-    session_key: str,
 ) -> list[str]:
     if request.get("shell"):
-        return [bash_bin, "--noprofile", "--norc", "-c", wrapper + request["shell"]]
+        return [bash_bin, "--noprofile", "--norc", "-c", request["shell"]]
     cmd_args = list(request["argv"])
     if not cmd_args:
         raise ValueError("Request has neither 'shell' nor non-empty 'argv'")
@@ -418,10 +321,7 @@ def _build_launch_argv(
             f"Executable {cmd_args[0]!r} not found or not executable ({probe['reason']})"
         )
     # Preserve exact resolved executable path & original argv[1:] without mutating args.
-    resolved_argv = [probe["resolved"], *cmd_args[1:]]
-    if session_key:
-        return [bash_bin, "--noprofile", "--norc", "-c", wrapper + '"$@"', "remote-run", *resolved_argv]
-    return resolved_argv
+    return [probe["resolved"], *cmd_args[1:]]
 
 
 def worker(root: Path, job: Path) -> None:
@@ -464,21 +364,19 @@ def worker(root: Path, job: Path) -> None:
             write_json(state_path, state)
 
         with ExitStack() as stack:
-            session_key = request.get("session_key", "")
             if not _acquire_execution_locks(
-                root, job, request, state, state_path, lock_keys, locks_dir, session_key, stack,
+                root, job, request, state, state_path, lock_keys, locks_dir, stack,
             ):
                 return
 
             workdir = Path(request["workdir"])
-            default_cwd = (
+            cwd = (
                 str(workdir / request["rel_subdir"])
                 if (request.get("rel_subdir") and (workdir / request["rel_subdir"]).is_dir())
                 else str(workdir)
             )
-            cwd, session_env, session_unset = load_session(root, session_key, default_cwd)
 
-            # SSH baseline -> config layers -> saved session deltas -> invocation --env -> tool-owned metadata & GPU mask
+            # SSH baseline -> config layers -> invocation --env -> tool-owned metadata & GPU mask
             config_env = check_env_map(
                 request.get("config_env", {}), "config_env", reject_reserved=True, gpu_managed=gpu_managed,
             )
@@ -490,9 +388,6 @@ def worker(root: Path, job: Path) -> None:
                 if k not in RESERVED_ENV_KEYS and not k.startswith("REMOTE_RUN_")
             }
             env.update(config_env)
-            env.update(session_env)
-            for key in session_unset:
-                env.pop(key, None)
             env.update(invocation_env)
             env.pop("BASH_ENV", None)
             env["PATH"] = request["effective_path"]
@@ -500,17 +395,12 @@ def worker(root: Path, job: Path) -> None:
             env["REMOTE_RUN_HOST"] = request["host"]
             env["REMOTE_RUN_WORKSPACE"] = str(workdir)
             env["REMOTE_RUN_ARTIFACTS"] = str(job / "artifacts")
-            cwd_out = job / ".session_cwd"
-            env_out = job / ".session_env"
-            env, wrapper = _build_worker_env(
-                root, job, request, workdir, session_key, env, gpu_managed, cwd_out, env_out,
-            )
+            env = _build_worker_env(root, request, env, gpu_managed)
 
             trusted_path = request.get("trusted_path", "")
             bash_bin = trusted_tool("bash", trusted_path)
-            launch_argv = _build_launch_argv(request, env, cwd, bash_bin, wrapper, session_key)
+            launch_argv = _build_launch_argv(request, env, cwd, bash_bin)
 
-            baseline_env = dict(env)
             # Keep launch + wait + PGID drain inside one try/finally INSIDE the ExitStack so even a
             # post-launch state-write error kills/drains the entire process group BEFORE releasing GPU locks!
             rc = None
@@ -551,13 +441,6 @@ def worker(root: Path, job: Path) -> None:
                 state.update(exit_code=rc, status="timed_out", error=f"Job timed out after {float(timeout_sec):g}s")
             else:
                 state.update(exit_code=rc, status="completed" if rc == 0 else "failed")
-                if rc == 0 and session_key:
-                    new_cwd = update_session(
-                        root, session_key, request.get("session", ""), str(workdir),
-                        cwd_out, env_out, baseline_env, session_env, session_unset,
-                    )
-                    if new_cwd:
-                        state["cwd"] = new_cwd
     except SystemExit:
         if proc is not None:
             kill_pgid(proc.pid, state.get("child_identity"))
@@ -568,8 +451,6 @@ def worker(root: Path, job: Path) -> None:
         state.update(waiting_for_lock=False, status="failed", error=str(error))
         raise
     finally:
-        for tmp in (job / ".session_cwd", job / ".session_env"):
-            tmp.unlink(missing_ok=True)
         state.pop("held_gpu_locks", None)
         state["finished_at"] = now()
         write_json(state_path, state)

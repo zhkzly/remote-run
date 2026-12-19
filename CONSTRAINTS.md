@@ -10,11 +10,13 @@
   spanning both lightweight direct shell workflows and managed sync/long/GPU
   execution with zero remote installation.
 - **Done & Quality Bar**:
-  - **Good**: Clean orthogonal modules, CLI/Skill parity (CLI structured JSON
-    output, with `shell --json` for raw/JSON modes, as the unified structured
-    contract), explicit structured status/error/truncation contracts, bounded
-    memory and timeouts, and clean deletion of superseded code or tests after
-    refactoring. (amended 2026-12-19)
+  - **Good**: Clean orthogonal modules, universal Dual-Mode CLI output (human-friendly
+    compact tables, cards, and live streaming logs on TTY by default; universal
+    `--json` or `REMOTE_RUN_FORMAT=json` across every command with a unified JSON
+    error envelope on exit `1`, reserving exit `2` strictly for remote semantic
+    failures), CLI/Skill parity, explicit structured status/error/truncation
+    contracts, bounded memory and timeouts, and clean deletion of superseded code
+    or tests after refactoring. (amended 2026-12-20)
   - **Bad / Avoid**: Stacking compatibility shims or dead fallbacks over flawed
     abstractions, retaining stale tests that lock in obsolete behavior,
     unbounded output buffering, silent config loss, or claiming cross-OS
@@ -40,10 +42,12 @@
     timeouts, output capping, and result envelopes uniform across targets, while
     surfacing genuine OS/shell/capability differences explicitly rather than
     hiding them behind leaky abstractions or fake command translation.
-  - `C-05` **Agent-First Determinism & Low Context Cost**: Return concise,
-    machine-checkable structured outputs (`status`, `exit_code`, truncation
-    counts, explicit error reasons), enforce bounded streaming buffers, and keep
-    CLI structured JSON contracts and Skill guidance concise with zero idle schema bloat. (amended 2026-12-19)
+  - `C-05` **Human Usability & Agent-First Determinism**: Default to concise,
+    color-respecting (`NO_COLOR`/`TERM=dumb`) human output on terminals while
+    supporting universal `--json` / `REMOTE_RUN_FORMAT=json` across every command
+    with deduplicated machine-checkable envelopes (`status`, `exit_code`,
+    truncation counts, explicit error reasons), bounded streaming buffers, and
+    compact Skill guidance with zero idle schema bloat. (amended 2026-12-20)
   - `C-06` **Honest Capability Boundaries**: Discover and expose host
     capabilities dynamically; never advertise cross-platform execution as
     production-ready until verified against real target environments.

@@ -14,7 +14,14 @@ from uuid import uuid4
 
 from remote_run_local import transfer, transport
 from remote_run_local.config import resolve_effective_config
-from remote_run_local.core import MAX_LOG_TAIL_BYTES, TERMINAL, identifier, join_remote_path, remote_path
+from remote_run_local.core import (
+    MAX_LOG_TAIL_BYTES,
+    TERMINAL,
+    clean_label,
+    identifier,
+    join_remote_path,
+    remote_path,
+)
 from remote_run_local.service.state import (
     _is_transient_transport_error,
     _other_bound_hosts,
@@ -192,40 +199,106 @@ def output_log_bytes(data: bytes, decoder, *, raw_log: bool, final: bool) -> Non
             sys.stdout.flush()
 
 
-def follow_run(host: dict, run_id: str, *, raw_log: bool = False) -> dict:
+class _LocalOutputError(RuntimeError):
+    """Wrap local stdout write errors so streaming retry logic never treats them as SSH drops."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def follow_run(
+    host: dict,
+    run_id: str,
+    *,
+    raw_log: bool = False,
+    retry_window: float = 600.0,
+    max_retries: int = 20,
+) -> dict:
+    """Single-connection streaming log follower with automatic transient-drop reconnect."""
+    if isinstance(retry_window, bool) or not isinstance(retry_window, (int, float)) or not math.isfinite(retry_window) or retry_window < 0:
+        raise ValueError("--retry-window must be a finite non-negative number of seconds")
     offset = 0
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    while True:
-        res = transport.ssh_call(
-            host,
-            "status",
-            {
-                "run_id": run_id,
-                "include_log": True,
-                "offset": offset,
-                "tail_bytes": 65536,
-                "binary_log": True,
-                "wait_sec": 20.0,
-                "wake_on_output": True,
-            },
-            timeout=50,
-            read_only_transport=True,
-        )
-        log_obj = res.get("log", {})
-        data = base64.b64decode(log_obj.get("data", ""))
-        terminal = res.get("status") in TERMINAL and not log_obj.get("truncated")
-        output_log_bytes(data, decoder, raw_log=raw_log, final=terminal)
-        offset = log_obj.get("next_offset", offset)
-        if terminal:
-            res.pop("log", None)
-            res["log_bytes"] = log_obj.get("total_bytes")
-            res["detached"] = False
-            if res.get("status") in ("failed", "interrupted", "cancelled", "timed_out", "busy"):
-                res["_exec_failed"] = True
-            return res
+    consecutive_errors = 0
+    consecutive_empty_eof = 0
+    saw_event_in_conn = False
+    outage_started: float | None = None
+    final_box: dict = {"done": None}
+
+    def on_event(ev: dict) -> None:
+        nonlocal offset, consecutive_errors, consecutive_empty_eof, saw_event_in_conn, outage_started
+        consecutive_errors = 0
+        consecutive_empty_eof = 0
+        saw_event_in_conn = True
+        outage_started = None
+        kind = ev.get("event")
+        if kind == "chunk":
+            data = base64.b64decode(ev.get("data", ""))
+            try:
+                output_log_bytes(data, decoder, raw_log=raw_log, final=False)
+            except OSError as exc:
+                raise _LocalOutputError(exc) from exc
+            nxt = ev.get("next_offset")
+            if isinstance(nxt, int) and nxt >= offset:
+                offset = nxt
+        elif kind == "done":
+            try:
+                output_log_bytes(b"", decoder, raw_log=raw_log, final=True)
+            except OSError as exc:
+                raise _LocalOutputError(exc) from exc
+            st = dict(ev.get("state") or {})
+            st.pop("log", None)
+            st["log_bytes"] = ev.get("log_bytes", offset)
+            st["detached"] = False
+            if st.get("status") in ("failed", "interrupted", "cancelled", "timed_out", "busy"):
+                st["_exec_failed"] = True
+            final_box["done"] = st
+
+    while final_box["done"] is None:
+        saw_event_in_conn = False
+        try:
+            transport.ssh_call_stream(
+                host,
+                "stream_log",
+                {"run_id": run_id, "offset": offset, "max_chunk_bytes": 65536},
+                on_event=on_event,
+                read_only_transport=True,
+                idle_timeout=45.0,
+            )
+        except _LocalOutputError as exc:
+            raise exc.cause from None
+        except Exception as exc:
+            if not _is_transient_transport_error(exc):
+                raise
+            consecutive_errors += 1
+            now_m = time.monotonic()
+            if outage_started is None:
+                outage_started = now_m
+            elapsed_outage = now_m - outage_started
+            if retry_window == 0 or consecutive_errors > max_retries or elapsed_outage >= retry_window:
+                raise
+            transport.evict_ssh_control(host)
+            delay = min(30.0, 1.5 * (2 ** min(consecutive_errors - 1, 5)))
+            delay = min(delay, max(0.5, float(retry_window) - elapsed_outage))
+            time.sleep(delay)
+            continue
+        if final_box["done"] is None:
+            if saw_event_in_conn:
+                # Normal bounded stream rollover (e.g. 1h timeout event); reconnect from latest offset.
+                time.sleep(0.1)
+                continue
+            consecutive_empty_eof += 1
+            if retry_window == 0 or consecutive_empty_eof > 3:
+                raise RuntimeError(
+                    f"Log stream for {run_id} on {host['name']!r} ended cleanly without emitting events"
+                )
+            time.sleep(min(2.0, 0.5 * consecutive_empty_eof))
+            continue
+    return final_box["done"]
 
 
-def _validate_exec_request(
+def _validate_run_request(
     argv: list[str] | None,
     shell: str,
     *,
@@ -239,7 +312,8 @@ def _validate_exec_request(
     tail_bytes: int,
     if_busy: str | None,
     timeout_sec: float | None,
-) -> tuple[bool, str]:
+    label: str = "",
+) -> tuple[bool, str, str]:
     # Strict mutual exclusion and element validation BEFORE any SSH/sync work.
     if argv is not None and not isinstance(argv, list):
         raise ValueError("argv must be a list of strings")
@@ -248,9 +322,9 @@ def _validate_exec_request(
     has_shell = bool(shell)
     has_argv = bool(argv)
     if has_shell and has_argv:
-        raise ValueError("Provide either argv (after '--') OR --shell, never both")
+        raise ValueError("Provide either argv (after '--') OR -c/--cmd/--stdin, never both")
     if not has_shell and not has_argv:
-        raise ValueError("Provide either argv (after '--') or --shell")
+        raise ValueError("Provide a command after '--', via -c/--cmd, via --stdin, or pass --sync-only")
     if has_argv:
         if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
             raise ValueError("argv must be a list of strings without NUL bytes")
@@ -262,8 +336,6 @@ def _validate_exec_request(
         raise ValueError("wait must be a finite non-negative number of seconds")
     if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
         raise ValueError(f"tail_bytes must be an integer between 1 and {MAX_LOG_TAIL_BYTES}")
-    if follow and (wait != 15.0 or tail_bytes != 8192):
-        raise ValueError("--follow cannot be combined with custom --wait or --tail-bytes")
     if no_project and not no_sync:
         raise ValueError("--no-project requires --no-sync")
     if no_project and workspace:
@@ -278,7 +350,8 @@ def _validate_exec_request(
     if timeout_sec is not None:
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError("timeout_sec must be a finite positive number of seconds")
-    return has_shell, effective_if_busy
+    clean_lbl = clean_label(label, "label") if label else ""
+    return has_shell, effective_if_busy, clean_lbl
 
 
 def _prepare_exec_workspace(
@@ -355,7 +428,7 @@ def _build_exec_request(
     host_cfg: dict,
     resolved: dict,
     ws_info: dict,
-    sess_name: str,
+    label: str,
     has_shell: bool,
     argv: list[str] | None,
     shell: str,
@@ -388,12 +461,12 @@ def _build_exec_request(
         "git_commit": ws_info.get("git_commit", ""),
         "git_branch": ws_info.get("git_branch", ""),
         "git_dirty": bool(ws_info.get("git_dirty", False)),
-        "session": sess_name,
-        "session_key": "",  # Derived authoritatively on worker after expanding '~/' in workdir
         "argv": [] if has_shell else list(argv or []),
         "shell": shell if has_shell else "",
         "pull_policy": resolved["pull_policy"],
     }
+    if label:
+        request["label"] = label
     if sync_manifest_sha:
         request["sync_manifest_sha256"] = sync_manifest_sha
     if effective_if_busy == "fail":
@@ -411,7 +484,7 @@ def _submit_exec_run(
     *,
     chosen_run_id: str,
     adhoc_existing: bool,
-    sess_name: str,
+    label: str,
     has_shell: bool,
     argv: list[str] | None,
     shell: str,
@@ -444,7 +517,7 @@ def _submit_exec_run(
             host_cfg=host_cfg,
             resolved=resolved,
             ws_info=ws_info,
-            sess_name=sess_name,
+            label=label,
             has_shell=has_shell,
             argv=argv,
             shell=shell,
@@ -458,7 +531,6 @@ def _submit_exec_run(
             shared_dir=shared_dir,
             sync_manifest_sha=sync_manifest_sha,
         )
-        _record_run_host(chosen_run_id, host_cfg["name"], cfg_path, ws_info["project_id"])
         submit_state_box["state"] = "submitting"
         submit_payload: dict = {"run_id": chosen_run_id, "request": request}
         if no_sync and not no_project and resolved["sync_policy"]["shared"]:
@@ -473,10 +545,19 @@ def _submit_exec_run(
                 f"Submit of {chosen_run_id} on {host_cfg['name']!r} left unconfirmed after transport/timeout error: {exc}. "
                 f"Check status before retrying: {resume}"
             ) from exc
+        _record_run_host(
+            chosen_run_id,
+            host_cfg["name"],
+            cfg_path,
+            ws_info["project_id"],
+            label=label,
+            ephemeral_ssh=host_cfg["ssh"] if host_cfg.get("ephemeral") else "",
+        )
         active_warning = list(receipt.pop("active_runs_warning", []) or [])
         submit_state_box["state"] = "submitted"
         if emit_banner:
-            print(f"remote-run: run {chosen_run_id} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)
+            lbl_s = f" [{label}]" if label else ""
+            print(f"remote-run: run {chosen_run_id}{lbl_s} on {host_cfg['name']}. {resume}", file=sys.stderr, flush=True)
     return receipt, active_warning
 
 
@@ -591,7 +672,7 @@ def _resolve_exec_context(
     return cfg_path, resolved, resolved["host"]
 
 
-def op_exec(
+def op_run(
     *,
     repo: str | Path | None = None,
     host: str | None = None,
@@ -599,9 +680,11 @@ def op_exec(
     remote_dir: str = "",
     argv: list[str] | None = None,
     shell: str = "",
+    sync_only: bool = False,
+    dry_run: bool = False,
     no_sync: bool = False,
     no_project: bool = False,
-    session: str = "",
+    label: str = "",
     wait: float = 15.0,
     follow: bool = False,
     gpus: list[int] | None = None,
@@ -617,7 +700,21 @@ def op_exec(
     config: str | Path | None = None,
     emit_banner: bool = False,
 ) -> dict:
-    has_shell, effective_if_busy = _validate_exec_request(
+    if sync_only:
+        if argv or shell:
+            raise ValueError("--sync-only cannot be combined with a command")
+        if no_sync or no_project or remote_dir:
+            raise ValueError("--sync-only requires a project workspace and cannot combine with --no-sync/--no-project/--remote-dir")
+        if repo is None:
+            raise ValueError("--sync-only requires a project directory")
+        return op_sync(
+            repo, host=host, workspace=workspace, dry_run=dry_run,
+            max_untracked_mib=max_untracked_mib, config=config,
+        )
+    if dry_run:
+        raise ValueError("--dry-run on `run` requires --sync-only")
+
+    has_shell, effective_if_busy, clean_lbl = _validate_run_request(
         argv,
         shell,
         no_sync=no_sync,
@@ -630,6 +727,7 @@ def op_exec(
         tail_bytes=tail_bytes,
         if_busy=if_busy,
         timeout_sec=timeout_sec,
+        label=label,
     )
     cfg_path, resolved, host_cfg = _resolve_exec_context(
         config=config, host=host, repo=repo, no_project=no_project, workspace=workspace,
@@ -639,6 +737,8 @@ def op_exec(
     ws_info, adhoc_existing = _prepare_exec_workspace(
         resolved, host_cfg, no_project=no_project, remote_dir=remote_dir,
     )
+    if run_id == "last":
+        raise ValueError("--run-id cannot be 'last' (reserved shorthand)")
     chosen_run_id = identifier(run_id, "run_id") if run_id else (
         datetime.now(timezone.utc).strftime("rr-%Y%m%dT%H%M%S-") + uuid4().hex[:8]
     )
@@ -653,7 +753,6 @@ def op_exec(
     )
     if busy is not None:
         return busy
-    sess_name = identifier(session, "session") if session else ""
     other_hosts = _other_bound_hosts(resolved, host_cfg["name"])
     resume = continuation(host_cfg, chosen_run_id, cfg_path)
     submit_state_box = {"state": "before_submit"}
@@ -665,7 +764,7 @@ def op_exec(
             ws_info,
             chosen_run_id=chosen_run_id,
             adhoc_existing=adhoc_existing,
-            sess_name=sess_name,
+            label=clean_lbl,
             has_shell=has_shell,
             argv=argv,
             shell=shell,

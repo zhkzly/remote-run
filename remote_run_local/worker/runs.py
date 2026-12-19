@@ -1,6 +1,7 @@
 """Remote run state inspection, lock-holder attribution, submit/wait/cancel, and run listing."""
 from __future__ import annotations
 
+import base64
 from contextlib import suppress
 from datetime import datetime, timezone
 import fcntl
@@ -10,6 +11,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ from remote_run_local.core import (
     _valid_sha256,
     check_directory_chain,
     check_env_map,
+    clean_label,
+    command_preview,
     expand_remote_path,
     identifier,
     join_remote_path,
@@ -42,8 +46,8 @@ from remote_run_local.core import (
     remote_path,
     run_cmd,
     run_process_alive,
-    session_key_for,
     session_name,
+    stream_event_line,
     trusted_tool,
     validate_gpu_indices,
     worker_process_alive,
@@ -193,12 +197,15 @@ def _project_run_summary_row(
     started_at: object,
     submitted_at: object,
     now_dt: datetime,
+    label: str = "",
 ) -> dict:
     """Build a fresh allowlisted summary dict (never leaking argv/shell/env/cwd/paths)."""
     row: dict = {
         "run_id": _clean_display_str(run_id, 96) or run_id[:96],
         "status": _clean_display_str(status, 32) or "unknown",
     }
+    if label:
+        row["label"] = label
     if project_id:
         row["project_id"] = project_id
     if project_label and project_label != project_id:
@@ -340,6 +347,7 @@ def _scan_live_runs(
             started_at=st.get("started_at"),
             submitted_at=st.get("submitted_at"),
             now_dt=now_dt,
+            label=_clean_display_str(req.get("label"), 64) if req is not None else "",
         )
         if waiting:
             row["waiting_for_lock"] = True
@@ -486,6 +494,7 @@ def _blocker_summary_row(root: Path, run_id: str, now_dt: datetime) -> dict | No
         started_at=st.get("started_at"),
         submitted_at=st.get("submitted_at"),
         now_dt=now_dt,
+        label=_clean_display_str(req.get("label"), 64),
     )
 
 
@@ -556,13 +565,18 @@ def state_of(
         "workdir": req["workdir"],
         "artifacts_dir": str(job / "artifacts"),
         "shared_dir": req.get("shared_dir", ""),
-        "session": req.get("session", ""),
         "tmux_session": t_session,
         "elapsed_sec": elapsed,
         "git_commit": req.get("git_commit", ""),
         "git_branch": req.get("git_branch", ""),
         "git_dirty": req.get("git_dirty", False),
     }
+    rlabel = _clean_display_str(req.get("label"), 64)
+    if rlabel:
+        out["label"] = rlabel
+    cprev = _clean_display_str(req.get("cmd_preview"), 80) or command_preview(req.get("argv"), req.get("shell", ""))
+    if cprev:
+        out["cmd_preview"] = cprev
     plabel = _clean_display_str(req.get("project_label"), 64)
     if plabel:
         out["project_label"] = plabel
@@ -702,9 +716,18 @@ def _static_request_fields(host_cfg: dict, request: dict) -> dict:
     if req.get("shared_dir"):
         req["shared_dir"] = expand_remote_path(req["shared_dir"], "shared_dir")
     req["workdir"] = expand_remote_path(req["workdir"], "workdir")
-    # Compute session_key AFTER expanding workdir so '~/' and absolute paths always hash identically!
-    sess_name = req.get("session", "")
-    req["session_key"] = session_key_for(req["workdir"], identifier(sess_name, "session")) if sess_name else ""
+    req.pop("session", None)
+    req.pop("session_key", None)
+    raw_label = req.get("label")
+    if raw_label:
+        req["label"] = clean_label(raw_label, "label")
+    else:
+        req.pop("label", None)
+    preview = command_preview(req.get("argv"), req.get("shell", ""))
+    if preview:
+        req["cmd_preview"] = preview
+    else:
+        req.pop("cmd_preview", None)
     req["config_env"] = check_env_map(
         req.get("config_env", {}), "config_env", reject_reserved=True, gpu_managed=req["gpu_managed"],
     )
@@ -744,9 +767,103 @@ def _canonical_idempotency_view(req: dict) -> dict:
     """Compare semantic request fields without transient SSH baseline, retry flags, or resolved UUID churn."""
     drop = {
         "ssh_base_env", "trusted_path", "effective_path", "gpu_uuids", "gpu_lock_keys",
-        "reuse_only", "project_label", "sync_manifest_sha256",
+        "reuse_only", "project_label", "sync_manifest_sha256", "cmd_preview",
+        "session", "session_key",
     }
     return {k: v for k, v in req.items() if k not in drop}
+
+
+def stream_run_log(
+    job: Path,
+    root: Path,
+    trusted_path: str,
+    *,
+    offset: int = 0,
+    max_chunk_bytes: int = 65536,
+    max_duration_sec: float = 3600.0,
+) -> None:
+    """Single-connection framed log streamer emitting chunk/heartbeat/done events over stdout."""
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    if isinstance(max_chunk_bytes, bool) or not isinstance(max_chunk_bytes, int) or not (1024 <= max_chunk_bytes <= 262144):
+        raise ValueError("max_chunk_bytes must be between 1024 and 262144")
+    if isinstance(max_duration_sec, bool) or not isinstance(max_duration_sec, (int, float)) or not math.isfinite(max_duration_sec) or max_duration_sec <= 0:
+        raise ValueError("max_duration_sec must be a finite positive number")
+    log_path = job / "run.log"
+    state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
+    cur_offset = offset
+    deadline = time.monotonic() + float(max_duration_sec)
+    last_emit = time.monotonic()
+    backoff_steps = (0.05, 0.08, 0.12, 0.15)
+    poll_idx = 0
+
+    def emit(ev: dict) -> None:
+        nonlocal last_emit
+        print(stream_event_line(ev), flush=True)
+        last_emit = time.monotonic()
+
+    def drain_file() -> bool:
+        nonlocal cur_offset
+        emitted = False
+        try:
+            fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return False
+        fh = None
+        try:
+            st_info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st_info.st_mode)
+                or st_info.st_uid != os.geteuid()
+                or (st_info.st_mode & 0o002)
+                or st_info.st_nlink != 1
+            ):
+                return False
+            fh = os.fdopen(fd, "rb")
+            fd = -1
+            fh.seek(cur_offset)
+            while True:
+                chunk = fh.read(max_chunk_bytes)
+                if not chunk:
+                    break
+                nxt = cur_offset + len(chunk)
+                emit({
+                    "event": "chunk",
+                    "offset": cur_offset,
+                    "next_offset": nxt,
+                    "data": base64.b64encode(chunk).decode("ascii"),
+                })
+                cur_offset = nxt
+                emitted = True
+        except OSError:
+            return emitted
+        finally:
+            if fh is not None:
+                fh.close()
+            elif fd >= 0:
+                os.close(fd)
+        return emitted
+
+    while True:
+        got = drain_file()
+        if state["status"] in TERMINAL:
+            drain_file()
+            final_st = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
+            emit({"event": "done", "state": final_st, "log_bytes": cur_offset})
+            return
+        now_m = time.monotonic()
+        if now_m >= deadline:
+            emit({"event": "timeout", "state": state, "offset": cur_offset})
+            return
+        if got:
+            poll_idx = 0
+        else:
+            if (now_m - last_emit) >= 15.0:
+                emit({"event": "heartbeat", "status": state["status"], "offset": cur_offset})
+            step = backoff_steps[min(poll_idx, len(backoff_steps) - 1)]
+            poll_idx += 1
+            time.sleep(min(step, max(0.02, deadline - time.monotonic())))
+        state = state_of(job, root, trusted_path, include_blockers=False, include_child_procs=False)
 
 
 def remote_submit(
@@ -1023,9 +1140,9 @@ def list_runs(root: Path, payload: dict, trusted_path: str) -> dict:
             "submitted_at": r.get("submitted_at", ""),
         }
         for key in (
-            "project_label", "git_branch", "git_commit", "sync_manifest_sha256",
-            "started_at", "finished_at", "error", "timeout_sec", "blocked_by_runs",
-            "child_procs", "session",
+            "label", "cmd_preview", "project_label", "git_branch", "git_commit",
+            "sync_manifest_sha256", "started_at", "finished_at", "error",
+            "timeout_sec", "blocked_by_runs", "child_procs",
         ):
             val = r.get(key)
             if val:

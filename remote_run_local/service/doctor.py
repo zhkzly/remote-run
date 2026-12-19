@@ -18,7 +18,6 @@ from remote_run_local.config import (
 )
 from remote_run_local.core import (
     DEFAULT_REMOTE_ROOT,
-    identifier,
     join_remote_path,
     remote_path,
     validate_check_path_spec,
@@ -115,7 +114,6 @@ def _run_doctor_with_fallback(
     *,
     check_cmds: list[str] | tuple[str, ...],
     check_paths: list[str] | tuple[str, ...],
-    session: str = "",
     timeout: float,
     first_timeout: float | None,
     fallback_timeout: float,
@@ -131,7 +129,6 @@ def _run_doctor_with_fallback(
         "rel_subdir": ws["rel_subdir"] if ws else "",
         "path_layers": resolved["path_layers"],
         "check_cmds": list(check_cmds),
-        "session": session,
     }
     if check_paths:
         payload["check_paths"] = _prepare_check_paths(list(check_paths), config_env)
@@ -221,7 +218,6 @@ def _shape_shell_doctor_entry(
     configured_devices: list[int],
     bound_gpus: list[int],
 ) -> dict:
-    caps = shell_doc.get("capabilities", {})
     entry: dict = {
         "host": hname,
         "status": shell_doc.get("status", "checks_failed"),
@@ -230,22 +226,25 @@ def _shape_shell_doctor_entry(
         "host_note": host_note,
         "binding_note": binding_note,
         "workspace_state": "none",
-        "is_wsl2": caps.get("os_family") == "wsl2",
+        "is_wsl2": shell_doc.get("os_family") == "wsl2",
         "configured_devices": configured_devices,
         "resources": shell_doc.get("resources", {}),
         "active_run_details": [],
         "gpus": [],
         "platform": shell_doc.get("platform", "posix"),
+        "os_family": shell_doc.get("os_family", "unknown"),
         "shell_ready": bool(shell_doc.get("shell_ready")),
         "managed_ready": bool(shell_doc.get("managed_ready")),
+        "worker_ok": bool(shell_doc.get("worker_ok")),
         "shell": shell_doc.get("shell", "sh"),
         "shell_policy": shell_doc.get("shell_policy", resolved["host"].get("shell", "auto")),
         "probe_shell": shell_doc.get("probe_shell", "sh"),
-        "root_validation": shell_doc.get("root_validation", caps.get("root_validation", "shell_advisory")),
-        "capabilities": caps,
+        "root_validation": shell_doc.get("root_validation", "shell_advisory"),
         "missing_managed_tools": list(shell_doc.get("missing_managed_tools", [])),
         "notes": list(shell_doc.get("notes", [])),
     }
+    if shell_doc.get("python_version"):
+        entry["python_version"] = shell_doc["python_version"]
     if bound_gpus:
         entry["bound_gpus"] = bound_gpus
     for key in ("commands", "failed_commands", "path_checks", "missing_paths", "error"):
@@ -257,6 +256,8 @@ def _shape_shell_doctor_entry(
     if shell_doc.get("windows"):
         entry["windows"] = shell_doc["windows"]
         entry["default_shell_hint"] = shell_doc.get("default_shell_hint", "unknown")
+        if shell_doc.get("available_shells"):
+            entry["available_shells"] = shell_doc["available_shells"]
     return entry
 
 
@@ -534,7 +535,6 @@ def op_doctor(
     paths: list[str] = (),
     check_cmds: list[str] = (),
     check_paths: list[str] = (),
-    session: str = "",
     all_hosts: bool = False,
     config: str | Path | None = None,
 ) -> dict:
@@ -542,8 +542,6 @@ def op_doctor(
     if all_hosts:
         if host:
             raise ValueError("Cannot combine all_hosts (--all) with an explicit host")
-        if session:
-            raise ValueError("Cannot combine all_hosts (--all) with session")
         return _doctor_all_hosts(
             cfg_path,
             repo=repo,
@@ -560,20 +558,24 @@ def op_doctor(
         cli_paths=list(paths),
         inspect_dirty=False,
         inspect_git_refs=False,
+        allow_ephemeral=True,
     )
     ws = resolved["workspace"]
     caller_project_id = ws["project_id"] if ws else ""
-    res, _error, _via_shell = _run_doctor_with_fallback(
+    res, _error, via_shell = _run_doctor_with_fallback(
         resolved["host"],
         resolved,
         check_cmds=list(check_cmds),
         check_paths=list(check_paths),
-        session=identifier(session, "session") if session else "",
         timeout=20,
         first_timeout=15.0,
         fallback_timeout=15.0,
         propagate=True,
     )
+    if not via_shell:
+        res.setdefault("platform", "posix")
+        res.setdefault("shell_ready", True)
+        res.setdefault("managed_ready", True)
     res["host_origin"] = resolved["host_origin"]
     res["host_note"] = resolved["host"].get("note", "")
     res["note"] = resolved["note"]

@@ -26,7 +26,6 @@ from remote_run_local.core import (
     read_json,
     remote_rsync_info,
     reply_line,
-    session_key_for,
     validate_gpu_indices,
     write_private_text,
 )
@@ -45,6 +44,7 @@ from remote_run_local.worker.runs import (
     list_runs,
     remote_cancel,
     remote_submit,
+    stream_run_log,
     wait_job_terminal,
 )
 from remote_run_local.worker.runtime import worker
@@ -76,8 +76,7 @@ class ActionContext:
 
 def is_read_only_action(action: str, payload: dict) -> bool:
     return (
-        action in ("probe_init", "doctor", "check_gpu_locks", "status", "list")
-        or (action == "session" and payload.get("subaction") == "list")
+        action in ("probe_init", "doctor", "check_gpu_locks", "status", "list", "stream_log")
         or (action == "prune" and not bool(payload.get("apply", False)))
         or (action in ("prepare_workspace", "reconcile_synced", "push_prepare") and bool(payload.get("dry_run", False)))
     )
@@ -297,44 +296,18 @@ def _handle_pull_shared(ctx: ActionContext) -> dict:
     return out
 
 
-def _handle_session(ctx: ActionContext) -> dict:
+def _handle_stream_log(ctx: ActionContext) -> None:
     payload = ctx.payload
-    sdir = ctx.root / "sessions"
-    sub = payload["subaction"]
-    wdir_filter = expand_remote_path(payload["workdir"], "workdir") if payload.get("workdir") else ""
-    if sub == "list":
-        items = []
-        if sdir.is_dir():
-            for p in sorted(sdir.glob("*.json")):
-                try:
-                    if p.is_symlink():
-                        raise ValueError("Symlink session metadata")
-                    data = read_json(p)
-                    if not isinstance(data, dict):
-                        raise ValueError("Corrupt session metadata")
-                except (ValueError, KeyError, OSError) as exc:
-                    items.append({"session_key": p.stem, "status": "corrupt", "error": str(exc)})
-                    continue
-                if wdir_filter and data.get("workdir") != wdir_filter:
-                    continue
-                items.append({"session_key": p.stem, **data, "env": {key: "<redacted>" for key in data.get("env", {})}})
-        return {"sessions": items}
-    if sub == "reset":
-        sess_name = identifier(payload["name"], "session")
-        key = session_key_for(wdir_filter, sess_name)
-        private_directory(sdir)
-        with open_lock(sdir / f"{key}.lock") as slock:
-            try:
-                fcntl.flock(slock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ValueError(f"Session {sess_name!r} is active. Retry after it finishes.") from exc
-            target = sdir / f"{key}.json"
-            if target.is_symlink():
-                raise ValueError(f"Unsafe symlink session metadata: {target}")
-            existed = target.is_file()
-            target.unlink(missing_ok=True)
-        return {"reset": True, "name": sess_name, "existed": existed, "workdir": wdir_filter}
-    raise ValueError(f"Unknown session subaction: {sub}")
+    job = ctx.root / "runs" / identifier(payload["run_id"], "run_id")
+    stream_run_log(
+        job,
+        ctx.root,
+        ctx.trusted_path,
+        offset=payload.get("offset", 0),
+        max_chunk_bytes=payload.get("max_chunk_bytes", 65536),
+        max_duration_sec=payload.get("max_duration_sec", 3600.0),
+    )
+    return None
 
 
 def _handle_status(ctx: ActionContext) -> dict:
@@ -447,7 +420,7 @@ HANDLERS = {
     "prune": _handle_prune,
     "push_prepare": _handle_push_prepare,
     "pull_cleanup": _handle_pull_cleanup,
-    "session": _handle_session,
+    "stream_log": _handle_stream_log,
     "status": _handle_status,
     "submit": _handle_submit,
     "cancel": _handle_cancel,
@@ -524,7 +497,7 @@ def control(payload: dict) -> dict | None:
     ensure_root_owned(root, dry_run=read_only)
     if not read_only:
         _maybe_cache(ctx)
-    for control_dir in ("runs", "locks", "sessions", "cache", "workspace-locks", "pull-stages"):
+    for control_dir in ("runs", "locks", "cache", "workspace-locks", "pull-stages"):
         _verify_control_subdir(root / control_dir)
 
     if action in _SUBMIT_LOCK_ACTIONS or handler is None:
@@ -541,8 +514,10 @@ def control(payload: dict) -> dict | None:
 def run_payload(payload: dict) -> None:
     try:
         response = control(payload)
-        if payload.get("action") != "workspace_lease":
+        if payload.get("action") not in ("workspace_lease", "stream_log"):
             print(reply_line(response), flush=True)
+    except BrokenPipeError:
+        raise SystemExit(0)
     except (ValueError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired) as error:
         print(f"remote-run: {error}", file=sys.stderr)
         raise SystemExit(1)

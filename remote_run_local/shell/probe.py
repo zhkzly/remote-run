@@ -700,18 +700,22 @@ def probe_host_capabilities(
 
 
 def _doctor_base_result(host_cfg: dict, caps: dict, *, status: str, platform: str) -> dict:
-    return {
+    out: dict = {
         "status": status,
+        "host": host_cfg.get("name", ""),
         "platform": platform,
+        "os_family": caps.get("os_family", "unknown"),
         "shell_ready": bool(caps.get("shell_ready")),
         "managed_ready": bool(caps.get("managed_ready")),
-        "capabilities": caps,
+        "worker_ok": bool(caps.get("worker_ok")),
         "root_validation": caps.get("root_validation", "shell_advisory"),
         "missing_managed_tools": list(caps.get("missing_managed_tools", [])),
         "notes": list(caps.get("notes", [])),
         "resources": caps.get("resources", {}),
-        "host": host_cfg.get("name", ""),
     }
+    if caps.get("python_version"):
+        out["python_version"] = caps["python_version"]
+    return out
 
 
 def shell_doctor_host(

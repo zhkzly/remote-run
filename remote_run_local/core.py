@@ -26,6 +26,7 @@ import time
 PROTOCOL_VERSION = 2
 SCHEMA_VERSION = 2
 CONTROL_REPLY = "__REMOTE_RUN_REPLY__:"
+STREAM_EVENT_PREFIX = "__REMOTE_RUN_STREAM__:"
 DEFAULT_REMOTE_ROOT = "~/.local/share/remote-run-v2"
 
 ROOT_MARKER = ".remote-run-root.json"
@@ -48,7 +49,6 @@ SKIP_SSH_BASELINE_ENV = {
     "_", "PWD", "OLDPWD", "SHLVL", "BASH_EXECUTION_STRING", "PPID",
     "PATH", "BASH_ENV",
 }
-SKIP_SESSION_ENV = SKIP_SSH_BASELINE_ENV | {"CUDA_VISIBLE_DEVICES"}
 SKIP_SESSION_PREFIXES = ("TMUX", "REMOTE_RUN_", "__RR_", "__rr_")
 
 ENV_IGNORED_EXACT = {"PWD", "OLDPWD", "SHLVL", "_", "IFS", "ENV", "BASH_ENV"}
@@ -79,6 +79,42 @@ def identifier(value: object, label: str = "name") -> str:
             f"Invalid {label} {value!r}; use 1-64 letters, numbers, dots, hyphens or underscores"
         )
     return value
+
+
+def clean_label(value: object, label: str = "label") -> str:
+    val = identifier(value, label)
+    if val == "last":
+        raise ValueError("label cannot be 'last' (reserved for the most recent run shorthand)")
+    return val
+
+
+def command_preview(argv: list[str] | None, shell: str = "", *, max_len: int = 80) -> str:
+    """Compact single-line sanitized preview of a run's command for ps/logs display."""
+    raw = ""
+    if argv:
+        parts = []
+        for a in argv:
+            if isinstance(a, str) and a:
+                parts.append(a)
+        raw = " ".join(parts)
+    elif isinstance(shell, str) and shell:
+        fallback_line = ""
+        for line in shell.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not fallback_line:
+                fallback_line = stripped
+            if re.fullmatch(r"set\s+[-+][A-Za-z0-9\s-]+", stripped):
+                continue
+            raw = stripped
+            break
+        if not raw:
+            raw = fallback_line or shell.strip()
+    cleaned = " ".join("".join(ch if 32 <= ord(ch) != 127 else " " for ch in raw).split())
+    if len(cleaned) > max_len:
+        return cleaned[: max(1, max_len - 1)] + "…"
+    return cleaned
 
 
 def posix_env_name(value: object, label: str = "environment variable") -> str:
@@ -793,10 +829,6 @@ def session_name(root: Path, run_id: str) -> str:
     return "rr-" + sha256((str(root) + "/" + run_id).encode()).hexdigest()[:20]
 
 
-def session_key_for(workdir: str, name: str) -> str:
-    return sha256(f"{workdir}::{name}".encode()).hexdigest()[:20]
-
-
 def pid_alive(pgid) -> bool:
     if type(pgid) is not int or pgid <= 0:
         return False
@@ -1035,6 +1067,23 @@ def trusted_tool(name: str, trusted_path: str) -> str:
 def reply_line(value: dict) -> str:
     envelope = {"protocol_version": PROTOCOL_VERSION, "data": value}
     return CONTROL_REPLY + json.dumps(envelope, allow_nan=False)
+
+
+def stream_event_line(event: dict) -> str:
+    envelope = {"protocol_version": PROTOCOL_VERSION, "event": event}
+    return STREAM_EVENT_PREFIX + json.dumps(envelope, allow_nan=False, separators=(",", ":"))
+
+
+def parse_stream_event(line: str) -> dict | None:
+    if not line.startswith(STREAM_EVENT_PREFIX):
+        return None
+    envelope = json.loads(line[len(STREAM_EVENT_PREFIX):])
+    if not isinstance(envelope, dict) or envelope.get("protocol_version") != PROTOCOL_VERSION or "event" not in envelope:
+        raise ValueError("Incompatible remote worker stream event")
+    ev = envelope["event"]
+    if not isinstance(ev, dict):
+        raise ValueError("Malformed remote worker stream event")
+    return ev
 
 
 def parse_reply(output: str) -> dict:

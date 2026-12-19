@@ -91,7 +91,14 @@ def _e2e_fixture(t: Path, *, multi_host: bool = False, with_gpu: bool = False) -
 
 
 def _run_json(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) -> dict:
-    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=True)
+    full = list(cmd)
+    if "--json" not in full:
+        if "--" in full:
+            idx = full.index("--")
+            full.insert(idx, "--json")
+        else:
+            full.append("--json")
+    proc = subprocess.run(full, cwd=cwd, env=env, capture_output=True, text=True, check=True)
     return json.loads(proc.stdout)
 
 
@@ -113,41 +120,55 @@ class CliAndE2ETests(unittest.TestCase):
             make_exec(fake_ssh_bin / "ssh", "#!/bin/sh\necho 'ssh: mock unreachable' >&2\nexit 255\n")
             env = make_e2e_env(t, fake_ssh_bin, xdg)
 
-            # Verify real bin/remote-run bash symlink entrypoint once.
+            # Verify real bin/remote-run sh symlink entrypoint + Dual-Mode human vs --json vs REMOTE_RUN_FORMAT=json.
             cli_link = t / "remote-run-link"
             cli_link.symlink_to(ROOT / "bin" / "remote-run")
             ver = subprocess.run([str(cli_link), "--version"], env=env, capture_output=True, text=True, check=True)
             self.assertIn("2.0.0", ver.stdout)
-            hosts = _run_json([str(cli_link), "hosts"], env=env)
+            hosts_human = subprocess.run([str(cli_link), "host", "ls"], env=env, capture_output=True, text=True, check=True)
+            self.assertTrue("HOST" in hosts_human.stdout and "b" in hosts_human.stdout and not hosts_human.stdout.lstrip().startswith("{"))
+            hosts = _run_json([str(cli_link), "host", "ls"], env=env)
             self.assertEqual((hosts["default_host"], hosts["hosts"]["b"]["gpu"]), ("b", None))
+            env_json = {**env, "REMOTE_RUN_FORMAT": "json"}
+            hosts_env = json.loads(subprocess.run([str(cli_link), "host", "ls"], env=env_json, capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(hosts_env["default_host"], "b")
 
-            doc_err = subprocess.run([str(cli_link), "doctor", "--all", "--no-project"], env=env, capture_output=True, text=True)
+            doc_err = subprocess.run([str(cli_link), "host", "doctor", "--all", "--no-project", "--json"], env=env, capture_output=True, text=True)
             self.assertEqual(doc_err.returncode, 2)
             self.assertEqual(json.loads(doc_err.stdout)["hosts"][0]["status"], "unreachable")
-            sh_err = subprocess.run([str(cli_link), "shell", "--host", "b", "--json", "echo hi"], env=env, capture_output=True, text=True)
+            sh_err = subprocess.run([str(cli_link), "ssh", "--host", "b", "--json", "-c", "echo hi"], env=env, capture_output=True, text=True)
             self.assertEqual((sh_err.returncode, json.loads(sh_err.stdout)["status"]), (1, "transport_error"))
 
-            # Removed _service_rpc, global --host/--repo guards, and CLI validation errors.
-            bad_rpc = subprocess.run([*CLI_PY, "_service_rpc"], env=env, capture_output=True, text=True)
-            self.assertNotEqual(bad_rpc.returncode, 0)
+            # Removed retired verbs/flags, global --host/--repo guards, and unified JSON error envelope on exit 1.
+            for retired in ("_service_rpc", "exec", "status", "init", "hosts", "unbind", "config", "shell", "session", "sync", "doctor", "prune"):
+                bad_ret = subprocess.run([*CLI_PY, "--json", retired], env=env, capture_output=True, text=True)
+                self.assertEqual(bad_ret.returncode, 1, retired)
+                self.assertEqual(json.loads(bad_ret.stdout)["status"], "invalid_request")
             for argv, expected in (
-                (["--host", "b", "hosts"], "--host is not supported"),
-                (["--repo", str(t), "hosts"], "--repo is not supported"),
-                (["status", "--print-log"], "--print-log requires a RUN_ID"),
-                (["exec", "--repo", str(t), "--shell", "echo hi", "--", "echo", "hi"], "never both"),
-                (["exec", "--repo", str(t), "--no-sync"], "Provide either argv"),
-                (["exec", "--repo", str(t), "--gpus", "abc", "--", "true"], "Invalid GPU index"),
-                (["exec", "--repo", str(t), "--gpus", " ", "--", "true"], "--gpus"),
+                (["--host", "b", "host", "ls"], "--host is not supported"),
+                (["--repo", str(t), "host", "ls"], "--repo is not supported"),
+                (["run", "--repo", str(t), "-c", "echo hi", "--", "echo", "hi"], "never both"),
+                (["run", "--repo", str(t), "--no-sync"], "Provide a command"),
+                (["run", "--repo", str(t), "--gpus", "abc", "--", "true"], "Invalid GPU index"),
+                (["run", "--repo", str(t), "--gpus", " ", "--", "true"], "--gpus"),
                 (["bind", "--repo", str(t), "--gpus", "bad"], "--gpus"),
-                (["exec", "--repo", str(t), "--wait", "-1", "--", "true"], "non-negative"),
-                (["exec", "--repo", str(t), "--timeout", "0", "--", "true"], "positive"),
+                (["run", "--repo", str(t), "--wait", "-1", "--", "true"], "non-negative"),
+                (["run", "--repo", str(t), "--timeout", "0", "--", "true"], "positive"),
+                (["run", "--repo", str(t), "-f", "--json", "--", "true"], "cannot be combined"),
                 (["cancel", "rr-c1", "--grace-sec", "61"], "between 0 and 60"),
             ):
                 bad = subprocess.run([*CLI_PY, *argv], env=env, capture_output=True, text=True)
                 self.assertEqual(bad.returncode, 1, (argv, bad.stdout, bad.stderr))
-                self.assertIn(expected, bad.stderr)
+                if "--json" in argv:
+                    self.assertEqual(json.loads(bad.stdout)["status"], "invalid_request")
+                    self.assertIn(expected, json.loads(bad.stdout)["error"])
+                else:
+                    self.assertIn(expected, bad.stderr)
+                    bad_js = subprocess.run([*CLI_PY, "--json", *argv], env=env, capture_output=True, text=True)
+                    self.assertEqual(bad_js.returncode, 1, argv)
+                    self.assertEqual(json.loads(bad_js.stdout)["status"], "invalid_request")
 
-            bad_sh = subprocess.run([*CLI_PY, "shell", "--json"], env=env, input="", capture_output=True, text=True)
+            bad_sh = subprocess.run([*CLI_PY, "ssh", "--json"], env=env, input="", capture_output=True, text=True)
             self.assertEqual(bad_sh.returncode, 1)
             self.assertEqual(json.loads(bad_sh.stdout)["status"], "invalid_request")
 
@@ -186,33 +207,55 @@ class CliAndE2ETests(unittest.TestCase):
 
             pr_host = _run_json([*cli, "host", "probe", "sim-host", "--root", str(root), "--path", str(fx.fake_bin)], env=env)
             self.assertEqual(pr_host["root_state"], "pending")
+            self.assertNotIn("capabilities", pr_host)
             self.assertFalse(root.exists())
             self.assertIn("os", pr_host["system"])
 
-            up_host = _run_json([*cli, "host", "upsert", "local-sim", "--note", "Local simulated host"], env=env)
+            up_host = _run_json([*cli, "host", "add", "local-sim", "--note", "Local simulated host"], env=env)
             self.assertEqual(up_host["note"], "Local simulated host")
 
-            doc = _run_json([*cli, "doctor", "--repo", str(repo), "--check-cmd", "sh"], env=env)
+            doc = _run_json([*cli, "host", "doctor", "--repo", str(repo), "--check-cmd", "sh"], env=env)
             self.assertEqual((doc["status"], doc["root_state"]), ("ready", "pending"))
             self.assertFalse(root.exists())
 
-            ex = _run_json([*cli, "exec", "--repo", str(repo), "--wait", "15", "--", "run_demo", "hello world"], env=env)
-            run_id = ex["run_id"]
-            self.assertEqual((ex["status"], ex["exit_code"]), ("completed", 0))
-            self.assertIn("mode=e2e msg=hello world", ex["log"]["text"])
-            self.assertIn("tracked-result-input", ex["log"]["text"])
-            self.assertEqual(ex["artifacts_dir"], str(root / "runs" / run_id / "artifacts"))
+            # Human mode default streams live output over single SSH connection!
+            human_run = subprocess.run(
+                [*cli, "run", "--repo", str(repo), "--label", "demo-live", "--", "run_demo", "hello world"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("mode=e2e msg=hello world", human_run.stdout)
+            self.assertIn("tracked-result-input", human_run.stdout)
+
+            # ps lists label & command preview in both human table and JSON modes.
+            ps_human = subprocess.run([*cli, "ps", "--repo", str(repo)], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("demo-live", ps_human.stdout)
+            self.assertIn("run_demo", ps_human.stdout)
+            ps_json = _run_json([*cli, "ps", "--repo", str(repo)], env=env)
+            run_id = ps_json["runs"][0]["run_id"]
+            self.assertEqual(ps_json["runs"][0]["label"], "demo-live")
             self.assertFalse((root / "runs" / run_id / "worker.py").exists())
 
-            ca_done = _run_json([*cli, "cancel", run_id, "--grace-sec", "2"], env=env)
+            # Shorthands work: logs last, logs <label>, logs <unique-prefix>, cancel <label>.
+            lg_lbl = _run_json([*cli, "logs", "demo-live", "--repo", str(repo)], env=env)
+            self.assertEqual((lg_lbl["run_id"], lg_lbl["status"], lg_lbl["exit_code"]), (run_id, "completed", 0))
+            self.assertEqual(lg_lbl["artifacts_dir"], str(root / "runs" / run_id / "artifacts"))
+            lg_last = _run_json([*cli, "logs", "last", "--repo", str(repo)], env=env)
+            self.assertEqual(lg_last["run_id"], run_id)
+            lg_pref = _run_json([*cli, "logs", run_id[:16], "--repo", str(repo)], env=env)
+            self.assertEqual(lg_pref["run_id"], run_id)
+
+            # Cross-project label isolation: without --repo/--no-project from another repo, label must NOT match.
+            ca_cross = subprocess.run([*cli, "cancel", "demo-live", "--grace-sec", "2", "--json"], env=env, capture_output=True, text=True)
+            self.assertEqual(ca_cross.returncode, 1)
+            ca_done = _run_json([*cli, "cancel", "demo-live", "--repo", str(repo), "--grace-sec", "2"], env=env)
             self.assertEqual(ca_done["status"], "completed")
-            st_missing = subprocess.run([*cli, "status", "rr-does-not-exist", "--until-done", "--retry-window", "120"], env=env, capture_output=True, text=True)
+            st_missing = subprocess.run([*cli, "logs", "rr-does-not-exist", "--wait", "--retry-window", "120"], env=env, capture_output=True, text=True)
             self.assertEqual(st_missing.returncode, 1)
             self.assertIn("No such run", st_missing.stderr)
 
-            # Atomic pull + RENAME_NOREPLACE + --force preserving preexisting & mode + symlink refusal.
+            # Atomic pull (including label shorthand + RENAME_NOREPLACE + --force + symlink refusal).
             pull_dest = t / "pulled_out"
-            pulled = _run_json([*cli, "pull", run_id, str(pull_dest), "--path", "shared-cache/item.txt"], env=env)
+            pulled = _run_json([*cli, "pull", "demo-live", str(pull_dest), "--repo", str(repo), "--path", "shared-cache/item.txt"], env=env)
             self.assertEqual(pulled["status"], "completed")
             self.assertTrue((pull_dest / "artifacts" / "report.txt").is_file())
             self.assertFalse((pull_dest / "artifacts" / "debug.trace").exists())
@@ -243,8 +286,25 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertIn("existing symlink", sym_refused.stderr)
             self.assertEqual(list(outside_target.iterdir()), [])
 
-            pr = _run_json([*cli, "prune", "--days", "0"], env=env)
+            pr = _run_json([*cli, "host", "prune", "--days", "0"], env=env)
             self.assertEqual((pr["runs_count"], pr["skipped_unmanaged_count"]), (1, 0))
+
+            # Interactive ssh --dry-run and tunnel --dry-run + Day-0 zero-config with NO hosts.toml.
+            ssh_dry = _run_json([*cli, "ssh", "--repo", str(repo), "--dry-run"], env=env)
+            self.assertIn("-t", ssh_dry["argv"])
+            self.assertIn("e2e-demo", ssh_dry["workdir"])
+            tun_dry = _run_json([*cli, "tunnel", "--repo", str(repo), "--dry-run", "6006"], env=env)
+            self.assertEqual(tun_dry["forwards"][0]["url"], "http://127.0.0.1:6006")
+
+            day0_cfg = t / "day0_missing" / "hosts.toml"
+            day0_run = _run_json([*cli, "--config", str(day0_cfg), "run", "--host", "sim-host", "--no-project", "--no-sync", "--", "echo", "day0-ok"], env=env)
+            self.assertEqual((day0_run["status"], day0_run["exit_code"]), ("completed", 0))
+            self.assertIn("day0-ok", day0_run["log"]["text"])
+            self.assertFalse(day0_cfg.exists())
+            day0_last = _run_json([*cli, "--config", str(day0_cfg), "logs", "last", "--no-project"], env=env)
+            self.assertEqual(day0_last["run_id"], day0_run["run_id"])
+            day0_last_cwd = _run_json([*cli, "--config", str(day0_cfg), "logs", "last"], cwd=t, env=env)
+            self.assertEqual(day0_last_cwd["run_id"], day0_run["run_id"])
 
     def test_e2e_multi_host_sync_push_shared_pull_and_manifest_sha(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,14 +313,14 @@ class CliAndE2ETests(unittest.TestCase):
 
             # Cross-host sync_manifest_sha256 parity + dirty tracking.
             (repo / "dirty.txt").write_text("dirty-a")
-            r_a = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
-            r_b = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_b", "--", "true"], env=env)
+            r_a = _run_json([*cli, "run", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
+            r_b = _run_json([*cli, "run", "--repo", str(repo), "--host", "host_b", "--", "true"], env=env)
             sha1 = r_a["sync_manifest_sha256"]
             self.assertEqual((len(sha1), r_b["sync_manifest_sha256"]), (64, sha1))
-            r_nosync = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--", "true"], env=env)
+            r_nosync = _run_json([*cli, "run", "--repo", str(repo), "--host", "host_a", "--no-sync", "--", "true"], env=env)
             self.assertEqual(r_nosync["sync_manifest_sha256"], sha1)
             (repo / "dirty.txt").write_text("dirty-b")
-            r_edited = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
+            r_edited = _run_json([*cli, "run", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
             self.assertNotEqual(r_edited["sync_manifest_sha256"], sha1)
 
             # Push gitignored file & dir (skips .env.local), idempotency, conflict & --overwrite.
@@ -283,21 +343,21 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertIn("already contains different", conflict.stderr)
             self.assertEqual(_run_json([*cli, "push", "--repo", str(repo), "--host", "host_a", "--overwrite", "local_ignored.bin", "renamed/data.bin"], cwd=repo, env=env)["files_uploaded"], 1)
 
-            # Managed exec sees $REMOTE_RUN_SHARED; ad-hoc omits it; doctor --all --check-path sees shared file.
+            # Managed run sees $REMOTE_RUN_SHARED; ad-hoc omits it; host doctor --all --check-path sees shared file.
             ex_proj = _run_json([
-                *cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15",
-                "--shell", 'cat "$REMOTE_RUN_SHARED/renamed/data.bin" && cat "$REMOTE_RUN_SHARED/bundle_out/sub/deep.txt"',
+                *cli, "run", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15",
+                "-c", 'cat "$REMOTE_RUN_SHARED/renamed/data.bin" && cat "$REMOTE_RUN_SHARED/bundle_out/sub/deep.txt"',
             ], env=env)
             self.assertIn("payload-v2", ex_proj["log"]["text"])
             self.assertIn("deep-data", ex_proj["log"]["text"])
-            ex_adhoc = _run_json([*cli, "exec", "--host", "host_a", "--no-project", "--no-sync", "--wait", "15", "--shell", 'test -z "${REMOTE_RUN_SHARED:-}" && echo NO_SHARED'], env=env)
+            ex_adhoc = _run_json([*cli, "run", "--host", "host_a", "--no-project", "--no-sync", "--wait", "15", "-c", 'test -z "${REMOTE_RUN_SHARED:-}" && echo NO_SHARED'], env=env)
             self.assertIn("NO_SHARED", ex_adhoc["log"]["text"])
-            doc_pool = _run_json([*cli, "doctor", "--repo", str(repo), "--all", "--check-path", "shared:renamed/data.bin"], env=env)
+            doc_pool = _run_json([*cli, "host", "doctor", "--repo", str(repo), "--all", "--check-path", "shared:renamed/data.bin"], env=env)
             self.assertTrue(next(h for h in doc_pool["hosts"] if h["host"] == "host_a")["path_checks"][0]["ok"])
 
-            # Direct shared pull (no run_id) + run-scoped --shared-path --paths-only.
+            # Direct shared pull via shared:<rel> + run-scoped --shared-path --paths-only.
             dest_shared = t / "pulled_shared_direct"
-            ps_direct = _run_json([*cli, "pull", str(dest_shared), "--repo", str(repo), "--host", "host_a", "--shared-path", "renamed/data.bin", "--shared-path", "bundle_out"], env=env)
+            ps_direct = _run_json([*cli, "pull", "shared:renamed/data.bin", str(dest_shared), "--repo", str(repo), "--host", "host_a", "--shared-path", "bundle_out"], env=env)
             self.assertEqual(ps_direct["shared_destination"], str(dest_shared / "shared"))
             self.assertEqual(sorted(ps_direct["shared_files"]), ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"])
             self.assertEqual((dest_shared / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
@@ -313,42 +373,49 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertFalse((dest_run_sh / "state.json").exists())
             self.assertFalse((dest_run_sh / "run.log").exists())
 
-    def test_e2e_run_index_log_filters_until_done_sigterm_and_hostless_pull(self):
+    def test_e2e_run_index_log_filters_wait_done_sigterm_and_hostless_pull(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = _e2e_fixture(Path(tmp), multi_host=True)
             t, cli, env, repo, root_b = fx.t, fx.cli, fx.env, fx.repo, fx.root_b
             for h in ("host_a", "host_b"):
-                _run_json([*cli, "sync", "--host", h, "--repo", str(repo)], env=env)
+                _run_json([*cli, "run", "--sync-only", "--host", h, "--repo", str(repo)], env=env)
 
             to_proc = subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_b", "--no-sync", "--timeout", "0.2", "--wait", "5", "--shell", "sleep 20"],
+                [*cli, "run", "--repo", str(repo), "--host", "host_b", "--no-sync", "--timeout", "0.2", "--wait", "5", "--json", "-c", "sleep 20"],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(to_proc.returncode, 2)
             to_res = json.loads(to_proc.stdout)
             self.assertEqual(to_res["status"], "timed_out")
 
-            st_inferred = _run_json([*cli, "status", to_res["run_id"]], env=env)
+            st_inferred = _run_json([*cli, "logs", to_res["run_id"]], env=env)
             self.assertEqual((st_inferred["host"], st_inferred["status"], st_inferred["timeout_sec"]), ("host_b", "timed_out", 0.2))
-            self.assertEqual(_run_json([*cli, "--host", "host_b", "--repo", str(repo), "status", to_res["run_id"]], env=env)["run_id"], to_res["run_id"])
+            self.assertEqual(_run_json([*cli, "--host", "host_b", "--repo", str(repo), "logs", to_res["run_id"]], env=env)["run_id"], to_res["run_id"])
 
             noisy_ex = _run_json([
-                *cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "5", "--shell",
+                *cli, "run", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "5", "-c",
                 "echo 'step=1 ok'; for i in $(seq 1 40); do echo \"UserWarning: spam $i\"; done; echo 'step=2 done'",
             ], env=env)
-            st_filt = _run_json([*cli, "status", noisy_ex["run_id"], "--host", "host_a", "--exclude", "UserWarning", "--grep", "step="], env=env)
+            st_filt = _run_json([*cli, "logs", noisy_ex["run_id"], "--host", "host_a", "--exclude", "UserWarning", "--grep", "step="], env=env)
             self.assertEqual((st_filt["log"]["filtered"], st_filt["log"]["matched_lines"]), (True, 2))
             self.assertNotIn("UserWarning", st_filt["log"]["text"])
             self.assertIn("step=2 done", st_filt["log"]["text"])
 
-            to_row = next(r for r in _run_json([*cli, "status", "--host", "host_b", "--limit", "5"], env=env)["runs"] if r["run_id"] == to_res["run_id"])
+            # ps --all scans across both host_a and host_b concurrently; ps --repo filters to e2e-demo.
+            ps_fleet = _run_json([*cli, "ps", "--all", "--limit", "10"], env=env)
+            self.assertTrue(ps_fleet["all_hosts"])
+            fleet_ids = {r["run_id"] for r in ps_fleet["runs"]}
+            self.assertTrue({to_res["run_id"], noisy_ex["run_id"]}.issubset(fleet_ids))
+            to_row = next(r for r in _run_json([*cli, "ps", "--repo", str(repo), "--host", "host_b", "--limit", "5"], env=env)["runs"] if r["run_id"] == to_res["run_id"])
             self.assertEqual(to_row["timeout_sec"], 0.2)
             self.assertNotIn("worker_identity", to_row)
             self.assertNotIn("artifacts_dir", to_row)
+            to_row_all = next(r for r in _run_json([*cli, "ps", "--host", "host_b", "--all", "--limit", "5"], env=env)["runs"] if r["run_id"] == to_res["run_id"])
+            self.assertEqual(to_row_all["run_id"], to_res["run_id"])
 
-            long_ex = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "0", "--shell", "sleep 20"], env=env)
+            long_ex = _run_json([*cli, "run", "--repo", str(repo), "--host", "host_a", "--no-sync", "-d", "-c", "sleep 20"], env=env)
             try:
-                watch_p = subprocess.Popen([*cli, "--host", "host_a", "status", long_ex["run_id"], "--until-done"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                watch_p = subprocess.Popen([*cli, "--host", "host_a", "logs", long_ex["run_id"], "--wait", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     time.sleep(0.5)
                     t_sig = time.monotonic()
@@ -381,14 +448,14 @@ class CliAndE2ETests(unittest.TestCase):
             t, cli, env, repo, custom_cfg, root_a = fx.t, fx.cli, fx.env, fx.repo, fx.custom_cfg, fx.root_a
             cfg_cli = [*cli, "--config", str(custom_cfg)]
             for h in ("host_a", "host_b"):
-                _run_json([*cfg_cli, "sync", "--repo", str(repo), "--host", h], env=env)
+                _run_json([*cfg_cli, "run", "--sync-only", "--repo", str(repo), "--host", h], env=env)
 
             secret_dir = t / "very_secret_data_root"
             (secret_dir / "v1").mkdir(parents=True)
             (secret_dir / "v1" / "sample.bin").write_bytes(b"ok")
-            _run_json([*cfg_cli, "bind", "--repo", str(repo), "--scope", "repo", "--host", "host_a", "--gpus", "0", "--env", f"DATA_SECRET={secret_dir}"], env=env)
+            _run_json([*cfg_cli, "bind", "host_a", "--repo", str(repo), "--gpus", "0", "--env", f"DATA_SECRET={secret_dir}"], env=env)
 
-            doc_env = subprocess.run([*cfg_cli, "doctor", "--repo", str(repo), "--all", "--check-path", "env:DATA_SECRET/v1"], env=env, capture_output=True, text=True)
+            doc_env = subprocess.run([*cfg_cli, "host", "doctor", "--repo", str(repo), "--all", "--check-path", "env:DATA_SECRET/v1", "--json"], env=env, capture_output=True, text=True)
             self.assertEqual(doc_env.returncode, 0)
             self.assertNotIn(str(secret_dir), doc_env.stdout)
             hosts_map = {h["host"]: h for h in json.loads(doc_env.stdout)["hosts"]}
@@ -396,29 +463,29 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertTrue(hosts_map["host_a"]["path_checks"][0]["ok"])
             self.assertEqual(hosts_map["host_b"]["path_checks"][0]["reason"], "env_unset:DATA_SECRET")
 
-            doc_none = subprocess.run([*cfg_cli, "doctor", "--repo", str(repo), "--all", "--check-path", "env:TOTALLY_MISSING"], env=env, capture_output=True, text=True)
+            doc_none = subprocess.run([*cfg_cli, "host", "doctor", "--repo", str(repo), "--all", "--check-path", "env:TOTALLY_MISSING", "--json"], env=env, capture_output=True, text=True)
             self.assertEqual(doc_none.returncode, 2)
 
-            gpu_live = _run_json([*cfg_cli, "exec", "--repo", str(repo), "--host", "host_a", "--gpus", "0", "--no-sync", "--wait", "0", "--", "sleep", "15"], env=env)
+            gpu_live = _run_json([*cfg_cli, "run", "--repo", str(repo), "--host", "host_a", "--gpus", "0", "--no-sync", "-d", "--", "sleep", "15"], env=env)
             live_rid = gpu_live["run_id"]
             try:
                 deadline = time.monotonic() + 5.0
                 st_live = {}
                 while time.monotonic() < deadline:
-                    st_live = _run_json([*cfg_cli, "status", live_rid, "--host", "host_a"], env=env)
+                    st_live = _run_json([*cfg_cli, "logs", live_rid, "--host", "host_a"], env=env)
                     if st_live.get("status") == "running":
                         break
                     time.sleep(0.05)
                 self.assertEqual(st_live.get("status"), "running")
                 (repo / "app.txt").write_text("MUST_NOT_SYNC_WHEN_BUSY\n")
 
-                busy_ws = subprocess.run([*cfg_cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-gpu", "--if-busy", "fail", "--", "true"], env=env, capture_output=True, text=True)
+                busy_ws = subprocess.run([*cfg_cli, "run", "--repo", str(repo), "--host", "host_a", "--no-gpu", "--if-busy", "fail", "--json", "--", "true"], env=env, capture_output=True, text=True)
                 self.assertEqual(busy_ws.returncode, 2)
                 bws = json.loads(busy_ws.stdout)
                 self.assertEqual((bws["status"], bws["reason"]), ("busy", "workspace_active"))
                 self.assertIn(live_rid, bws.get("active_workdir_runs", []))
 
-                busy_gpu = subprocess.run([*cfg_cli, "exec", "--repo", str(repo), "--workspace", "ws2", "--host", "host_a", "--gpus", "0", "--if-busy", "fail", "--", "true"], env=env, capture_output=True, text=True)
+                busy_gpu = subprocess.run([*cfg_cli, "run", "--repo", str(repo), "--workspace", "ws2", "--host", "host_a", "--gpus", "0", "--if-busy", "fail", "--json", "--", "true"], env=env, capture_output=True, text=True)
                 self.assertEqual(busy_gpu.returncode, 2)
                 bg = json.loads(busy_gpu.stdout)
                 self.assertEqual((bg["status"], bg["reason"], bg["submitted"]), ("busy", "gpu_busy", False))
@@ -464,6 +531,7 @@ class CliAndE2ETests(unittest.TestCase):
                 with zipfile.ZipFile(whl_dir / whl_name) as zf:
                     names = zf.namelist()
                     self.assertIn("remote_run_local/core.py", names)
+                    self.assertIn("remote_run_local/render.py", names)
                     self.assertIn("remote_run_local/worker/control.py", names)
                     self.assertIn("remote_run_local/worker/workspace.py", names)
                     self.assertNotIn("remote_worker.py", names)
@@ -493,10 +561,69 @@ class CliAndE2ETests(unittest.TestCase):
             )
             self.assertIn("2.0.0", ver_installed.stdout)
             hosts_installed = subprocess.run(
-                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','hosts']; remote_run.main()"],
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','host','ls','--json']; remote_run.main()"],
                 cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(json.loads(hosts_installed.stdout)["default_host"], "host_a")
+
+    def test_s4_human_render_ambiguous_prefix_run_stdin_and_home_adhoc_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = _e2e_fixture(Path(tmp))
+            t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
+
+            # run --stdin works and --label + human-mode rendering across verbs stays clean (NO_COLOR).
+            h_env = {**env, "NO_COLOR": "1"}
+            r_stdin = subprocess.run(
+                [*cli, "run", "--repo", str(repo), "--label", "stdin-job", "--stdin", "--json"],
+                env=h_env, input="echo STDIN_RUN_OK\n", capture_output=True, text=True, check=True,
+            )
+            r_obj = json.loads(r_stdin.stdout)
+            self.assertEqual((r_obj["status"], r_obj["label"]), ("completed", "stdin-job"))
+            self.assertIn("STDIN_RUN_OK", r_obj["log"]["text"])
+
+            # Ambiguous prefix refusal when two runs share prefix 'rr-dup-'.
+            _run_json([*cli, "run", "--repo", str(repo), "--no-sync", "--run-id", "rr-dup-one", "--", "true"], env=h_env)
+            _run_json([*cli, "run", "--repo", str(repo), "--no-sync", "--run-id", "rr-dup-two", "--", "true"], env=h_env)
+            amb = subprocess.run([*cli, "logs", "rr-dup-", "--repo", str(repo), "--json"], env=h_env, capture_output=True, text=True)
+            self.assertEqual(amb.returncode, 1)
+            amb_obj = json.loads(amb.stdout)
+            self.assertEqual(amb_obj["status"], "invalid_request")
+            self.assertIn("Ambiguous run prefix", amb_obj["error"])
+
+            # Running `run` from $HOME or $HOME/.ssh smoothly degrades to ad-hoc host mode instead of syncing secrets.
+            home_dir = Path(h_env["HOME"])
+            ssh_dir = home_dir / ".ssh"
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            (ssh_dir / "id_ed25519").write_text("SECRET_KEY_NEVER_UPLOAD\n")
+            r_home = _run_json([*cli, "run", "--", "echo", "from-home-ok"], cwd=home_dir, env=h_env)
+            self.assertTrue(r_home.get("ad_hoc_fallback"))
+            self.assertIn("from-home-ok", r_home["log"]["text"])
+            r_ssh = _run_json([*cli, "run", "--", "echo", "from-ssh-adhoc"], cwd=ssh_dir, env=h_env)
+            self.assertTrue(r_ssh.get("ad_hoc_fallback"))
+            self.assertIn("from-ssh-adhoc", r_ssh["log"]["text"])
+
+            # Human-mode rendering smoke across key verbs (no ANSI codes under NO_COLOR, clean tables/cards).
+            for argv, expected in (
+                (["host", "ls"], "local-sim"),
+                (["host", "probe", "sim-host", "--path", str(fx.fake_bin)], "Target:"),
+                (["host", "doctor", "--repo", str(repo)], "Host:"),
+                (["host", "doctor", "--all", "--repo", str(repo)], "STATUS"),
+                (["bind", "--repo", str(repo)], "Workspace:"),
+                (["ps", "--repo", str(repo)], "stdin-job"),
+                (["logs", "stdin-job", "--repo", str(repo)], "STDIN_RUN_OK"),
+                (["tunnel", "--repo", str(repo), "--dry-run", "6006"], "http://127.0.0.1:6006"),
+                (["ssh", "--repo", str(repo), "--dry-run"], "SSH dry-run"),
+            ):
+                p = subprocess.run([*cli, *argv], env=h_env, capture_output=True, text=True, check=True)
+                self.assertIn(expected, p.stdout, (argv, p.stdout, p.stderr))
+                self.assertNotIn("\033[", p.stdout)
+
+            # pull last defaults destination to ./<run_id> when destination is omitted!
+            pull_cwd = t / "pull_default_cwd"
+            pull_cwd.mkdir()
+            p_def = _run_json([*cli, "pull", "stdin-job", "--repo", str(repo)], cwd=pull_cwd, env=h_env)
+            self.assertTrue((pull_cwd / r_obj["run_id"] / "run.log").is_file())
+            self.assertEqual(p_def["run_id"], r_obj["run_id"])
 
 
 if __name__ == "__main__":

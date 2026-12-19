@@ -445,13 +445,13 @@ class ShellPlaneTests(ShellTestBase):
         self.clear_ssh_log()
         for sub in ("projects", "runs", "locks", "sessions", "cache"):
             for cwd in (f"{remote_root}/{sub}", f"{remote_root}/{sub}/nested"):
-                with self.assertRaisesRegex(ValueError, "remote-run exec") as ctx:
+                with self.assertRaisesRegex(ValueError, "remote-run run") as ctx:
                     shell.op_shell("pwd", cwd=cwd, config=self.config)
                 self.assertIn("advisory", str(ctx.exception).lower())
         self.assertEqual(self.ssh_calls(), [])
 
         for root, cwd in (("/srv/rr-root", "~/rr-root/projects"), ("~/rr-root", "/srv/rr-root/projects"), ("~/.local/share/remote-run-v2", "/home/bob/.local/share/remote-run-v2/projects")):
-            with self.assertRaisesRegex(ValueError, "remote-run exec"):
+            with self.assertRaisesRegex(ValueError, "remote-run run"):
                 shell._effective_cwd_guard({"root": root}, cwd)
         for root, cwd in (("/srv/rr-root", "/tmp/allowed-cwd"), ("~/.local/share/remote-run-v2", "/opt/other/remote-run-v2/projects"), ("/srv/remote-run/v2", "~/v2/projects")):
             shell._effective_cwd_guard({"root": root}, cwd)
@@ -462,12 +462,12 @@ class ShellPlaneTests(ShellTestBase):
         target.mkdir(parents=True)
         alias, sentinel = self.tmp / "cwd-alias", self.tmp / "wrapper-guard-ran"
         alias.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "remote-run exec"):
+        with self.assertRaisesRegex(ValueError, "remote-run run"):
             shell.op_shell(f"touch {sentinel}", cwd=str(alias), config=self.config)
         self.assertFalse(sentinel.exists())
-        rc, out, _ = self.cli_inproc(["shell", "--host", "box", "--json", "--cwd", str(alias), f"touch {sentinel}"])
+        rc, out, _ = self.cli_inproc(["ssh", "--host", "box", "--json", "--cwd", str(alias), "-c", f"touch {sentinel}"])
         self.assertEqual((rc, out["status"], sentinel.exists()), (1, "invalid_request", False))
-        self.assertIn("remote-run exec", out["error"])
+        self.assertIn("remote-run run", out["error"])
 
         special = self.tmp / "sp ace'q$x`b`^z"
         special.mkdir()
@@ -494,7 +494,7 @@ class ShellPlaneTests(ShellTestBase):
         self.assertEqual((stat.S_IMODE(state_file.stat().st_mode), stat.S_IMODE((sdir / "s1.lock").stat().st_mode)), (0o600, 0o600))
         self.assertNotIn(secret, json.dumps(r))
         with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
-            listing = svc.op_session("list", scope="shell", host="box", config=self.config)
+            listing = svc.op_ssh_sessions("list", host="box", config=self.config)
         self.assertEqual((listing["scope"], listing["sessions"][0]["env_keys"], listing["sessions"][0]["endpoint_matches"]), ("shell", ["SECRET"], True))
         self.assertNotIn(secret, json.dumps(listing))
 
@@ -535,7 +535,7 @@ class ShellPlaneTests(ShellTestBase):
         shell.op_shell(f"cd /tmp && export SECRET={secret}", session="s1", config=self.config)
         self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-b"\nshell = "bash"\npath = ["/opt/first"]\n')
         with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
-            l2 = svc.op_session("list", scope="shell", host="box", config=self.config)
+            l2 = svc.op_ssh_sessions("list", host="box", config=self.config)
         self.assertEqual((l2["sessions"][0]["endpoint_matches"], l2["sessions"][0]["reset_reason"]), (False, "endpoint_changed"))
         r_ep = shell.op_shell('pwd; echo "SECRET=${SECRET-unset}"', session="s1", config=self.config)
         self.assertEqual((r_ep["reset_reason"], r_ep["stdout"], r_ep["env_keys"]), ("endpoint_changed", f"{self.home}\nSECRET=unset\n", []))
@@ -544,8 +544,8 @@ class ShellPlaneTests(ShellTestBase):
         self.write_hosts('schema_version = 2\ndefault_host = "lbox"\n[hosts.lbox]\nssh = "sim-box"\nshell = "bash"\n[hosts.box]\nssh = "sim-b"\nshell = "bash"\npath = ["/opt/first"]\n')
         shell.shell_state_dir(config_id, "lbox").symlink_to(self.tmp / "missing-state-target")
         for fn in (
-            lambda: svc.op_session("reset", name="x", scope="shell", host="lbox", config=self.config),
-            lambda: svc.op_session("list", scope="shell", host="lbox", config=self.config),
+            lambda: svc.op_ssh_sessions("reset", name="x", host="lbox", config=self.config),
+            lambda: svc.op_ssh_sessions("list", host="lbox", config=self.config),
             lambda: shell.op_shell("echo hi", session="x", host="lbox", config=self.config),
         ):
             with self.assertRaisesRegex(ValueError, "symlink"):
@@ -583,7 +583,7 @@ class ShellPlaneTests(ShellTestBase):
             r = shell.op_shell("echo hi", session="busy", timeout_sec=0.15, config=self.config)
             self.assertEqual((r["status"], r["timed_out"], r["error"], r.get("_exec_failed")), ("timed_out", True, "session_busy", True))
             with self.assertRaisesRegex(ValueError, "session_busy"):
-                svc.op_session("reset", name="busy", scope="shell", host="box", config=self.config)
+                svc.op_ssh_sessions("reset", name="busy", host="box", config=self.config)
         finally:
             held.close()
 
@@ -639,10 +639,10 @@ class ShellPlaneTests(ShellTestBase):
             r_c1, r_c2 = fut1.result(), fut2.result()
         self.assertEqual((r_c1["stdout"], r_c2["stdout"]), ("one\n", "X=one\n"))
         with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
-            self.assertIn("conc", [s["name"] for s in svc.op_session("list", scope="shell", host="box", config=self.config)["sessions"]])
-            reset = svc.op_session("reset", name="conc", scope="shell", host="box", config=self.config)
+            self.assertIn("conc", [s["name"] for s in svc.op_ssh_sessions("list", host="box", config=self.config)["sessions"]])
+            reset = svc.op_ssh_sessions("reset", name="conc", host="box", config=self.config)
             self.assertEqual((reset["reset"], reset["existed"]), (True, True))
-            self.assertNotIn("conc", [s["name"] for s in svc.op_session("list", scope="shell", host="box", config=self.config)["sessions"]])
+            self.assertNotIn("conc", [s["name"] for s in svc.op_ssh_sessions("list", host="box", config=self.config)["sessions"]])
 
 
 class ShellProbeDoctorTests(ShellTestBase):
@@ -658,17 +658,20 @@ class ShellProbeDoctorTests(ShellTestBase):
         (shared_ok / "file.txt").write_text("x")
         with mock.patch.dict(os.environ, {"FAKE_SSH_MINIMAL_HOSTS": "sim-shell"}):
             probe = svc.op_host_probe("sim-shell", config=self.config)
-            self.assertEqual((probe["platform"], probe["shell_ready"], probe["managed_ready"], probe["capabilities"]["worker_ok"], probe["capabilities"]["tools"]["env0"]), ("posix", True, False, False, True))
+            self.assertNotIn("capabilities", probe)
+            self.assertEqual((probe["platform"], probe["shell_ready"], probe["managed_ready"], probe["worker_ok"]), ("posix", True, False, False))
             self.assertTrue({"tmux", "rsync"}.issubset(set(probe["missing_tools"])))
             self.assertFalse((self.home / ".local" / "share" / "remote-run-v2").exists())
 
-            created = svc.op_init("sim-shell", name="shellnew", config=self.config)
+            created = svc.op_host_add_probe("sim-shell", name="shellnew", config=self.config)
+            self.assertNotIn("capabilities", created)
             self.assertEqual((created["platform"], created["shell_ready"], created["managed_ready"]), ("posix", True, False))
             self.assertTrue("tmux" in " ".join(created["warnings"]) and "python3" in " ".join(created["warnings"]))
             self.assertIsNone(cfg.load_hosts_config(self.config)[1]["shellnew"]["gpu"])
 
             self.clear_ssh_log()
             doc = svc.op_doctor(host="shellnew", config=self.config)
+            self.assertNotIn("capabilities", doc)
             self.assertEqual((doc["status"], doc["platform"], "_exec_failed" in doc), ("shell_ready", "posix", False))
             doc_cmds = [c["cmd"] for c in self.ssh_calls()]
             self.assertTrue(any("python3 -I -B" in cmd or "import base64" in cmd for cmd in doc_cmds), doc_cmds)
@@ -770,7 +773,7 @@ class ShellProbeDoctorTests(ShellTestBase):
         )
         with mock.patch.object(shell_probe, "probe_host_capabilities", return_value=caps):
             with self.assertRaisesRegex(ValueError, "Phase 2"):
-                svc.op_init("sim-win", name="winnew", config=self.config)
+                svc.op_host_add_probe("sim-win", name="winnew", config=self.config)
         self.assertNotIn("winnew", cfg.load_hosts_config(self.config)[1])
 
         with mock.patch.object(transport, "ssh_run_stream", side_effect=dispatch):
@@ -899,7 +902,8 @@ class ShellProbeDoctorTests(ShellTestBase):
         worker_probe = {"resolved_root": "/worker/root", "root_state": "ready", "root_error": "", "tools": shell_caps["tools"], "missing_tools": [], "gpus": [], "python_version": "3.12.0", "system": {}, "filesystems": [], "wsl_nvidia_smi_hint": ""}
         with mock.patch.object(shell_probe, "probe_host_capabilities", return_value=shell_caps), mock.patch.object(transport, "ssh_call", return_value=worker_probe):
             res_w = svc.op_host_probe("sim-managed", config=self.config)
-        self.assertEqual((res_w["root_validation"], res_w["capabilities"]["root_validation"], res_w["root_state"], res_w["resolved_root"], res_w["capabilities"]["root_resolved"]), ("worker_authoritative", "worker_authoritative", "ready", "/worker/root", "/worker/root"))
+        self.assertNotIn("capabilities", res_w)
+        self.assertEqual((res_w["root_validation"], res_w["root_state"], res_w["resolved_root"]), ("worker_authoritative", "ready", "/worker/root"))
 
         # Strictly read-only transport (control_mode="reuse") never creates cache dir.
         blocked = self.tmp / "blocked-file"
@@ -944,92 +948,93 @@ class ShellCliTests(ShellTestBase):
             '[hosts.dead]\nssh = "sim-dead"\nshell = "bash"\n'
         )
         # Raw stdout + binary passthrough + exit propagation (0, 42, 124 timeout, 1 cwd_not_found/transport_error).
-        self.assertEqual((self.cli("shell", "--host", "box", "printf 'hello'").stdout, self.cli("shell", "--host", "box", "printf '\\377'", text=False).stdout), ("hello", b"\xff"))
+        self.assertEqual((self.cli("ssh", "--host", "box", "-c", "printf 'hello'").stdout, self.cli("ssh", "--host", "box", "-c", "printf '\\377'", text=False).stdout), ("hello", b"\xff"))
         for cmd, code in (("exit 0", 0), ("exit 42", 42)):
-            raw, js = self.cli("shell", "--host", "box", cmd), self.cli("shell", "--host", "box", "--json", cmd)
+            raw, js = self.cli("ssh", "--host", "box", "-c", cmd), self.cli("ssh", "--host", "box", "--json", "-c", cmd)
             self.assertEqual((raw.returncode, js.returncode, json.loads(js.stdout)["exit_code"]), (code, code, code))
-        raw_to, js_to = self.cli("shell", "--host", "box", "--timeout", "0.2", "sleep 3"), self.cli("shell", "--host", "box", "--json", "--timeout", "0.2", "sleep 3")
+        raw_to, js_to = self.cli("ssh", "--host", "box", "--timeout", "0.2", "-c", "sleep 3"), self.cli("ssh", "--host", "box", "--json", "--timeout", "0.2", "-c", "sleep 3")
         self.assertEqual((raw_to.returncode, js_to.returncode, json.loads(js_to.stdout)["status"]), (124, 124, "timed_out"))
-        js_cwd, raw_cwd = self.cli("shell", "--host", "box", "--json", "--cwd", "/definitely/missing/cwd", "pwd"), self.cli("shell", "--host", "box", "--cwd", "/definitely/missing/cwd", "pwd")
+        js_cwd, raw_cwd = self.cli("ssh", "--host", "box", "--json", "--cwd", "/definitely/missing/cwd", "-c", "pwd"), self.cli("ssh", "--host", "box", "--cwd", "/definitely/missing/cwd", "-c", "pwd")
         self.assertEqual((js_cwd.returncode, json.loads(js_cwd.stdout)["status"], raw_cwd.returncode), (1, "cwd_not_found", 1))
         self.assertIn("cwd_not_found", raw_cwd.stderr)
-        js_dead = self.cli("shell", "--host", "dead", "--json", "echo hi", env={"FAKE_SSH_DEAD_HOSTS": "sim-dead"})
-        raw_dead = self.cli("shell", "--host", "dead", "echo hi", env={"FAKE_SSH_DEAD_HOSTS": "sim-dead"})
+        js_dead = self.cli("ssh", "--host", "dead", "--json", "-c", "echo hi", env={"FAKE_SSH_DEAD_HOSTS": "sim-dead"})
+        raw_dead = self.cli("ssh", "--host", "dead", "-c", "echo hi", env={"FAKE_SSH_DEAD_HOSTS": "sim-dead"})
         self.assertEqual((js_dead.returncode, json.loads(js_dead.stdout)["status"], raw_dead.returncode), (1, "transport_error", 1))
         self.assertIn("Connection timed out", raw_dead.stderr)
 
-        # Truncation stderr note, single-string quoting & leading-dash '--', broken repo isolation, offline session scope, host upsert policies.
-        raw_om = self.cli("shell", "--host", "box", "--max-output-bytes", "256", "python3 -c " + repr_shell("print('y'*1000)"))
+        # Truncation stderr note, single-string quoting & leading-dash '--', broken repo isolation, offline session scope, host add policies.
+        raw_om = self.cli("ssh", "--host", "box", "--max-output-bytes", "256", "-c", "python3 -c " + repr_shell("print('y'*1000)"))
         self.assertTrue(raw_om.returncode == 0 and "output truncated" in raw_om.stderr and "omitted" in raw_om.stdout)
-        self.assertEqual(self.cli("shell", "--host", "box", "echo 'a;b'").stdout, "a;b\n")
+        self.assertEqual(self.cli("ssh", "--host", "box", "-c", "echo 'a;b'").stdout, "a;b\n")
+        self.assertEqual(self.cli("ssh", "box", "--", "echo", "hello").stdout, "hello\n")
         self.clear_ssh_log()
-        for bad_argv in (["shell", "--host", "box", "echo", "a b"], ["shell", "--host", "box", "echo", "x", "--json"], ["shell", "--host", "box", "-v"]):
+        for bad_argv in (["ssh", "--host", "box", "echo", "a b"], ["ssh", "--host", "box", "-v"]):
             self.assertNotEqual(self.cli(*bad_argv).returncode, 0)
         self.assertEqual(self.ssh_calls(), [])
-        p_dash = self.cli("shell", "--host", "box", "--", "-v")
-        self.assertTrue(p_dash.returncode == 2 and "-v" in p_dash.stderr)
+        p_dash = self.cli("ssh", "--host", "box", "--", "-v")
+        self.assertTrue(p_dash.returncode != 0)
 
         broken = self.tmp / "broken-repo"
         broken.mkdir()
         (broken / ".remote-run.toml").write_text("this is not valid toml [[[")
-        self.assertEqual(self.cli("shell", "--host", "box", "--session", "csess", "cd /tmp && export A=1", cwd=broken).returncode, 0)
-        lst = json.loads(self.cli("session", "list", "--scope", "shell", "--host", "box", cwd=broken).stdout)
+        self.assertEqual(self.cli("ssh", "--host", "box", "--session", "csess", "-c", "cd /tmp && export A=1", cwd=broken).returncode, 0)
+        lst = json.loads(self.cli("ssh", "--sessions", "--host", "box", "--json", cwd=broken).stdout)
         self.assertEqual(([s["name"] for s in lst["sessions"]], lst["sessions"][0]["env_keys"]), (["csess"], ["A"]))
-        self.assertTrue(json.loads(self.cli("session", "reset", "csess", "--scope", "shell", "--host", "box", cwd=broken).stdout)["reset"])
-        self.assertEqual(json.loads(self.cli("session", "list", "--scope", "shell", "--host", "box", cwd=broken).stdout)["sessions"], [])
+        self.assertTrue(json.loads(self.cli("ssh", "--reset-session", "csess", "--host", "box", "--json", cwd=broken).stdout)["reset"])
+        self.assertEqual(json.loads(self.cli("ssh", "--sessions", "--host", "box", "--json", cwd=broken).stdout)["sessions"], [])
 
-        up = json.loads(self.cli("host", "upsert", "newh", "--ssh", "sim-new", "--ssh-mux", "config", "--shell", "sh").stdout)
+        up = json.loads(self.cli("host", "add", "newh", "--ssh", "sim-new", "--ssh-mux", "config", "--shell", "sh", "--json").stdout)
         self.assertEqual((up["ssh_mux"], up["shell"]), ("config", "sh"))
-        self.assertEqual((json.loads(self.cli("hosts").stdout)["hosts"]["newh"]["ssh_mux"], json.loads(self.cli("hosts").stdout)["hosts"]["newh"]["shell"]), ("config", "sh"))
+        ls_hosts = json.loads(self.cli("host", "ls", "--json").stdout)["hosts"]
+        self.assertEqual((ls_hosts["newh"]["ssh_mux"], ls_hosts["newh"]["shell"]), ("config", "sh"))
         hosts_text = self.config.read_text(encoding="utf-8")
         self.assertTrue('ssh_mux = "config"' in hosts_text and 'shell = "sh"' in hosts_text)
         # Multi-host offline session list requires --host when default_host omitted; sole host succeeds.
         self.write_hosts('schema_version = 2\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n[hosts.other]\nssh = "sim-other"\nshell = "bash"\n')
         shell.op_shell("export A=1", host="box", session="multi", config=self.config)
         with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
-            self.assertEqual([s["name"] for s in svc.op_session("list", scope="shell", host="box", config=self.config)["sessions"]], ["multi"])
+            self.assertEqual([s["name"] for s in svc.op_ssh_sessions("list", host="box", config=self.config)["sessions"]], ["multi"])
             with self.assertRaises(ValueError):
-                svc.op_session("list", scope="shell", config=self.config)
-            self.assertTrue(svc.op_session("reset", name="multi", scope="shell", host="box", config=self.config)["reset"])
+                svc.op_ssh_sessions("list", config=self.config)
+            self.assertTrue(svc.op_ssh_sessions("reset", name="multi", host="box", config=self.config)["reset"])
         self.write_hosts('schema_version = 2\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n')
         with mock.patch.object(transport, "ssh_call", side_effect=AssertionError("offline")):
-            self.assertEqual(svc.op_session("list", scope="shell", config=self.config)["host"], "box")
+            self.assertEqual(svc.op_ssh_sessions("list", config=self.config)["host"], "box")
 
     def test_cli_shell_stdin_multiline_session_bounds_and_validation(self):
         self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n')
         multiline = "X='sq \"dq\" `bt`'\nprintf '%s\\n' \"$X\"\n"
-        p_raw = self.cli("shell", "--host", "box", "--stdin", input=multiline)
-        p_json = self.cli("shell", "--host", "box", "--stdin", "--json", input=multiline)
+        p_raw = self.cli("ssh", "--host", "box", "--stdin", input=multiline)
+        p_json = self.cli("ssh", "--host", "box", "--stdin", "--json", input=multiline)
         self.assertEqual((p_raw.returncode, p_raw.stdout), (0, 'sq "dq" `bt`\n'))
         self.assertEqual((p_json.returncode, json.loads(p_json.stdout)["stdout"]), (0, 'sq "dq" `bt`\n'))
 
         work_dir = self.tmp / "stdin_work"
         work_dir.mkdir()
-        p_s1 = self.cli("shell", "--host", "box", "--session", "st1", "--cwd", str(work_dir), "--stdin", "--json", input="export STDIN_KEY='hello world'\npwd\n")
+        p_s1 = self.cli("ssh", "--host", "box", "--session", "st1", "--cwd", str(work_dir), "--stdin", "--json", input="export STDIN_KEY='hello world'\npwd\n")
         self.assertEqual((p_s1.returncode, json.loads(p_s1.stdout)["state_updated"], json.loads(p_s1.stdout)["cwd"]), (0, True, str(work_dir)))
-        p_s2 = self.cli("shell", "--host", "box", "--session", "st1", "--stdin", "--json", input="printf '%s|%s\\n' \"$PWD\" \"$STDIN_KEY\"\n")
+        p_s2 = self.cli("ssh", "--host", "box", "--session", "st1", "--stdin", "--json", input="printf '%s|%s\\n' \"$PWD\" \"$STDIN_KEY\"\n")
         self.assertEqual(json.loads(p_s2.stdout)["stdout"].strip(), f"{work_dir}|hello world")
 
         # Exact 65536-byte command over --stdin succeeds.
         exact_stdin = ("true" + " " * (shell.MAX_SHELL_COMMAND_BYTES - 5) + "\n").encode("utf-8")
-        self.assertEqual(json.loads(self.cli("shell", "--host", "box", "--stdin", "--json", text=False, input=exact_stdin).stdout.decode())["status"], "completed")
+        self.assertEqual(json.loads(self.cli("ssh", "--host", "box", "--stdin", "--json", text=False, input=exact_stdin).stdout.decode())["status"], "completed")
 
-        # Fast in-process validation matrix for both positional and --stdin (raw + --json) BEFORE SSH.
+        # Fast in-process validation matrix for -c/--stdin (raw + --json) BEFORE SSH.
         self.clear_ssh_log()
         for argv, stdin_bytes, needle in (
-            (["shell", "--host", "box", "--stdin", "echo hi"], b"echo two", "never both"),
-            (["shell", "--host", "box", "--stdin", ""], b"echo two", "never both"),
-            (["shell", "--host", "box"], None, "COMMAND or --stdin"),
-            (["shell", "--host", "box", "--stdin"], b"", "non-empty"),
-            (["shell", "--host", "box", "--stdin"], b"echo " + b"x" * 65532, "65536"),
-            (["shell", "--host", "box", "--stdin"], b"echo a\x00b", "NUL"),
-            (["shell", "--host", "box", "--stdin"], b"\xff\xfe", "UTF-8"),
-            (["shell", "--host", "box", ""], None, "non-empty"),
-            (["shell", "--host", "box", "true" + " " * (shell.MAX_SHELL_COMMAND_BYTES - 3)], None, "65536"),
-            (["shell", "--host", "box", "--timeout", "0", "true"], None, "timeout_sec"),
-            (["shell", "--host", "box", "--max-output-bytes", "255", "true"], None, "max_output_bytes"),
-            (["shell", "--host", "box", "--max-output-bytes", "262145", "true"], None, "max_output_bytes"),
-            (["shell", "--host", "box", "--env", "BADENV", "true"], None, "--env"),
+            (["ssh", "--host", "box", "--stdin", "-c", "echo hi"], b"echo two", "only one"),
+            (["ssh", "--host", "box", "--stdin", "-c", ""], b"echo two", "only one"),
+            (["ssh", "--host", "box", "--stdin"], b"", "non-empty"),
+            (["ssh", "--host", "box", "--stdin"], b"echo " + b"x" * 65532, "65536"),
+            (["ssh", "--host", "box", "--stdin"], b"echo a\x00b", "NUL"),
+            (["ssh", "--host", "box", "--stdin"], b"\xff\xfe", "UTF-8"),
+            (["ssh", "--host", "box", "-c", ""], None, "non-empty"),
+            (["ssh", "--host", "box", "-c", "true" + " " * (shell.MAX_SHELL_COMMAND_BYTES - 3)], None, "65536"),
+            (["ssh", "--host", "box", "--timeout", "0", "-c", "true"], None, "timeout_sec"),
+            (["ssh", "--host", "box", "--max-output-bytes", "255", "-c", "true"], None, "max_output_bytes"),
+            (["ssh", "--host", "box", "--max-output-bytes", "262145", "-c", "true"], None, "max_output_bytes"),
+            (["ssh", "--host", "box", "--env", "BADENV", "-c", "true"], None, "--env"),
         ):
             rc_raw, _, err_raw = self.cli_inproc(argv, stdin_bytes=stdin_bytes)
             self.assertEqual(rc_raw, 1, argv)
@@ -1040,8 +1045,8 @@ class ShellCliTests(ShellTestBase):
             self.assertIn(needle, out_js["error"])
         # Representative real-subprocess raw + --json validation checks for --stdin pipe errors.
         for inp, needle in ((b"", "non-empty"), (b"echo " + b"x" * 65532, "65536"), (b"\xff\xfe", "UTF-8")):
-            pr = self.cli("shell", "--host", "box", "--stdin", text=False, input=inp)
-            pj = self.cli("shell", "--host", "box", "--stdin", "--json", text=False, input=inp)
+            pr = self.cli("ssh", "--host", "box", "--stdin", text=False, input=inp)
+            pj = self.cli("ssh", "--host", "box", "--stdin", "--json", text=False, input=inp)
             self.assertTrue(pr.returncode == 1 and b"remote-run:" in pr.stderr and needle.encode() in pr.stderr)
             self.assertEqual((pj.returncode, json.loads(pj.stdout.decode())["status"]), (1, "invalid_request"))
         self.assertEqual(self.ssh_calls(), [])
@@ -1058,24 +1063,24 @@ class ShellCliTests(ShellTestBase):
 
         big = _CountingStream(1024 * 1024)
         with mock.patch.object(sys, "stdin", big), self.assertRaisesRegex(ValueError, "65536"):
-            rr_cli._read_shell_command_stdin()
+            rr_cli._read_command_stdin()
         self.assertEqual(big.read_bytes, shell.MAX_SHELL_COMMAND_BYTES + 1)
         with mock.patch.object(sys, "stdin", io.StringIO("line1\n  line2 \n")):
-            self.assertEqual(rr_cli._read_shell_command_stdin(), "line1\n  line2 \n")
+            self.assertEqual(rr_cli._read_command_stdin(), "line1\n  line2 \n")
         with mock.patch.object(sys, "stdin", io.StringIO("\udcff")), self.assertRaisesRegex(ValueError, "UTF-8"):
-            rr_cli._read_shell_command_stdin()
+            rr_cli._read_command_stdin()
         with mock.patch.object(sys, "stdin", None), self.assertRaisesRegex(ValueError, "readable stdin"):
-            rr_cli._read_shell_command_stdin()
+            rr_cli._read_command_stdin()
         with mock.patch.object(sys, "stdin", io.BytesIO(b"echo ok\n")):
-            self.assertEqual(rr_cli._read_shell_command_stdin(), "echo ok\n")
+            self.assertEqual(rr_cli._read_command_stdin(), "echo ok\n")
         with mock.patch.object(sys, "stdin", io.BytesIO(b"\xff\xfe")), self.assertRaisesRegex(ValueError, "UTF-8"):
-            rr_cli._read_shell_command_stdin()
+            rr_cli._read_command_stdin()
         with mock.patch.object(sys, "stdin", io.BytesIO(b"a" * (shell.MAX_SHELL_COMMAND_BYTES + 1))), self.assertRaisesRegex(ValueError, "65536"):
-            rr_cli._read_shell_command_stdin()
+            rr_cli._read_command_stdin()
 
         # Closed fd 0 (<&-) sets sys.stdin = None in CPython: raw stderr (no traceback) & --json invalid_request.
-        raw_closed = subprocess.run(["/bin/sh", "-c", '"$@" <&-', "--", *CLI_PY, "shell", "--host", "box", "--stdin"], env=self.env, capture_output=True, text=True)
-        js_closed = subprocess.run(["/bin/sh", "-c", '"$@" <&-', "--", *CLI_PY, "shell", "--host", "box", "--json", "--stdin"], env=self.env, capture_output=True, text=True)
+        raw_closed = subprocess.run(["/bin/sh", "-c", '"$@" <&-', "--", *CLI_PY, "ssh", "--host", "box", "--stdin"], env=self.env, capture_output=True, text=True)
+        js_closed = subprocess.run(["/bin/sh", "-c", '"$@" <&-', "--", *CLI_PY, "ssh", "--host", "box", "--json", "--stdin"], env=self.env, capture_output=True, text=True)
         self.assertTrue(raw_closed.returncode == 1 and "Traceback" not in raw_closed.stderr and "readable stdin" in raw_closed.stderr)
         js_closed_obj = json.loads(js_closed.stdout)
         self.assertTrue(js_closed.returncode == 1 and "Traceback" not in js_closed.stderr and js_closed_obj["status"] == "invalid_request" and "readable stdin" in js_closed_obj["error"])
