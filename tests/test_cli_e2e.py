@@ -21,460 +21,285 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import remote_run as rr_cli
 from remote_run_local import service as svc
-from tests._helpers import ROOT, git, install_fake_ssh_tmux, make_exec
+from tests._helpers import CLI_PY, NVIDIA_SMI_STUB, ROOT, git, install_fake_ssh_tmux, make_e2e_env, make_exec
 
 
-def _local_e2e_fixture(t: Path) -> types.SimpleNamespace:
-    xdg = t / "xdg"
-    fake_bin = t / "fake_bin"
-    remote_root = t / "remote_root"
-    repo = t / "demo_repo"
-    pull_dest = t / "pulled_out"
-    install_fake_ssh_tmux(fake_bin, t / "remote_empty_cwd", t / "tmux_pids")
-    cfg_file = xdg / "remote-run" / "hosts.toml"
-    cfg_file.parent.mkdir(parents=True)
-    cfg_file.write_text(
-        f'schema_version = 2\n'
-        f'default_host = "local-sim"\n'
-        f'[hosts.local-sim]\n'
-        f'ssh = "sim-host"\n'
-        f'root = "{remote_root}"\n'
-        f'path = ["{fake_bin}"]\n'
-    )
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    (repo / ".remote-run.toml").write_text(
-        'schema_version = 2\n'
-        'project = "e2e-demo"\n'
-        'path = ["scripts"]\n'
-        '[env]\n'
-        'DEMO_MODE = "e2e"\n'
-        '[workspace]\n'
-        'shared = ["shared-cache"]\n'
-        '[sync]\n'
-        'preserve = ["build"]\n'
-        'max_untracked_mib = 16\n'
-        '[pull]\n'
-        'max_file_mib = 5\n'
-        'exclude = ["**/*.trace"]\n'
-    )
-    (repo / "results").mkdir()
-    (repo / "results" / "input.txt").write_text("tracked-result-input\n")
-    make_exec(
-        repo / "scripts" / "run_demo",
-        "#!/bin/sh\n"
-        "set -eu\n"
-        "echo \"mode=$DEMO_MODE msg=$1\"\n"
-        "cat results/input.txt\n"
-        "echo 'keep' > \"$REMOTE_RUN_ARTIFACTS/report.txt\"\n"
-        "echo 'skip' > \"$REMOTE_RUN_ARTIFACTS/debug.trace\"\n"
-        "echo 'shared-val' > shared-cache/item.txt\n",
-    )
-    git(repo, "add", ".remote-run.toml", "results/input.txt", "scripts/run_demo")
-    git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init")
-    env = {
-        **os.environ,
-        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-        "XDG_CONFIG_HOME": str(xdg),
-        "XDG_CACHE_HOME": str(t / "xdg_cache"),
-        "REMOTE_RUN_SSH_CONTROL": "0",
-    }
-    return types.SimpleNamespace(
-        t=t, xdg=xdg, fake_bin=fake_bin, remote_root=remote_root, repo=repo,
-        pull_dest=pull_dest, env=env, cli=[str(ROOT / "bin" / "remote-run")],
-    )
-
-
-def _push_e2e_fixture(t: Path) -> types.SimpleNamespace:
+def _e2e_fixture(t: Path, *, multi_host: bool = False, with_gpu: bool = False) -> types.SimpleNamespace:
     xdg = t / "xdg"
     fake_bin = t / "fake_bin"
     root_a = t / "root_a"
     root_b = t / "root_b"
-    repo = t / "multi_repo"
+    repo = t / "demo_repo"
     install_fake_ssh_tmux(fake_bin, t / "remote_cwd", t / "tmux_pids")
+    if with_gpu:
+        make_exec(fake_bin / "nvidia-smi", NVIDIA_SMI_STUB)
     cfg_file = xdg / "remote-run" / "hosts.toml"
     cfg_file.parent.mkdir(parents=True)
-    cfg_file.write_text(
-        f'schema_version = 2\n'
-        f'default_host = "host_a"\n'
-        f'[hosts.host_a]\n'
-        f'ssh = "sim-a"\n'
-        f'root = "{root_a}"\n'
-        f'path = ["{fake_bin}"]\n'
-        f'[hosts.host_b]\n'
-        f'ssh = "sim-b"\n'
-        f'root = "{root_b}"\n'
-        f'path = ["{fake_bin}"]\n'
-    )
+    custom_cfg = t / "custom_hosts.toml"
+    if multi_host:
+        hosts_text = (
+            f'schema_version = 2\ndefault_host = "host_a"\n'
+            f'[hosts.host_a]\nssh = "sim-a"\nroot = "{root_a}"\npath = ["{fake_bin}"]\n'
+            + ('[hosts.host_a.gpu]\ndevices = [0]\n' if with_gpu else '')
+            + f'[hosts.host_b]\nssh = "sim-b"\nroot = "{root_b}"\npath = ["{fake_bin}"]\n'
+        )
+        if with_gpu:
+            cfg_file.write_text('schema_version = 2\n[hosts.other]\nssh = "bad-ssh"\n')
+            custom_cfg.write_text(hosts_text)
+        else:
+            cfg_file.write_text(hosts_text)
+    else:
+        cfg_file.write_text(
+            f'schema_version = 2\ndefault_host = "local-sim"\n'
+            f'[hosts.local-sim]\nssh = "sim-host"\nroot = "{root_a}"\npath = ["{fake_bin}"]\n'
+        )
+
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     (repo / ".gitignore").write_text("local_ignored.bin\nbundle/\n")
     (repo / ".remote-run.toml").write_text(
-        'schema_version = 2\n'
-        'project = "xfer-e2e"\n'
-        '[workspace]\n'
-        'shared = ["shared-cache"]\n'
+        'schema_version = 2\nproject = "e2e-demo"\npath = ["scripts"]\n'
+        '[env]\nDEMO_MODE = "e2e"\n'
+        '[workspace]\nshared = ["shared-cache"]\n'
+        '[sync]\npreserve = ["build"]\nmax_untracked_mib = 16\n'
+        '[pull]\nmax_file_mib = 5\nexclude = ["**/*.trace"]\n'
     )
-    (repo / "app.txt").write_text("hello-repo\n")
-    git(repo, "add", ".gitignore", ".remote-run.toml", "app.txt")
-    git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init")
-    (repo / "local_ignored.bin").write_bytes(b"payload-v1\n")
-    bundle = repo / "bundle"
-    (bundle / "sub").mkdir(parents=True)
-    (bundle / "sub" / "deep.txt").write_text("deep-data\n")
-    make_exec(bundle / "tool.sh", "#!/bin/sh\necho tool-ok\n")
-    (bundle / ".env.local").write_text("SECRET=must_not_upload\n")
-    env = {
-        **os.environ,
-        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-        "XDG_CONFIG_HOME": str(xdg),
-        "XDG_CACHE_HOME": str(t / "xdg_cache"),
-        "REMOTE_RUN_SSH_CONTROL": "0",
-    }
-    return types.SimpleNamespace(
-        t=t, xdg=xdg, fake_bin=fake_bin, root_a=root_a, root_b=root_b, repo=repo,
-        bundle=bundle, env=env, cli=[str(ROOT / "bin" / "remote-run")],
-    )
-
-
-def _gpu_e2e_fixture(t: Path) -> types.SimpleNamespace:
-    xdg = t / "xdg"
-    fake_bin = t / "fake_bin"
-    root_a = t / "root_a"
-    root_b = t / "root_b"
-    repo = t / "gpu_repo"
-    install_fake_ssh_tmux(fake_bin, t / "remote_cwd", t / "tmux_pids")
-    make_exec(
-        fake_bin / "nvidia-smi",
-        "#!/bin/sh\n"
-        "case \"$1\" in\n"
-        "  --query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu*)\n"
-        "    echo \"0, GPU-E2E-0, Test RTX, 12288 MiB, 50 MiB, 12000 MiB, 0 %\" ;;\n"
-        "  *) echo \"0, GPU-E2E-0, Test RTX, 12288 MiB\" ;;\n"
-        "esac\n",
-    )
-    default_cfg = xdg / "remote-run" / "hosts.toml"
-    default_cfg.parent.mkdir(parents=True)
-    default_cfg.write_text('schema_version = 2\n[hosts.other]\nssh = "bad-ssh"\n')
-    custom_cfg = t / "custom_hosts.toml"
-    custom_cfg.write_text(
-        f'schema_version = 2\n'
-        f'default_host = "host_a"\n'
-        f'[hosts.host_a]\nssh = "sim-a"\nroot = "{root_a}"\npath = ["{fake_bin}"]\n'
-        f'[hosts.host_a.gpu]\ndevices = [0]\n'
-        f'[hosts.host_b]\nssh = "sim-b"\nroot = "{root_b}"\npath = ["{fake_bin}"]\n'
-    )
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    (repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "e2e-cons"\n[workspace]\nshared = ["s"]\n')
+    (repo / "results").mkdir()
+    (repo / "results" / "input.txt").write_text("tracked-result-input\n")
     (repo / "app.txt").write_text("v1\n")
-    git(repo, "add", ".remote-run.toml", "app.txt")
+    make_exec(
+        repo / "scripts" / "run_demo",
+        "#!/bin/sh\nset -eu\necho \"mode=$DEMO_MODE msg=$1\"\ncat results/input.txt\n"
+        "echo 'keep' > \"$REMOTE_RUN_ARTIFACTS/report.txt\"\n"
+        "echo 'skip' > \"$REMOTE_RUN_ARTIFACTS/debug.trace\"\n"
+        "echo 'shared-val' > shared-cache/item.txt\n",
+    )
+    git(repo, "add", ".gitignore", ".remote-run.toml", "results/input.txt", "app.txt", "scripts/run_demo")
     git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init")
-    env = {
-        **os.environ,
-        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-        "XDG_CONFIG_HOME": str(xdg),
-        "XDG_CACHE_HOME": str(t / "xdg_cache"),
-        "REMOTE_RUN_SSH_CONTROL": "0",
-    }
+    if multi_host and not with_gpu:
+        (repo / "local_ignored.bin").write_bytes(b"payload-v1\n")
+        bundle = repo / "bundle"
+        (bundle / "sub").mkdir(parents=True)
+        (bundle / "sub" / "deep.txt").write_text("deep-data\n")
+        make_exec(bundle / "tool.sh", "#!/bin/sh\necho tool-ok\n")
+        (bundle / ".env.local").write_text("SECRET=must_not_upload\n")
+
     return types.SimpleNamespace(
         t=t, xdg=xdg, fake_bin=fake_bin, root_a=root_a, root_b=root_b, repo=repo,
-        default_cfg=default_cfg, custom_cfg=custom_cfg, env=env,
-        cli=[str(ROOT / "bin" / "remote-run")],
+        custom_cfg=custom_cfg, env=make_e2e_env(t, fake_bin, xdg), cli=CLI_PY,
     )
+
+
+def _run_json(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) -> dict:
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
 
 
 class CliAndE2ETests(unittest.TestCase):
-    def test_bin_launcher_and_removed_mcp_entrypoints(self):
+    def test_bin_launcher_global_flags_and_contract_budget(self):
+        self.assertFalse((ROOT / "remote_run_mcp.py").exists())
+        self.assertFalse((ROOT / "bin" / "remote-run-mcp").exists())
+        self.assertFalse(hasattr(svc, "dispatch_operation"))
+        self.assertFalse(hasattr(svc, "OPERATIONS"))
+        self.assertFalse(hasattr(rr_cli, "_run_service_rpc"))
+
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             xdg = t / "xdg"
             cfg_file = xdg / "remote-run" / "hosts.toml"
             cfg_file.parent.mkdir(parents=True)
             cfg_file.write_text('schema_version = 2\ndefault_host = "b"\n[hosts.b]\nssh = "s"\n')
-
             fake_ssh_bin = t / "fake_ssh_bin"
-            make_exec(
-                fake_ssh_bin / "ssh",
-                "#!/bin/sh\necho 'ssh: mock unreachable' >&2\nexit 255\n",
-            )
-            env = {
-                **os.environ,
-                "PATH": str(fake_ssh_bin) + os.pathsep + os.environ.get("PATH", ""),
-                "XDG_CONFIG_HOME": str(xdg),
-                "XDG_CACHE_HOME": str(t / "xdg_cache"),
-                "REMOTE_RUN_SSH_CONTROL": "0",
-            }
+            make_exec(fake_ssh_bin / "ssh", "#!/bin/sh\necho 'ssh: mock unreachable' >&2\nexit 255\n")
+            env = make_e2e_env(t, fake_ssh_bin, xdg)
+
+            # Verify real bin/remote-run bash symlink entrypoint once.
             cli_link = t / "remote-run-link"
             cli_link.symlink_to(ROOT / "bin" / "remote-run")
             ver = subprocess.run([str(cli_link), "--version"], env=env, capture_output=True, text=True, check=True)
             self.assertIn("2.0.0", ver.stdout)
-            res = subprocess.run([str(cli_link), "hosts"], env=env, capture_output=True, text=True, check=True)
-            data = json.loads(res.stdout)
-            self.assertEqual(data["default_host"], "b")
-            self.assertIsNone(data["hosts"]["b"]["gpu"])
+            hosts = _run_json([str(cli_link), "hosts"], env=env)
+            self.assertEqual((hosts["default_host"], hosts["hosts"]["b"]["gpu"]), ("b", None))
 
-            # doctor --all with unreachable host returns rc=2 with structured JSON.
             doc_err = subprocess.run([str(cli_link), "doctor", "--all", "--no-project"], env=env, capture_output=True, text=True)
             self.assertEqual(doc_err.returncode, 2)
             self.assertEqual(json.loads(doc_err.stdout)["hosts"][0]["status"], "unreachable")
+            sh_err = subprocess.run([str(cli_link), "shell", "--host", "b", "--json", "echo hi"], env=env, capture_output=True, text=True)
+            self.assertEqual((sh_err.returncode, json.loads(sh_err.stdout)["status"]), (1, "transport_error"))
 
-            # status --print-log without RUN_ID fails cleanly.
-            bad_st = subprocess.run([str(cli_link), "status", "--print-log"], env=env, capture_output=True, text=True)
-            self.assertEqual(bad_st.returncode, 1)
-            self.assertIn("--print-log requires a RUN_ID", bad_st.stderr)
-
-            # Removed _service_rpc entrypoint is rejected cleanly by argparse.
-            bad_rpc = subprocess.run([str(cli_link), "_service_rpc"], env=env, capture_output=True, text=True)
+            # Removed _service_rpc, global --host/--repo guards, and CLI validation errors.
+            bad_rpc = subprocess.run([*CLI_PY, "_service_rpc"], env=env, capture_output=True, text=True)
             self.assertNotEqual(bad_rpc.returncode, 0)
+            for argv, expected in (
+                (["--host", "b", "hosts"], "--host is not supported"),
+                (["--repo", str(t), "hosts"], "--repo is not supported"),
+                (["status", "--print-log"], "--print-log requires a RUN_ID"),
+                (["exec", "--repo", str(t), "--shell", "echo hi", "--", "echo", "hi"], "never both"),
+                (["exec", "--repo", str(t), "--no-sync"], "Provide either argv"),
+                (["exec", "--repo", str(t), "--gpus", "abc", "--", "true"], "Invalid GPU index"),
+                (["exec", "--repo", str(t), "--gpus", " ", "--", "true"], "--gpus"),
+                (["bind", "--repo", str(t), "--gpus", "bad"], "--gpus"),
+                (["exec", "--repo", str(t), "--wait", "-1", "--", "true"], "non-negative"),
+                (["exec", "--repo", str(t), "--timeout", "0", "--", "true"], "positive"),
+                (["cancel", "rr-c1", "--grace-sec", "61"], "between 0 and 60"),
+            ):
+                bad = subprocess.run([*CLI_PY, *argv], env=env, capture_output=True, text=True)
+                self.assertEqual(bad.returncode, 1, (argv, bad.stdout, bad.stderr))
+                self.assertIn(expected, bad.stderr)
 
-    def test_local_e2e_cold_start_probe_doctor_sync_exec_and_status(self):
+            bad_sh = subprocess.run([*CLI_PY, "shell", "--json"], env=env, input="", capture_output=True, text=True)
+            self.assertEqual(bad_sh.returncode, 1)
+            self.assertEqual(json.loads(bad_sh.stdout)["status"], "invalid_request")
+
+        # Skill budget, zero stale MCP tokens, and zero broken relative links across docs & skills.
+        skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
+        self.assertLessEqual(skill_md.stat().st_size, 8000)
+        stale_tokens = (
+            "remote-run-mcp", "remote_run_mcp", "structuredContent", "isError", "mcp_servers",
+            "remote_host_upsert", "remote_host_probe", "remote_doctor", "remote_exec",
+            "remote_shell", "remote_hosts", "remote_bind", "remote_unbind", "remote_config",
+            "remote_sync", "remote_push", "remote_status", "remote_cancel", "remote_pull",
+            "remote_session", "remote_prune",
+        )
+        doc_paths = [
+            ROOT / "README.md", ROOT / "README.zh-CN.md", ROOT / "docs" / "usage.md",
+            ROOT / "CONSTRAINTS.md", ROOT / "AGENTS.md", skill_md,
+            ROOT / "skills" / "remote-run" / "references" / "onboarding.md",
+            ROOT / "skills" / "remote-run" / "references" / "schema-and-setup.md",
+        ]
+        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+        for path in doc_paths:
+            text = path.read_text(encoding="utf-8")
+            for token in stale_tokens:
+                self.assertNotIn(token, text, f"stale MCP token {token!r} in {path}")
+            for raw_target in link_re.findall(text):
+                if raw_target.startswith(("http://", "https://", "#")):
+                    continue
+                rel = raw_target.split("#", 1)[0]
+                if rel:
+                    self.assertTrue((path.parent / rel).exists(), f"broken link {raw_target!r} in {path}")
+
+    def test_e2e_cold_start_exec_pull_force_symlink_and_prune(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fx = _local_e2e_fixture(Path(tmp))
-            cli, env, repo = fx.cli, fx.env, fx.repo
-            remote_root, fake_bin = fx.remote_root, fx.fake_bin
+            fx = _e2e_fixture(Path(tmp))
+            t, cli, env, repo, root = fx.t, fx.cli, fx.env, fx.repo, fx.root_a
 
-            # 0. Cold-start read-only host probe + host upsert over CLI before any sync.
-            pr_host = json.loads(subprocess.run(
-                [*cli, "host", "probe", "sim-host", "--root", str(remote_root), "--path", str(fake_bin)],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            pr_host = _run_json([*cli, "host", "probe", "sim-host", "--root", str(root), "--path", str(fx.fake_bin)], env=env)
             self.assertEqual(pr_host["root_state"], "pending")
-            self.assertFalse(remote_root.exists())
+            self.assertFalse(root.exists())
             self.assertIn("os", pr_host["system"])
-            up_host = json.loads(subprocess.run(
-                [*cli, "host", "upsert", "local-sim", "--note", "Local simulated host"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+
+            up_host = _run_json([*cli, "host", "upsert", "local-sim", "--note", "Local simulated host"], env=env)
             self.assertEqual(up_host["note"], "Local simulated host")
 
-            # 1. Read-only doctor BEFORE any sync: must NOT create remote_root.
-            doc = json.loads(subprocess.run(
-                [*cli, "doctor", "--repo", str(repo), "--check-cmd", "sh"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(doc["status"], "ready")
-            self.assertEqual(doc["root_state"], "pending")
-            self.assertFalse(remote_root.exists())
+            doc = _run_json([*cli, "doctor", "--repo", str(repo), "--check-cmd", "sh"], env=env)
+            self.assertEqual((doc["status"], doc["root_state"]), ("ready", "pending"))
+            self.assertFalse(root.exists())
 
-            # 2. Exec (auto-sync + run script from project relative path `scripts/` with argument containing spaces).
-            ex_proc = subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--wait", "15", "--", "run_demo", "hello world"],
-                env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(ex_proc.returncode, 0, f"stdout={ex_proc.stdout}\nstderr={ex_proc.stderr}")
-            ex = json.loads(ex_proc.stdout)
-            self.assertEqual(ex["status"], "completed")
-            self.assertEqual(ex["exit_code"], 0)
+            ex = _run_json([*cli, "exec", "--repo", str(repo), "--wait", "15", "--", "run_demo", "hello world"], env=env)
+            run_id = ex["run_id"]
+            self.assertEqual((ex["status"], ex["exit_code"]), ("completed", 0))
             self.assertIn("mode=e2e msg=hello world", ex["log"]["text"])
             self.assertIn("tracked-result-input", ex["log"]["text"])
-            run_id = ex["run_id"]
-            self.assertEqual(ex["artifacts_dir"], str(remote_root / "runs" / run_id / "artifacts"))
-            self.assertFalse((remote_root / "runs" / run_id / "worker.py").exists())
+            self.assertEqual(ex["artifacts_dir"], str(root / "runs" / run_id / "artifacts"))
+            self.assertFalse((root / "runs" / run_id / "worker.py").exists())
 
-            # CLI cancel --grace-sec and status --until-done --retry-window fail fast on missing/terminal runs cleanly.
-            ca_done = json.loads(subprocess.run(
-                [*cli, "cancel", run_id, "--grace-sec", "2"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            ca_done = _run_json([*cli, "cancel", run_id, "--grace-sec", "2"], env=env)
             self.assertEqual(ca_done["status"], "completed")
-            st_missing = subprocess.run(
-                [*cli, "status", "rr-does-not-exist", "--until-done", "--retry-window", "120"],
-                env=env, capture_output=True, text=True,
-            )
+            st_missing = subprocess.run([*cli, "status", "rr-does-not-exist", "--until-done", "--retry-window", "120"], env=env, capture_output=True, text=True)
             self.assertEqual(st_missing.returncode, 1)
             self.assertIn("No such run", st_missing.stderr)
 
-    def test_local_e2e_pull_force_symlink_prune_and_cli_validation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = _local_e2e_fixture(Path(tmp))
-            t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
-            remote_root, pull_dest = fx.remote_root, fx.pull_dest
-            ex = json.loads(subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--wait", "15", "--", "run_demo", "hello world"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            run_id = ex["run_id"]
-
-            # 3. Pull artifacts + registered shared-dir file atomically (staged from pinned descriptors).
-            pulled = json.loads(subprocess.run(
-                [*cli, "pull", run_id, str(pull_dest), "--path", "shared-cache/item.txt"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            # Atomic pull + RENAME_NOREPLACE + --force preserving preexisting & mode + symlink refusal.
+            pull_dest = t / "pulled_out"
+            pulled = _run_json([*cli, "pull", run_id, str(pull_dest), "--path", "shared-cache/item.txt"], env=env)
             self.assertEqual(pulled["status"], "completed")
             self.assertTrue((pull_dest / "artifacts" / "report.txt").is_file())
             self.assertFalse((pull_dest / "artifacts" / "debug.trace").exists())
             self.assertEqual((pull_dest / "workspace" / "shared-cache" / "item.txt").read_text().strip(), "shared-val")
-            stages_dir = remote_root / "pull-stages"
+            stages_dir = root / "pull-stages"
             self.assertEqual(list(stages_dir.iterdir()) if stages_dir.is_dir() else [], [])
 
-            # Non-force pull MUST refuse an existing empty directory (RENAME_NOREPLACE protection).
             empty_dest = t / "already_exists_empty"
             empty_dest.mkdir()
-            refused = subprocess.run(
-                [*cli, "pull", run_id, str(empty_dest)],
-                env=env, capture_output=True, text=True,
-            )
+            refused = subprocess.run([*cli, "pull", run_id, str(empty_dest)], env=env, capture_output=True, text=True)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("already exists", refused.stderr)
 
-            # --force pull atomically exchanges merged tree preserving pre-existing files AND directory mode.
             (empty_dest / "preexisting.txt").write_text("keep-me\n")
             empty_dest.chmod(0o755)
-            subprocess.run(
-                [*cli, "pull", run_id, str(empty_dest), "--force"],
-                env=env, capture_output=True, text=True, check=True,
-            )
+            _run_json([*cli, "pull", run_id, str(empty_dest), "--force"], env=env)
             self.assertEqual((empty_dest / "preexisting.txt").read_text(), "keep-me\n")
             self.assertEqual(empty_dest.stat().st_mode & 0o777, 0o755)
             self.assertTrue((empty_dest / "artifacts" / "report.txt").is_file())
 
-            # --force pull MUST refuse writing through an existing symlink inside destination.
             outside_target = t / "outside_dir"
             outside_target.mkdir()
             sym_dest = t / "dest_with_sym"
             sym_dest.mkdir()
             (sym_dest / "artifacts").symlink_to(outside_target)
-            sym_refused = subprocess.run(
-                [*cli, "pull", run_id, str(sym_dest), "--force"],
-                env=env, capture_output=True, text=True,
-            )
+            sym_refused = subprocess.run([*cli, "pull", run_id, str(sym_dest), "--force"], env=env, capture_output=True, text=True)
             self.assertEqual(sym_refused.returncode, 1)
             self.assertIn("existing symlink", sym_refused.stderr)
             self.assertEqual(list(outside_target.iterdir()), [])
 
-            # 4. Prune dry-run with days=0 sees our completed run cleanly.
-            pr = json.loads(subprocess.run(
-                [*cli, "prune", "--days", "0"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(pr["runs_count"], 1)
-            self.assertEqual(pr["skipped_unmanaged_count"], 0)
+            pr = _run_json([*cli, "prune", "--days", "0"], env=env)
+            self.assertEqual((pr["runs_count"], pr["skipped_unmanaged_count"]), (1, 0))
 
-            # 5. CLI rejects blank/malformed --gpus cleanly.
-            for cmd in (
-                [*cli, "exec", "--repo", str(repo), "--no-sync", "--gpus", " ", "--", "true"],
-                [*cli, "bind", "--repo", str(repo), "--gpus", "bad"],
-            ):
-                bad_gpu = subprocess.run(cmd, env=env, capture_output=True, text=True)
-                self.assertEqual(bad_gpu.returncode, 1)
-                self.assertIn("--gpus", bad_gpu.stderr)
-
-    def test_e2e_sync_push_shared_exec_and_doctor_check_path(self):
+    def test_e2e_multi_host_sync_push_shared_pull_and_manifest_sha(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fx = _push_e2e_fixture(Path(tmp))
-            t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
-            root_a, bundle = fx.root_a, fx.bundle
+            fx = _e2e_fixture(Path(tmp), multi_host=True)
+            t, cli, env, repo, root_a = fx.t, fx.cli, fx.env, fx.repo, fx.root_a
 
-            # 1. Sync repo to both host_a and host_b
-            for h in ("host_a", "host_b"):
-                subprocess.run(
-                    [*cli, "sync", "--host", h, "--repo", str(repo)],
-                    env=env, capture_output=True, text=True, check=True,
-                )
+            # Cross-host sync_manifest_sha256 parity + dirty tracking.
+            (repo / "dirty.txt").write_text("dirty-a")
+            r_a = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
+            r_b = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_b", "--", "true"], env=env)
+            sha1 = r_a["sync_manifest_sha256"]
+            self.assertEqual((len(sha1), r_b["sync_manifest_sha256"]), (64, sha1))
+            r_nosync = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--", "true"], env=env)
+            self.assertEqual(r_nosync["sync_manifest_sha256"], sha1)
+            (repo / "dirty.txt").write_text("dirty-b")
+            r_edited = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--", "true"], env=env)
+            self.assertNotEqual(r_edited["sync_manifest_sha256"], sha1)
 
-            # 2. Push gitignored file (rename) and nested dir (skips embedded .env.local)
-            p1 = json.loads(subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            # Push gitignored file & dir (skips .env.local), idempotency, conflict & --overwrite.
+            p1 = _run_json([*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"], cwd=repo, env=env)
             self.assertEqual(p1["files_uploaded"], 1)
-
-            p2 = json.loads(subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            p2 = _run_json([*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"], cwd=repo, env=env)
             self.assertEqual(p2["files_uploaded"], 2)
             self.assertIn(".env.local", p2["skipped_excluded"])
-            shared_a = root_a / "projects" / "xfer-e2e" / "shared"
+            shared_a = root_a / "projects" / "e2e-demo" / "shared"
             self.assertFalse((shared_a / "bundle_out" / ".env.local").exists())
             self.assertNotEqual((shared_a / "bundle_out" / "tool.sh").stat().st_mode & 0o111, 0)
 
-            # Idempotent re-push skips unchanged
-            p2_again = json.loads(subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            p2_again = _run_json([*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"], cwd=repo, env=env)
             self.assertEqual(p2_again["files_uploaded"], 0)
             self.assertEqual(sorted(p2_again["skipped_unchanged"]), ["bundle_out/sub/deep.txt", "bundle_out/tool.sh"])
 
-            # Modified local file refuses without --overwrite, succeeds with --overwrite
             (repo / "local_ignored.bin").write_bytes(b"payload-v2\n")
-            conflict_res = subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"],
-                cwd=repo, env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(conflict_res.returncode, 1)
-            self.assertIn("already contains different", conflict_res.stderr)
+            conflict = subprocess.run([*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(conflict.returncode, 1)
+            self.assertIn("already contains different", conflict.stderr)
+            self.assertEqual(_run_json([*cli, "push", "--repo", str(repo), "--host", "host_a", "--overwrite", "local_ignored.bin", "renamed/data.bin"], cwd=repo, env=env)["files_uploaded"], 1)
 
-            p1_ov = json.loads(subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "--overwrite", "local_ignored.bin", "renamed/data.bin"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(p1_ov["files_uploaded"], 1)
-
-            # 3. Managed exec reads pushed payloads via $REMOTE_RUN_SHARED; ad-hoc exec omits REMOTE_RUN_SHARED
-            ex_proj = json.loads(subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15",
-                 "--shell", 'cat "$REMOTE_RUN_SHARED/renamed/data.bin" && cat "$REMOTE_RUN_SHARED/bundle_out/sub/deep.txt"'],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(ex_proj["status"], "completed")
+            # Managed exec sees $REMOTE_RUN_SHARED; ad-hoc omits it; doctor --all --check-path sees shared file.
+            ex_proj = _run_json([
+                *cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15",
+                "--shell", 'cat "$REMOTE_RUN_SHARED/renamed/data.bin" && cat "$REMOTE_RUN_SHARED/bundle_out/sub/deep.txt"',
+            ], env=env)
             self.assertIn("payload-v2", ex_proj["log"]["text"])
             self.assertIn("deep-data", ex_proj["log"]["text"])
-
-            ex_adhoc = json.loads(subprocess.run(
-                [*cli, "exec", "--host", "host_a", "--no-project", "--no-sync", "--wait", "15",
-                 "--shell", 'test -z "${REMOTE_RUN_SHARED:-}" && echo NO_SHARED'],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(ex_adhoc["status"], "completed")
+            ex_adhoc = _run_json([*cli, "exec", "--host", "host_a", "--no-project", "--no-sync", "--wait", "15", "--shell", 'test -z "${REMOTE_RUN_SHARED:-}" && echo NO_SHARED'], env=env)
             self.assertIn("NO_SHARED", ex_adhoc["log"]["text"])
+            doc_pool = _run_json([*cli, "doctor", "--repo", str(repo), "--all", "--check-path", "shared:renamed/data.bin"], env=env)
+            self.assertTrue(next(h for h in doc_pool["hosts"] if h["host"] == "host_a")["path_checks"][0]["ok"])
 
-            # Read-only doctor --all --check-path checks shared path & reports structured path_checks.
-            doc_pool = json.loads(subprocess.run(
-                [*cli, "doctor", "--repo", str(repo), "--all", "--check-path", "shared:renamed/data.bin"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            host_a_doc = next(h for h in doc_pool["hosts"] if h["host"] == "host_a")
-            self.assertTrue(host_a_doc["path_checks"][0]["ok"])
-
-    def test_e2e_pull_shared_direct_and_run_scoped_paths_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = _push_e2e_fixture(Path(tmp))
-            t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
-            root_a = fx.root_a
-            (repo / "local_ignored.bin").write_bytes(b"payload-v2\n")
-            subprocess.run(
-                [*cli, "sync", "--host", "host_a", "--repo", str(repo)],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "local_ignored.bin", "renamed/data.bin"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            )
-            subprocess.run(
-                [*cli, "push", "--repo", str(repo), "--host", "host_a", "bundle", "bundle_out"],
-                cwd=repo, env=env, capture_output=True, text=True, check=True,
-            )
-            ex_proj = json.loads(subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "15", "--", "true"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(ex_proj["status"], "completed")
-
-            # 4. Direct pull from $REMOTE_RUN_SHARED without run_id AND run-scoped pull with --shared-path --paths-only
+            # Direct shared pull (no run_id) + run-scoped --shared-path --paths-only.
             dest_shared = t / "pulled_shared_direct"
-            ps_direct = json.loads(subprocess.run(
-                [*cli, "pull", str(dest_shared), "--repo", str(repo), "--host", "host_a",
-                 "--shared-path", "renamed/data.bin", "--shared-path", "bundle_out"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            ps_direct = _run_json([*cli, "pull", str(dest_shared), "--repo", str(repo), "--host", "host_a", "--shared-path", "renamed/data.bin", "--shared-path", "bundle_out"], env=env)
             self.assertEqual(ps_direct["shared_destination"], str(dest_shared / "shared"))
-            self.assertEqual(
-                sorted(ps_direct["shared_files"]),
-                ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"],
-            )
+            self.assertEqual(sorted(ps_direct["shared_files"]), ["bundle_out/sub/deep.txt", "bundle_out/tool.sh", "renamed/data.bin"])
             self.assertEqual((dest_shared / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
             self.assertEqual((dest_shared / "shared" / "bundle_out" / "sub" / "deep.txt").read_text(), "deep-data\n")
             self.assertNotEqual((dest_shared / "shared" / "bundle_out" / "tool.sh").stat().st_mode & 0o111, 0)
@@ -482,78 +307,48 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(list((root_a / "pull-stages").iterdir()) if (root_a / "pull-stages").is_dir() else [], [])
 
             dest_run_sh = t / "pulled_run_shared_only"
-            ps_run = json.loads(subprocess.run(
-                [*cli, "pull", ex_proj["run_id"], str(dest_run_sh), "--host", "host_a",
-                 "--shared-path", "renamed/data.bin", "--paths-only"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(ps_run["shared_files"], ["renamed/data.bin"])
+            ps_run = _run_json([*cli, "pull", ex_proj["run_id"], str(dest_run_sh), "--host", "host_a", "--shared-path", "renamed/data.bin", "--paths-only"], env=env)
+            self.assertEqual((ps_run["shared_files"], ps_run["shared_destination"]), (["renamed/data.bin"], str(dest_run_sh / "shared")))
             self.assertEqual((dest_run_sh / "shared" / "renamed" / "data.bin").read_bytes(), b"payload-v2\n")
             self.assertFalse((dest_run_sh / "state.json").exists())
             self.assertFalse((dest_run_sh / "run.log").exists())
 
-    def test_e2e_run_index_inference_log_filters_until_done_signal_and_hostless_pull(self):
+    def test_e2e_run_index_log_filters_until_done_sigterm_and_hostless_pull(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fx = _push_e2e_fixture(Path(tmp))
-            t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
-            root_b = fx.root_b
+            fx = _e2e_fixture(Path(tmp), multi_host=True)
+            t, cli, env, repo, root_b = fx.t, fx.cli, fx.env, fx.repo, fx.root_b
             for h in ("host_a", "host_b"):
-                subprocess.run(
-                    [*cli, "sync", "--host", h, "--repo", str(repo)],
-                    env=env, capture_output=True, text=True, check=True,
-                )
+                _run_json([*cli, "sync", "--host", h, "--repo", str(repo)], env=env)
 
             to_proc = subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_b", "--no-sync", "--timeout", "0.25", "--wait", "5", "--shell", "sleep 20"],
+                [*cli, "exec", "--repo", str(repo), "--host", "host_b", "--no-sync", "--timeout", "0.2", "--wait", "5", "--shell", "sleep 20"],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(to_proc.returncode, 2)
             to_res = json.loads(to_proc.stdout)
             self.assertEqual(to_res["status"], "timed_out")
-            st_inferred = json.loads(subprocess.run(
-                [*cli, "status", to_res["run_id"]],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(st_inferred["host"], "host_b")
-            self.assertEqual(st_inferred["status"], "timed_out")
-            self.assertEqual(st_inferred["timeout_sec"], 0.25)
-            st_pre_repo = json.loads(subprocess.run(
-                [*cli, "--host", "host_b", "--repo", str(repo), "status", to_res["run_id"]],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(st_pre_repo["run_id"], to_res["run_id"])
 
-            noisy_ex = json.loads(subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "5", "--shell",
-                 "echo 'step=1 ok'; for i in $(seq 1 40); do echo \"UserWarning: spam $i\"; done; echo 'step=2 done'"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            st_filt = json.loads(subprocess.run(
-                [*cli, "status", noisy_ex["run_id"], "--host", "host_a", "--exclude", "UserWarning", "--grep", "step="],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertTrue(st_filt["log"]["filtered"])
-            self.assertEqual(st_filt["log"]["matched_lines"], 2)
+            st_inferred = _run_json([*cli, "status", to_res["run_id"]], env=env)
+            self.assertEqual((st_inferred["host"], st_inferred["status"], st_inferred["timeout_sec"]), ("host_b", "timed_out", 0.2))
+            self.assertEqual(_run_json([*cli, "--host", "host_b", "--repo", str(repo), "status", to_res["run_id"]], env=env)["run_id"], to_res["run_id"])
+
+            noisy_ex = _run_json([
+                *cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "5", "--shell",
+                "echo 'step=1 ok'; for i in $(seq 1 40); do echo \"UserWarning: spam $i\"; done; echo 'step=2 done'",
+            ], env=env)
+            st_filt = _run_json([*cli, "status", noisy_ex["run_id"], "--host", "host_a", "--exclude", "UserWarning", "--grep", "step="], env=env)
+            self.assertEqual((st_filt["log"]["filtered"], st_filt["log"]["matched_lines"]), (True, 2))
             self.assertNotIn("UserWarning", st_filt["log"]["text"])
             self.assertIn("step=2 done", st_filt["log"]["text"])
-            lst_compact = json.loads(subprocess.run(
-                [*cli, "status", "--host", "host_b", "--limit", "5"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            to_row = next(r for r in lst_compact["runs"] if r["run_id"] == to_res["run_id"])
-            self.assertEqual(to_row["timeout_sec"], 0.25)
+
+            to_row = next(r for r in _run_json([*cli, "status", "--host", "host_b", "--limit", "5"], env=env)["runs"] if r["run_id"] == to_res["run_id"])
+            self.assertEqual(to_row["timeout_sec"], 0.2)
             self.assertNotIn("worker_identity", to_row)
             self.assertNotIn("artifacts_dir", to_row)
 
-            long_ex = json.loads(subprocess.run(
-                [*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "0", "--shell", "sleep 20"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            long_ex = _run_json([*cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--wait", "0", "--shell", "sleep 20"], env=env)
             try:
-                watch_p = subprocess.Popen(
-                    [*cli, "--host", "host_a", "status", long_ex["run_id"], "--until-done"],
-                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
+                watch_p = subprocess.Popen([*cli, "--host", "host_a", "status", long_ex["run_id"], "--until-done"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     time.sleep(0.5)
                     t_sig = time.monotonic()
@@ -565,227 +360,77 @@ class CliAndE2ETests(unittest.TestCase):
                     if watch_p.poll() is None:
                         watch_p.kill()
                         watch_p.wait(timeout=3.0)
-                    if watch_p.stdout is not None:
+                    if watch_p.stdout:
                         watch_p.stdout.close()
-                    if watch_p.stderr is not None:
+                    if watch_p.stderr:
                         watch_p.stderr.close()
             finally:
-                subprocess.run([*cli, "cancel", long_ex["run_id"], "--host", "host_a"], env=env, capture_output=True, text=True, check=True)
+                _run_json([*cli, "cancel", long_ex["run_id"], "--host", "host_a"], env=env)
+
             self.assertTrue(any((root_b / "cache").glob("worker-*.py")))
             dest_hostless = t / "pulled_hostless"
-            pulled_hl = json.loads(subprocess.run(
-                [*cli, "pull", to_res["run_id"], str(dest_hostless)],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            pulled_hl = _run_json([*cli, "pull", to_res["run_id"], str(dest_hostless)], env=env)
             self.assertEqual(pulled_hl["run_id"], to_res["run_id"])
             self.assertTrue(pulled_hl["workdir"].startswith(str(root_b)))
             self.assertEqual(json.loads((dest_hostless / "state.json").read_text())["status"], "timed_out")
             self.assertTrue((dest_hostless / "run.log").is_file())
 
-    def test_cli_json_and_skill_contract_budget(self):
-        self.assertFalse((ROOT / "remote_run_mcp.py").exists())
-        self.assertFalse((ROOT / "bin" / "remote-run-mcp").exists())
-        self.assertFalse(hasattr(svc, "dispatch_operation"))
-        self.assertFalse(hasattr(svc, "OPERATIONS"))
-        self.assertFalse(hasattr(rr_cli, "_run_service_rpc"))
-
+    def test_e2e_doctor_all_env_secrecy_and_gpu_if_busy_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fx = _gpu_e2e_fixture(Path(tmp))
-            cli, env, repo, custom_cfg = fx.cli, fx.env, fx.repo, fx.custom_cfg
-            # Mutual exclusion / missing cmd / bounds validation in CLI
-            for argv, expected in (
-                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--shell", "echo hi", "--", "echo", "hi"], "never both"),
-                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--no-sync"], "Provide either argv"),
-                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--gpus", "abc", "--", "true"], "Invalid GPU index"),
-                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--wait", "-1", "--", "true"], "non-negative"),
-                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--timeout", "0", "--", "true"], "positive"),
-                ([*cli, "--config", str(custom_cfg), "cancel", "rr-c1", "--grace-sec", "61"], "between 0 and 60"),
-            ):
-                bad = subprocess.run(argv, env=env, capture_output=True, text=True)
-                self.assertEqual(bad.returncode, 1, (argv, bad.stdout, bad.stderr))
-                self.assertIn(expected, bad.stderr)
-
-            bad_sh = subprocess.run(
-                [*cli, "--config", str(custom_cfg), "shell", "--json"],
-                env=env, input="", capture_output=True, text=True,
-            )
-            self.assertEqual(bad_sh.returncode, 1)
-            self.assertEqual(json.loads(bad_sh.stdout)["status"], "invalid_request")
-
-        skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
-        self.assertLessEqual(skill_md.stat().st_size, 8000)
-
-        stale_mcp_tokens = (
-            "remote-run-mcp", "remote_run_mcp", "structuredContent", "isError", "mcp_servers",
-            "remote_host_upsert", "remote_host_probe", "remote_doctor", "remote_exec",
-            "remote_shell", "remote_hosts", "remote_bind", "remote_unbind", "remote_config",
-            "remote_sync", "remote_push", "remote_status", "remote_cancel", "remote_pull",
-            "remote_session", "remote_prune",
-        )
-        doc_paths = [
-            ROOT / "README.md",
-            ROOT / "README.zh-CN.md",
-            ROOT / "docs" / "usage.md",
-            ROOT / "CONSTRAINTS.md",
-            ROOT / "AGENTS.md",
-            skill_md,
-            ROOT / "skills" / "remote-run" / "references" / "onboarding.md",
-            ROOT / "skills" / "remote-run" / "references" / "schema-and-setup.md",
-        ]
-        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-        for path in doc_paths:
-            text = path.read_text(encoding="utf-8")
-            for token in stale_mcp_tokens:
-                self.assertNotIn(token, text, f"stale MCP token {token!r} in {path}")
-            for raw_target in link_re.findall(text):
-                if raw_target.startswith(("http://", "https://", "#")):
-                    continue
-                rel = raw_target.split("#", 1)[0]
-                if rel:
-                    self.assertTrue((path.parent / rel).exists(), f"broken link {raw_target!r} in {path}")
-
-    def test_cli_rejects_global_host_repo_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            env = {
-                **os.environ,
-                "PATH": str(t) + os.pathsep + os.environ.get("PATH", ""),
-                "XDG_CONFIG_HOME": str(t / "xdg"),
-                "XDG_CACHE_HOME": str(t / "cache"),
-                "REMOTE_RUN_SSH_CONTROL": "0",
-            }
-            cli = [str(ROOT / "bin" / "remote-run")]
-            for bad_cli, expected in (
-                ([*cli, "--host", "host_a", "hosts"], "--host is not supported"),
-                ([*cli, "--repo", str(t), "hosts"], "--repo is not supported"),
-            ):
-                bad_proc = subprocess.run(bad_cli, env=env, capture_output=True, text=True)
-                self.assertNotEqual(bad_proc.returncode, 0)
-                self.assertIn(expected, bad_proc.stderr)
-
-    def test_e2e_sync_manifest_sha_across_hosts_and_dirty_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = _gpu_e2e_fixture(Path(tmp))
-            cli, env, repo, custom_cfg = fx.cli, fx.env, fx.repo, fx.custom_cfg
-            (repo / "dirty.txt").write_text("dirty-a")
-            r_a = json.loads(subprocess.run(
-                [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_a", "--", "true"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            r_b = json.loads(subprocess.run(
-                [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_b", "--", "true"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            sha1 = r_a["sync_manifest_sha256"]
-            self.assertEqual(len(sha1), 64)
-            self.assertEqual(r_b["sync_manifest_sha256"], sha1)
-            r_nosync = json.loads(subprocess.run(
-                [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_a", "--no-sync", "--", "true"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertEqual(r_nosync["sync_manifest_sha256"], sha1)
-            (repo / "dirty.txt").write_text("dirty-b")
-            r_edited = json.loads(subprocess.run(
-                [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_a", "--", "true"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
-            self.assertNotEqual(r_edited["sync_manifest_sha256"], sha1)
-
-    def test_e2e_doctor_all_check_path_env_secrecy_and_exit_codes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = _gpu_e2e_fixture(Path(tmp))
-            t, cli, env, repo, custom_cfg = fx.t, fx.cli, fx.env, fx.repo, fx.custom_cfg
+            fx = _e2e_fixture(Path(tmp), multi_host=True, with_gpu=True)
+            t, cli, env, repo, custom_cfg, root_a = fx.t, fx.cli, fx.env, fx.repo, fx.custom_cfg, fx.root_a
+            cfg_cli = [*cli, "--config", str(custom_cfg)]
             for h in ("host_a", "host_b"):
-                subprocess.run(
-                    [*cli, "--config", str(custom_cfg), "sync", "--repo", str(repo), "--host", h],
-                    env=env, capture_output=True, text=True, check=True,
-                )
+                _run_json([*cfg_cli, "sync", "--repo", str(repo), "--host", h], env=env)
+
             secret_dir = t / "very_secret_data_root"
             (secret_dir / "v1").mkdir(parents=True)
             (secret_dir / "v1" / "sample.bin").write_bytes(b"ok")
-            subprocess.run(
-                [*cli, "--config", str(custom_cfg), "bind", "--repo", str(repo), "--scope", "repo", "--host", "host_a", "--gpus", "0", "--env", f"DATA_SECRET={secret_dir}"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            doc_env = subprocess.run(
-                [*cli, "--config", str(custom_cfg), "doctor", "--repo", str(repo), "--all", "--check-path", "env:DATA_SECRET/v1"],
-                env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(doc_env.returncode, 0)  # host_a is ready while host_b lacks DATA_SECRET
+            _run_json([*cfg_cli, "bind", "--repo", str(repo), "--scope", "repo", "--host", "host_a", "--gpus", "0", "--env", f"DATA_SECRET={secret_dir}"], env=env)
+
+            doc_env = subprocess.run([*cfg_cli, "doctor", "--repo", str(repo), "--all", "--check-path", "env:DATA_SECRET/v1"], env=env, capture_output=True, text=True)
+            self.assertEqual(doc_env.returncode, 0)
             self.assertNotIn(str(secret_dir), doc_env.stdout)
-            doc_env_json = json.loads(doc_env.stdout)
-            ha = next(h for h in doc_env_json["hosts"] if h["host"] == "host_a")
-            hb = next(h for h in doc_env_json["hosts"] if h["host"] == "host_b")
-            self.assertEqual(ha["status"], "ready")
-            self.assertEqual(hb["status"], "checks_failed")
-            self.assertTrue(ha["path_checks"][0]["ok"])
-            self.assertEqual(hb["path_checks"][0]["reason"], "env_unset:DATA_SECRET")
+            hosts_map = {h["host"]: h for h in json.loads(doc_env.stdout)["hosts"]}
+            self.assertEqual((hosts_map["host_a"]["status"], hosts_map["host_b"]["status"]), ("ready", "checks_failed"))
+            self.assertTrue(hosts_map["host_a"]["path_checks"][0]["ok"])
+            self.assertEqual(hosts_map["host_b"]["path_checks"][0]["reason"], "env_unset:DATA_SECRET")
 
-            doc_none_ready = subprocess.run(
-                [*cli, "--config", str(custom_cfg), "doctor", "--repo", str(repo), "--all", "--check-path", "env:TOTALLY_MISSING"],
-                env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(doc_none_ready.returncode, 2)  # zero ready hosts -> exit 2
+            doc_none = subprocess.run([*cfg_cli, "doctor", "--repo", str(repo), "--all", "--check-path", "env:TOTALLY_MISSING"], env=env, capture_output=True, text=True)
+            self.assertEqual(doc_none.returncode, 2)
 
-    def test_e2e_gpu_if_busy_fail_skips_sync_and_reports_blockers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = _gpu_e2e_fixture(Path(tmp))
-            cli, env, repo, custom_cfg = fx.cli, fx.env, fx.repo, fx.custom_cfg
-            root_a = fx.root_a
-            subprocess.run(
-                [*cli, "--config", str(custom_cfg), "sync", "--repo", str(repo), "--host", "host_a"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            gpu_live = json.loads(subprocess.run(
-                [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_a", "--gpus", "0", "--no-sync", "--wait", "0", "--", "sleep", "15"],
-                env=env, capture_output=True, text=True, check=True,
-            ).stdout)
+            gpu_live = _run_json([*cfg_cli, "exec", "--repo", str(repo), "--host", "host_a", "--gpus", "0", "--no-sync", "--wait", "0", "--", "sleep", "15"], env=env)
             live_rid = gpu_live["run_id"]
             try:
                 deadline = time.monotonic() + 5.0
                 st_live = {}
                 while time.monotonic() < deadline:
-                    st_live = json.loads(subprocess.run(
-                        [*cli, "--config", str(custom_cfg), "status", live_rid, "--host", "host_a"],
-                        env=env, capture_output=True, text=True, check=True,
-                    ).stdout)
+                    st_live = _run_json([*cfg_cli, "status", live_rid, "--host", "host_a"], env=env)
                     if st_live.get("status") == "running":
                         break
                     time.sleep(0.05)
                 self.assertEqual(st_live.get("status"), "running")
                 (repo / "app.txt").write_text("MUST_NOT_SYNC_WHEN_BUSY\n")
-                busy_ws_proc = subprocess.run(
-                    [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--host", "host_a", "--no-gpu", "--if-busy", "fail", "--", "true"],
-                    env=env, capture_output=True, text=True,
-                )
-                self.assertEqual(busy_ws_proc.returncode, 2)
-                busy_ws_out = json.loads(busy_ws_proc.stdout)
-                self.assertEqual(busy_ws_out["status"], "busy")
-                self.assertEqual(busy_ws_out["reason"], "workspace_active")
-                self.assertIn(live_rid, busy_ws_out.get("active_workdir_runs", []))
 
-                busy_proc = subprocess.run(
-                    [*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--workspace", "ws2", "--host", "host_a", "--gpus", "0", "--if-busy", "fail", "--", "true"],
-                    env=env, capture_output=True, text=True,
-                )
-                self.assertEqual(busy_proc.returncode, 2)
-                busy_out = json.loads(busy_proc.stdout)
-                self.assertEqual(busy_out["status"], "busy")
-                self.assertEqual(busy_out["reason"], "gpu_busy")
-                self.assertFalse(busy_out["submitted"])
-                self.assertIn(live_rid, busy_out.get("blocked_by_runs", []))
-                self.assertFalse((root_a / "projects" / "e2e-cons" / "workspaces" / "ws2").exists())
-                remote_app = root_a / "projects" / "e2e-cons" / "workspaces" / "default" / "app.txt"
-                self.assertEqual(remote_app.read_text(), "v1\n")
+                busy_ws = subprocess.run([*cfg_cli, "exec", "--repo", str(repo), "--host", "host_a", "--no-gpu", "--if-busy", "fail", "--", "true"], env=env, capture_output=True, text=True)
+                self.assertEqual(busy_ws.returncode, 2)
+                bws = json.loads(busy_ws.stdout)
+                self.assertEqual((bws["status"], bws["reason"]), ("busy", "workspace_active"))
+                self.assertIn(live_rid, bws.get("active_workdir_runs", []))
+
+                busy_gpu = subprocess.run([*cfg_cli, "exec", "--repo", str(repo), "--workspace", "ws2", "--host", "host_a", "--gpus", "0", "--if-busy", "fail", "--", "true"], env=env, capture_output=True, text=True)
+                self.assertEqual(busy_gpu.returncode, 2)
+                bg = json.loads(busy_gpu.stdout)
+                self.assertEqual((bg["status"], bg["reason"], bg["submitted"]), ("busy", "gpu_busy", False))
+                self.assertIn(live_rid, bg.get("blocked_by_runs", []))
+                self.assertFalse((root_a / "projects" / "e2e-demo" / "workspaces" / "ws2").exists())
+                self.assertEqual((root_a / "projects" / "e2e-demo" / "workspaces" / "default" / "app.txt").read_text(), "v1\n")
             finally:
-                subprocess.run(
-                    [*cli, "--config", str(custom_cfg), "cancel", live_rid, "--host", "host_a"],
-                    env=env, capture_output=True, text=True, check=True,
-                )
+                _run_json([*cfg_cli, "cancel", live_rid, "--host", "host_a"], env=env)
 
     def test_wheel_build_and_isolated_install(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fx = _gpu_e2e_fixture(Path(tmp))
+            fx = _e2e_fixture(Path(tmp), multi_host=True, with_gpu=True)
             t, env, custom_cfg = fx.t, fx.env, fx.custom_cfg
             pyproject_data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertEqual(pyproject_data["build-system"]["requires"], ["setuptools>=77"])
@@ -809,7 +454,6 @@ class CliAndE2ETests(unittest.TestCase):
                 for fname in ("pyproject.toml", "LICENSE", "README.md", "remote_run.py"):
                     shutil.copy2(ROOT / fname, pkg_src / fname)
                 shutil.copytree(ROOT / "remote_run_local", pkg_src / "remote_run_local", ignore=shutil.ignore_patterns("__pycache__"))
-
                 whl_dir = t / "wheelhouse"
                 whl_dir.mkdir()
                 whl_res = subprocess.run(
@@ -837,10 +481,8 @@ class CliAndE2ETests(unittest.TestCase):
                     shutil.copy2(ROOT / f"{mod}.py", site_dir / f"{mod}.py")
                 for pkg in pyproject_data["tool"]["setuptools"]["packages"]:
                     rel_pkg = Path(*pkg.split("."))
-                    shutil.copytree(
-                        ROOT / rel_pkg, site_dir / rel_pkg,
-                        ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True,
-                    )
+                    shutil.copytree(ROOT / rel_pkg, site_dir / rel_pkg, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+
             pkg_env = {**env, "PYTHONPATH": str(site_dir), "REMOTE_RUN_CONFIG": str(custom_cfg)}
             ver_installed = subprocess.run(
                 [sys.executable, "-B", "-c",

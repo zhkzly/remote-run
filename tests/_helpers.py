@@ -5,8 +5,29 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+CLI_PY = [sys.executable, "-B", str(ROOT / "remote_run.py")]
+
+NVIDIA_SMI_STUB = (
+    "#!/bin/sh\n"
+    "case \"$1\" in\n"
+    "  --query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu*)\n"
+    "    echo \"0, GPU-0, Fake RTX, 12288 MiB, 100 MiB, 11800 MiB, 0 %\" ;;\n"
+    "  *) echo \"0, GPU-0, Fake RTX, 12288 MiB\" ;;\n"
+    "esac\n"
+)
+
+
+def make_e2e_env(base: Path, fake_bin: Path, xdg: Path) -> dict[str, str]:
+    return {
+        **os.environ,
+        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "XDG_CONFIG_HOME": str(xdg),
+        "XDG_CACHE_HOME": str(base / "xdg_cache"),
+        "REMOTE_RUN_SSH_CONTROL": "0",
+    }
 
 
 def make_exec(path: Path, body: str = "#!/bin/sh\necho ok\n") -> Path:
@@ -169,23 +190,19 @@ def install_fake_ssh_tmux(fake_bin: Path, remote_cwd: Path, tmux_state: Path) ->
     tmux_state.mkdir(parents=True, exist_ok=True)
     make_exec(
         fake_bin / "ssh",
-        f"#!/usr/bin/env python3\n"
-        f"import os, subprocess, sys\n"
-        f"args = sys.argv[1:]\n"
-        f"i = 0\n"
-        f"while i < len(args):\n"
-        f"    a = args[i]\n"
-        f"    if a in ('-o', '-p', '-l', '-i'):\n"
-        f"        i += 2\n"
-        f"    elif a.startswith('-'):\n"
-        f"        i += 1\n"
-        f"    else:\n"
-        f"        break\n"
-        f"remote_cmd = ' '.join(args[i+1:])\n"
-        f"env = dict(os.environ)\n"
-        f"env.pop('PYTHONPATH', None)\n"
-        f"p = subprocess.run(['/bin/sh', '-c', remote_cmd], cwd={str(remote_cwd)!r}, env=env)\n"
-        f"sys.exit(p.returncode)\n",
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o|-p|-l|-i) shift 2 ;;\n"
+        "    -*) shift ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        "[ $# -gt 0 ] || exit 2\n"
+        "shift\n"
+        "unset PYTHONPATH\n"
+        f"cd {shlex.quote(str(remote_cwd))} || exit 1\n"
+        "exec /bin/sh -c \"$*\"\n",
     )
     make_exec(
         fake_bin / "tmux",
