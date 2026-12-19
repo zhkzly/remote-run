@@ -2,144 +2,119 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_run_local/worker/)
+[![Python 3.11+ Local / 3.8+ Remote](https://img.shields.io/badge/python-3.11%2B%20local%20%7C%203.8%2B%20remote-blue.svg)](https://www.python.org/downloads/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](pyproject.toml)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-orange.svg)](skills/remote-run/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-> **Edit locally with Claude Code, Codex, or Antigravity (`agy`). Execute transparently on any remote Linux host — language-universal, GPU-optional, zero remote installation.**
+> **Edit locally with Claude Code, Codex, or Antigravity (`agy`). Execute transparently on your remote Linux/WSL2 GPU box — zero remote installation, zero third-party dependencies.**
 
-Keep your editor, AI agents, Git history, and credentials on your laptop. Interact purely through the **Skill + CLI** surface (zero idle schema context cost), ship a single stdlib-only worker on demand over OpenSSH, sync an explicit verified manifest, and run any toolchain (Rust, Go, C++, Node/TS, Python, ...) cleanly on remote Linux/WSL2 hosts.
-
----
-
-## Architecture (5 Orthogonal Modules + Shared Core + Pure Skill + CLI Surface)
-
-- **CLI & Agent Skill Surface**: [remote_run.py](remote_run.py) CLI (every command supports structured JSON output, with `--stdin` and `--json` on `shell` plus `--follow`/`--until-done` streaming), paired with [SKILL.md](skills/remote-run/SKILL.md) and the typed [remote_run_local/service/](remote_run_local/service/) package (zero always-on prompt schema bloat).
-- **Shared Core ([remote_run_local/core.py](remote_run_local/core.py))**: Single stdlib-only shared primitives module used by every local service and the in-memory remote worker (validated path/JSON/receipt helpers, private atomic writes, locks, process identity, env parsing, streaming markers, and reply framing).
-- **1. Transport & Cache ([transport.py](remote_run_local/transport.py))**: OpenSSH ControlMaster mux (evicting stale sockets on transient errors; per-host `ssh_mux = "managed" | "config" | "off"`), `SSH_AUTH_SOCK` diagnostics, content-hashed worker cache (`<root>/cache/`, never written by read-only calls), workspace leases, and `ssh_run_stream` (bounded head+tail streaming; timeout enforces a hard local wall-clock deadline and kills only the local SSH client group — best-effort remote SIGHUP on channel close, detached/nohup remote processes may survive; use `remote-run exec --timeout` for enforced remote PGID cleanup).
-- **2. Space, Sync & Data ([transfer.py](remote_run_local/transfer.py))**: Strict 4-level remote isolation, single-manifest `sync` (`sync_manifest_sha256` snapshot hash) with ghost cleanup, controlled `push`, and atomic `pull` (`renameat2` / direct `$REMOTE_RUN_SHARED`). Cross-host data: use `pull` then `push`, or direct `rsync` / `remote-run shell` between hosts.
-- **3. Direct Shell Plane ([remote_run_local/shell/](remote_run_local/shell/))**: Host-scoped `remote-run shell` with zero remote files, zero worker/tmux/remote Python, persistent local session continuity (`<config_id>/<host>/<session>.json`, endpoint-pinned `ssh|port`), `--stdin` heredoc input, 64 KiB command cap, and capability-tiered probe/doctor. It normally uses one SSH call on the POSIX success path, with bounded extra probes only for `auto` bash→`/bin/sh` fallback or Windows detection. **Route host-level shell commands here; use `remote-run exec` for managed project workspaces, locks, artifacts, and synced code.**
-- **4. Worker Execution & Observability ([remote_run_local/worker/](remote_run_local/worker/))**: Pure `PATH` + literal `env` (`$REMOTE_RUN_WORKSPACE`, `$REMOTE_RUN_ARTIFACTS`, `$REMOTE_RUN_SHARED`), `tmux` detachment, `--timeout` PGID reclaim, `--if-busy fail|queue` + UUID-ordered `flock`, dynamic `oom_score_adj=500` on CPU jobs while a GPU lock is held, opt-in `--session`, and strictly read-only `doctor` (`--all`, `--check-cmd`, `--check-path`). The worker package is bundled dynamically in memory via a stdlib `MetaPathFinder` with deterministic `zlib` compression — ~70 KiB wire payload, zero remote install, zero generated build files in the repo.
-- **5. Config & Bindings ([config.py](remote_run_local/config.py))**: Strict `schema_version = 2` 3-layer separation (`hosts.toml`, optional `.remote-run.toml`, private per-host XDG `bindings/` with `host_endpoint` pinning); optional host keys `ssh_mux` and `shell` default to omitted `managed`/`auto`.
-
-### Remote 4-Level Hierarchy
-
-```text
-<host.root>/                                    # Level 1: state root (default ~/.local/share/remote-run-v2)
-├── projects/<project_id>/                      # Level 2: cross-project isolation
-│   ├── shared/<rel_dir>/                       #   cross-worktree shared dirs ($REMOTE_RUN_SHARED)
-│   └── workspaces/                             # Level 3: Git worktree isolation
-│       ├── default/                            #   main checkout
-│       └── wt-<hash>/ (or --workspace <id>)    #   isolated worktree / ad-hoc workspace
-├── runs/<run_id>/                              # Level 4: 0700 run receipt, logs, artifacts
-├── adhoc/                                      # Default dir for --no-project --no-sync runs
-├── cache/                                      # Content-hashed in-memory worker cache
-├── locks/                                      # Optional 0700 GPU flock directory
-└── sessions/                                   # Optional 0700 persistent shell sessions
-```
+Your laptop already has your editor, coding agents, Git credentials, and SSH keys — while your GPU workstation or Linux server sits across SSH. `remote-run` bridges the two with a **9-verb Dual-Mode CLI** (clean human tables & live streaming logs on TTY; universal `--json` / `REMOTE_RUN_FORMAT=json` for AI agents) and a **bundled Agent Skill** (zero idle MCP schema overhead).
 
 ---
 
-## Quickstart
+## Why `remote-run`?
 
-### Prerequisites
-- **Laptop**: Linux or macOS, Python 3.11+, `ssh`, `rsync` (Git for repo identity and ignore rules).
-- **Remote Linux/WSL2 host**: Python 3.11+, `bash`, `tmux`, `rsync`, working batch-mode SSH (`ssh -o BatchMode=yes <target> true`) for managed `remote-run exec`; a bare POSIX `/bin/sh` host is enough for `remote-run shell` (zero remote install). 2FA/HPC hosts: set `ssh_mux = "config"` and pre-establish your own ControlMaster. Windows hosts are read-only detected and refused with a Phase-2 message.
+| Capability | `remote-run` | Raw `ssh` + `rsync` | VS Code Remote-SSH | SkyPilot / Modal / Slurm |
+| --- | --- | --- | --- | --- |
+| Remote install required | **None** (ephemeral Py3.8+ worker in RAM) | None | Remote server (~300 MB) | Cloud daemon / cluster scheduler |
+| Local AI Agent & Git stay local | **Yes** (secrets never leave laptop) | Yes | Editor/extensions move remote | Varies |
+| Safe manifest sync + ghost cleanup | **Yes** (`sync_manifest_sha256`, active-run guard) | Manual (`--delete` hazards) | Live remote FS | Job-level upload |
+| Detached jobs, live logs & GPU `flock` | **Yes** (`tmux` + UUID-ordered locks + PGID timeout) | Manual | Manual | Yes (cloud/cluster) |
+| Zero-config Day-0 on `~/.ssh/config` | **Yes** (`--host <alias>`) | Yes | Yes | No |
+| Direct shell + interactive PTY + tunnel | **Yes** (`ssh` & loopback `tunnel`) | Separate commands | Built-in | Partial |
 
-### 1. Install or Link the CLI Launcher
+---
+
+## Install
+
+**Prerequisites**
+- **Laptop**: Linux or macOS, Python 3.11+, `ssh`, `rsync` (Git recommended).
+- **Remote Linux/WSL2 host**: Batch-mode SSH (`ssh -o BatchMode=yes <target> true`). Managed `run` uses Python 3.8+, `bash`, `tmux`, `rsync`; bare POSIX `/bin/sh` is enough for direct `remote-run ssh` commands.
 
 ```bash
-git clone <repository-url> ~/remote-run
-# Option A: symlink directly from checkout
+# Option A: uv tool / pipx (stdlib-only, bundles Agent Skill inside wheel)
+uv tool install git+https://github.com/zhkzly/remote-run.git
+
+# Option B: local checkout
+git clone https://github.com/zhkzly/remote-run.git ~/remote-run
 mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
-# Option B: PEP 621 / uv tool install (pyproject.toml included, zero deps)
-# uv tool install ~/remote-run
+
+# Explicitly connect the Agent Skill for Claude Code, Codex & Antigravity
+remote-run skill install
 ```
 
-### 2. Configure `~/.config/remote-run/hosts.toml` (Machines Only)
+*(Also ships [.claude-plugin/plugin.json](.claude-plugin/plugin.json) for Claude Code plugin discovery.)*
+
+---
+
+## Progressive Quickstart (Tier 0 → Tier 3)
+
+### Tier 0 — Day-0 Zero-Config (30 seconds, no config files written)
+
+Use any alias from `~/.ssh/config` (or `user@host`) immediately:
 
 ```bash
-remote-run host probe linux-builder --pretty
-remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
+# Run a direct shell command (zero remote files, zero worker)
+remote-run ssh my-gpu-box -- nvidia-smi
+
+# Sync current project & stream live output on a remote host
+remote-run run --host my-gpu-box -- pytest -q
+
+# Open a loopback-only TensorBoard / Jupyter tunnel (127.0.0.1 only)
+remote-run tunnel my-gpu-box 6006
 ```
 
-Minimal `hosts.toml` (see [examples/hosts.example.toml](examples/hosts.example.toml)):
-
-```toml
-schema_version = 2
-default_host = "builder"
-
-[hosts.builder]
-ssh = "linux-builder"
-# root = "~/.local/share/remote-run-v2"
-# note = "8 CPU, 32 GiB RAM, NVMe"
-# path = ["~/.local/bin", "~/.cargo/bin"]
-# ssh_mux = "managed"   # managed | config (honor ~/.ssh/config for 2FA/HPC) | off
-# shell = "auto"        # auto (bash -> /bin/sh fallback) | bash | sh
-
-# [hosts.gpu-workstation]
-# ssh = "workstation"
-# note = "2x RTX 4090 24GB, /data NVMe"
-# [hosts.gpu-workstation.gpu]
-# devices = [0, 1]
-```
-
-### 3. Bind a Project to One or More Isolated Hosts (Optional, Zero Repo Pollution)
+### Tier 1 — Save a Host Once (Enables GPU Locking & Fleet Health)
 
 ```bash
-# Repo-scoped binding: inherited automatically by ALL linked Git worktrees
-remote-run bind --scope repo --host builder \
-  --note "Prebuilt project toolchain & data root" \
-  --path /opt/envs/proj/bin \
-  --env DATASET_DIR=/srv/datasets/v2
+# Read-only probe, then save detected GPUs, disks, and tools into ~/.config/remote-run/hosts.toml
+remote-run host probe my-gpu-box
+remote-run host add my-gpu-box --probe --name gpu01 --default
 
-# Add a second host slot to the SAME repo (preserves default_host unless --default is passed)
-remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
-  --note "Project env at /srv/envs/proj, datasets at /srv/datasets/v2" \
-  --path /srv/envs/proj/bin \
-  --env DATASET_DIR=/srv/datasets/v2
-
-# Inspect merged config & read-only fleet health
-remote-run config --pretty
-remote-run doctor --all --check-path env:DATASET_DIR --pretty
+# Verify readiness across all configured hosts
+remote-run host doctor --all
 ```
 
-### 4. Connect the Agent Skill (Claude Code, Codex, or Antigravity `agy`)
+### Tier 2 — Bind a Project (Zero Repo Pollution)
 
 ```bash
-mkdir -p ~/.agents/skills ~/.claude/skills
-ln -sfn ~/remote-run/skills/remote-run ~/.agents/skills/remote-run
-ln -sfn ~/remote-run/skills/remote-run ~/.claude/skills/remote-run
+# Bind this repo (inherited by ALL Git worktrees) to gpu01 with GPU 0 and a remote venv
+remote-run bind gpu01 --gpus 0 --venv /opt/envs/myproj --env DATA_DIR=/data/v2
+
+# Run with live streaming logs, labels, detachment, shorthands, and atomic artifact pull
+remote-run run --label train-v1 --timeout 3600 -- python -u train.py
+remote-run ps                                # repo-scoped recent/active runs (--all for whole fleet)
+remote-run logs train-v1 -f                  # single-connection live log stream (or `logs last`)
+remote-run cancel last                       # graceful SIGTERM -> SIGKILL remote PGID cleanup
+remote-run pull train-v1                     # atomically pulls into ./<run_id>/
+remote-run ssh                               # interactive PTY directly inside the synced workspace
 ```
 
-### 5. Execute Any Language, Run Direct Shell Commands & Transfer Data
+### Tier 3 — Multi-Host Fleet, Shared Data & Agent Automation
 
 ```bash
-remote-run exec --follow -- cargo test
-remote-run exec --follow -- go test ./...
-remote-run exec --follow -- cmake --build build
-remote-run exec --host gpu-workstation --gpus 0,1 --if-busy fail --timeout 3600 -- python -u run.py
-remote-run exec --no-gpu -- pytest -q
-remote-run push ./bundle.tar.gz datasets/v1.tar.gz
-remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz
-remote-run pull <run_id> ./pulled-run --path build/summary.json
+# Stage gitignored datasets into cross-worktree $REMOTE_RUN_SHARED
+remote-run push ./dataset.tar.gz datasets/v2.tar.gz
+remote-run pull shared:datasets/v2.tar.gz ./local-copy
 
-# Direct host shell plane: no sync, no worker, no managed root writes
-remote-run shell --host builder "cd /var/log && grep -h error app.log | tail"
-remote-run shell --host builder --stdin <<'EOF'
-cd /var/log
-grep -h 'error' app.log | tail -n 20
-EOF
-remote-run shell --host builder --session ops --json "export MODE=debug; cd /srv && pwd"
-remote-run shell --host builder --cwd /tmp --timeout 30 "uname -a"
-remote-run session list --scope shell --host builder
-remote-run session reset ops --scope shell --host builder
+# Add a second host slot to the same repo & compare fleet resources before dispatching
+remote-run bind gpu02 --gpus 0,1 --venv /srv/envs/myproj
+remote-run host doctor --all --check-path env:DATA_DIR
+remote-run run --host gpu02 --if-busy fail -d -- python -u train.py
+
+# Machine-readable mode for AI coding agents (every command supports --json / REMOTE_RUN_FORMAT=json)
+remote-run host doctor --all --json
+remote-run run --host gpu01 --wait 15 --json -- pytest -q
+remote-run logs last --wait --json
 ```
 
-Cross-host data: use `pull` then `push`, or direct `rsync` / `remote-run shell` between hosts.
+---
 
-**Routing rule**: `remote-run shell` is for host-level, read-only-or-ad-hoc shell work (normally one SSH call on the POSIX success path, with bounded extra probes only for `auto` bash→`/bin/sh` fallback or Windows detection; zero remote files; optional local persistent `cwd`/`env`/`umask`). `remote-run exec` owns managed project workspaces, sync, GPU/workspace locks, artifacts, and durable runs; explicit `shell --cwd` under `<root>/{projects,runs,locks,sessions,cache}` is refused locally (including `~/` vs absolute aliases) and re-checked in the remote wrapper after resolving remote `$HOME`/physical paths as an advisory routing guard (not a sandbox). `remote-run shell` timeout is a hard local wall-clock deadline that kills only the local SSH client group (best-effort remote SIGHUP; detached/nohup remote processes may survive — use `remote-run exec --timeout` for enforced remote PGID cleanup).
+## Documentation
 
-See [docs/usage.md](docs/usage.md) for the complete CLI, schema, exit-code, and multi-host consistency reference, and [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) for the agent-led onboarding playbook.
+- [docs/usage.md](docs/usage.md) — Complete 9-verb CLI, Dual-Mode output, exit codes, 3-layer config, Direct Shell Plane, and multi-host consistency reference.
+- [docs/architecture.md](docs/architecture.md) — Module architecture and remote 4-level directory hierarchy.
+- [skills/remote-run/SKILL.md](skills/remote-run/SKILL.md) — Compact Agent Skill cheat sheet (plus [onboarding.md](skills/remote-run/references/onboarding.md) and [schema-and-setup.md](skills/remote-run/references/schema-and-setup.md)).
+- [examples/hosts.example.toml](examples/hosts.example.toml) & [examples/project.example.toml](examples/project.example.toml) — Annotated v2 config examples.

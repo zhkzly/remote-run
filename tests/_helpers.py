@@ -21,11 +21,15 @@ NVIDIA_SMI_STUB = (
 
 
 def make_e2e_env(base: Path, fake_bin: Path, xdg: Path) -> dict[str, str]:
+    fake_home = base / "home"
+    fake_home.mkdir(parents=True, exist_ok=True)
     return {
         **os.environ,
+        "HOME": str(fake_home),
         "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
         "XDG_CONFIG_HOME": str(xdg),
         "XDG_CACHE_HOME": str(base / "xdg_cache"),
+        "XDG_STATE_HOME": str(base / "xdg_state"),
         "REMOTE_RUN_SSH_CONTROL": "0",
     }
 

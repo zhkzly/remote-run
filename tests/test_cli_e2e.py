@@ -172,18 +172,25 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(bad_sh.returncode, 1)
             self.assertEqual(json.loads(bad_sh.stdout)["status"], "invalid_request")
 
-        # Skill budget, zero stale MCP tokens, and zero broken relative links across docs & skills.
+        # Skill budget (<= 5 KB), zero stale MCP/pre-S4 tokens, zero broken relative links, and valid Claude plugin manifest.
         skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
-        self.assertLessEqual(skill_md.stat().st_size, 8000)
+        self.assertLessEqual(skill_md.stat().st_size, 5000)
+        plugin_json = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual((plugin_json["name"], plugin_json["version"], plugin_json["license"]), ("remote-run", "2.0.0", "MIT"))
         stale_tokens = (
             "remote-run-mcp", "remote_run_mcp", "structuredContent", "isError", "mcp_servers",
             "remote_host_upsert", "remote_host_probe", "remote_doctor", "remote_exec",
             "remote_shell", "remote_hosts", "remote_bind", "remote_unbind", "remote_config",
             "remote_sync", "remote_push", "remote_status", "remote_cancel", "remote_pull",
             "remote_session", "remote_prune",
+            "<repository-url>", "--until-done", "--pretty", "--print-log", "host upsert",
+            "remote-run exec", "remote-run status", "remote-run init", "remote-run hosts",
+            "remote-run unbind", "remote-run config", "remote-run shell", "remote-run session",
+            "remote-run sync", "remote-run doctor", "remote-run prune",
         )
         doc_paths = [
             ROOT / "README.md", ROOT / "README.zh-CN.md", ROOT / "docs" / "usage.md",
+            ROOT / "docs" / "architecture.md",
             ROOT / "CONSTRAINTS.md", ROOT / "AGENTS.md", skill_md,
             ROOT / "skills" / "remote-run" / "references" / "onboarding.md",
             ROOT / "skills" / "remote-run" / "references" / "schema-and-setup.md",
@@ -192,7 +199,9 @@ class CliAndE2ETests(unittest.TestCase):
         for path in doc_paths:
             text = path.read_text(encoding="utf-8")
             for token in stale_tokens:
-                self.assertNotIn(token, text, f"stale MCP token {token!r} in {path}")
+                if path.name in ("CONSTRAINTS.md", "AGENTS.md") and token in ("--pretty", "--until-done", "remote-run exec"):
+                    continue
+                self.assertNotIn(token, text, f"stale token {token!r} in {path}")
             for raw_target in link_re.findall(text):
                 if raw_target.startswith(("http://", "https://", "#")):
                     continue
@@ -521,6 +530,7 @@ class CliAndE2ETests(unittest.TestCase):
                 for fname in ("pyproject.toml", "LICENSE", "README.md", "remote_run.py"):
                     shutil.copy2(ROOT / fname, pkg_src / fname)
                 shutil.copytree(ROOT / "remote_run_local", pkg_src / "remote_run_local", ignore=shutil.ignore_patterns("__pycache__"))
+                shutil.copytree(ROOT / "skills", pkg_src / "skills")
                 whl_dir = t / "wheelhouse"
                 whl_dir.mkdir()
                 whl_res = subprocess.run(
@@ -534,6 +544,9 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIn("remote_run_local/render.py", names)
                     self.assertIn("remote_run_local/worker/control.py", names)
                     self.assertIn("remote_run_local/worker/workspace.py", names)
+                    self.assertIn("remote_run_local/_bundled_skill/SKILL.md", names)
+                    self.assertIn("remote_run_local/_bundled_skill/references/onboarding.md", names)
+                    self.assertIn("remote_run_local/_bundled_skill/references/schema-and-setup.md", names)
                     self.assertNotIn("remote_worker.py", names)
                     self.assertNotIn("remote_run_mcp.py", names)
                     ep_name = next((n for n in names if n.endswith(".dist-info/entry_points.txt")), "")
@@ -547,9 +560,11 @@ class CliAndE2ETests(unittest.TestCase):
                 site_dir.mkdir()
                 for mod in pyproject_data["tool"]["setuptools"]["py-modules"]:
                     shutil.copy2(ROOT / f"{mod}.py", site_dir / f"{mod}.py")
+                pkg_dirs = pyproject_data["tool"]["setuptools"].get("package-dir", {})
                 for pkg in pyproject_data["tool"]["setuptools"]["packages"]:
-                    rel_pkg = Path(*pkg.split("."))
-                    shutil.copytree(ROOT / rel_pkg, site_dir / rel_pkg, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+                    src_rel = Path(pkg_dirs[pkg]) if pkg in pkg_dirs else Path(*pkg.split("."))
+                    dst_rel = Path(*pkg.split("."))
+                    shutil.copytree(ROOT / src_rel, site_dir / dst_rel, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
 
             pkg_env = {**env, "PYTHONPATH": str(site_dir), "REMOTE_RUN_CONFIG": str(custom_cfg)}
             ver_installed = subprocess.run(
@@ -565,6 +580,38 @@ class CliAndE2ETests(unittest.TestCase):
                 cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(json.loads(hosts_installed.stdout)["default_host"], "host_a")
+
+            # Verify bundled skill path & explicit `skill install` work cleanly from isolated wheel site_dir.
+            sk_path = subprocess.run(
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','skill','path','--json']; remote_run.main()"],
+                cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
+            )
+            sk_obj = json.loads(sk_path.stdout)
+            self.assertEqual((sk_obj["origin"], "SKILL.md" in sk_obj["files"]), ("bundled", True))
+            dry_dest = t / "skill_dry_target"
+            sk_dry = subprocess.run(
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','skill','install','--dir',sys.argv[1],'--dry-run','--json']; remote_run.main()", str(dry_dest)],
+                cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual((json.loads(sk_dry.stdout)["status"], dry_dest.exists()), ("dry_run", False))
+            inst_dest = t / "skill_installed_custom"
+            sk_inst = subprocess.run(
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','skill','install','--dir',sys.argv[1],'--json']; remote_run.main()", str(inst_dest)],
+                cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
+            )
+            sk_inst_obj = json.loads(sk_inst.stdout)
+            self.assertEqual((sk_inst_obj["status"], sk_inst_obj["mode"]), ("installed", "copy"))
+            self.assertTrue((inst_dest / "SKILL.md").is_file())
+            self.assertTrue((inst_dest / "references" / "onboarding.md").is_file())
+            # Refuses overwriting unrelated non-empty directory without --force.
+            unrelated = t / "unrelated_dir"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("important\n")
+            sk_ref = subprocess.run(
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','skill','install','--dir',sys.argv[1],'--json']; remote_run.main()", str(unrelated)],
+                cwd=t, env=pkg_env, capture_output=True, text=True,
+            )
+            self.assertEqual((sk_ref.returncode, json.loads(sk_ref.stdout)["status"], (unrelated / "keep.txt").is_file()), (1, "invalid_request", True))
 
     def test_s4_human_render_ambiguous_prefix_run_stdin_and_home_adhoc_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -613,10 +660,23 @@ class CliAndE2ETests(unittest.TestCase):
                 (["logs", "stdin-job", "--repo", str(repo)], "STDIN_RUN_OK"),
                 (["tunnel", "--repo", str(repo), "--dry-run", "6006"], "http://127.0.0.1:6006"),
                 (["ssh", "--repo", str(repo), "--dry-run"], "SSH dry-run"),
+                (["skill", "path"], "SKILL.md"),
+                (["skill", "install", "--dry-run"], "Skill install dry-run"),
             ):
                 p = subprocess.run([*cli, *argv], env=h_env, capture_output=True, text=True, check=True)
                 self.assertIn(expected, p.stdout, (argv, p.stdout, p.stderr))
                 self.assertNotIn("\033[", p.stdout)
+
+            # Checkout-mode `skill install` symlinks into isolated HOME, supports idempotent reinstall, and `--copy` materializes files.
+            sk_link = _run_json([*cli, "skill", "install", "--target", "agents"], env=h_env)
+            agents_link = home_dir / ".agents" / "skills" / "remote-run"
+            self.assertEqual((sk_link["status"], sk_link["mode"], agents_link.is_symlink()), ("installed", "symlink", True))
+            self.assertTrue((agents_link / "SKILL.md").is_file())
+            sk_reinstall = _run_json([*cli, "skill", "install", "--target", "agents"], env=h_env)
+            self.assertEqual((sk_reinstall["status"], sk_reinstall["mode"], agents_link.is_symlink()), ("installed", "symlink", True))
+            sk_copy = _run_json([*cli, "skill", "install", "--target", "claude", "--copy"], env=h_env)
+            claude_dir = home_dir / ".claude" / "skills" / "remote-run"
+            self.assertEqual((sk_copy["status"], sk_copy["mode"], claude_dir.is_symlink(), (claude_dir / "SKILL.md").is_file()), ("installed", "copy", False, True))
 
             # pull last defaults destination to ./<run_id> when destination is omitted!
             pull_cwd = t / "pull_default_cwd"

@@ -428,6 +428,19 @@ def _render_tunnel(out: dict, *, color: bool) -> str:
     return "\n".join(lines)
 
 
+def _render_skill_path(out: dict, *, color: bool) -> str:
+    files = ", ".join(out.get("files") or [])
+    return f"{_c('Skill', '1', color=color)} ({out.get('origin', '')}): {out.get('source', '')}\n  files: {files}"
+
+
+def _render_skill_install(out: dict, *, color: bool) -> str:
+    tag = "Skill install dry-run" if out.get("status") == "dry_run" else "Installed skill"
+    lines = [f"{_c(tag, '32;1', color=color)} ({out.get('mode', '')}, from {out.get('origin', '')}):"]
+    for row in out.get("targets") or []:
+        lines.append(f"  [{row.get('target', '')}] {row.get('path', '')}")
+    return "\n".join(lines)
+
+
 def _emit_log_payload(out: dict, *, color: bool) -> None:
     log_obj = out.get("log")
     if isinstance(log_obj, dict):
@@ -501,6 +514,12 @@ def render_human(action: str, out: dict, *, streamed: bool = False) -> None:
         return
     if action == "tunnel":
         print(_render_tunnel(out, color=color))
+        return
+    if action == "skill_path":
+        print(_render_skill_path(out, color=color))
+        return
+    if action == "skill_install":
+        print(_render_skill_install(out, color=color))
         return
     if action == "ssh_interactive":
         print(f"SSH dry-run -> {out.get('host', '')} ({out.get('workdir') or '$HOME'}): {' '.join(out.get('argv') or [])}")

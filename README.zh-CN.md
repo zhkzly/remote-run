@@ -2,145 +2,119 @@
 
 [English](README.md) | **简体中文**
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](remote_run_local/worker/)
+[![Python 3.11+ 本机 / 3.8+ 远端](https://img.shields.io/badge/python-3.11%2B%20local%20%7C%203.8%2B%20remote-blue.svg)](https://www.python.org/downloads/)
+[![零第三方依赖](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](pyproject.toml)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-orange.svg)](skills/remote-run/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-> **本机编写代码与 AI 协作（Claude Code / Codex / Antigravity `agy`），远端任意 Linux 主机透明执行 —— 不限语言、GPU 可选、远端零安装。**
+> **在本机用 Claude Code / Codex / Antigravity（`agy`）写代码，透明卸载到远端 Linux / WSL2 GPU 主机执行 —— 远端零安装、零第三方依赖。**
 
-把编辑器、AI Agent、Git 历史与凭据全部留在本机；通过纯 **Skill + CLI** 交互（零常驻上下文 Schema 成本），经 OpenSSH 按需投递唯一一份纯标准库 worker，基于单一校验清单增量同步，在远端以清晰可控的 `PATH` + `env` 运行 Rust / Go / C++ / Node / Python 等任意工具链。
-
----
-
-## 核心架构（5 个正交模块 + 共享核心 + 纯 Skill + CLI 交互层）
-
-- **CLI 与 Skill 交互层**：[remote_run.py](remote_run.py) CLI（全部子命令均支持结构化 JSON 输出：`shell` 默认原始字节流，传 `--json` 输出 JSON 信封；`shell` 支持 `--stdin`，`exec`/`status` 支持 `--follow`/`--until-done` 流式跟踪），配合 [SKILL.md](skills/remote-run/SKILL.md) 与类型化 [remote_run_local/service/](remote_run_local/service/)（维护本机只读线索索引 `run-index.jsonl`；零常驻工具表开销）。
-- **共享核心（[remote_run_local/core.py](remote_run_local/core.py)）**：唯一纯标准库共享原语模块，供全部本机服务与内存化远端 worker 复用（路径/JSON/回执校验、私有原子写入、锁、进程身份、环境解析、流式标记与回复分帧）。
-- **1. 连接与通道（[transport.py](remote_run_local/transport.py)）**：OpenSSH ControlMaster 复用（瞬断自动驱逐半开套接字；每主机 `ssh_mux = "managed" | "config" | "off"`）、`SSH_AUTH_SOCK` 诊断、已初始化主机按内容哈希缓存唯一 worker（`<root>/cache/`，只读命令永不写盘）、工作区租约（workspace leases）以及 `ssh_run_stream`（有界 head+tail 流式输出；超时强制本地墙钟截止并仅终止本机 SSH 客户端进程组 — 通道关闭仅尽力发送远端 SIGHUP，脱离终端/nohup 的远端进程可能存活；需要强制远端 PGID 清理时使用 `remote-run exec --timeout`）。
-- **2. 空间、同步与数据（[transfer.py](remote_run_local/transfer.py)）**：远端 4 级隔离（`workspaces/<ws>`、`shared/`、`runs/<id>`、`adhoc/`）、无语言黑名单单一清单同步（记录 `sync_manifest_sha256` 快照指纹）、幽灵文件归属清理、受控 `push` 以及原子 `pull`（支持直拉 `$REMOTE_RUN_SHARED`）。跨机数据：先 `pull` 再 `push`，或在主机间直接使用 `rsync` / `remote-run shell`。
-- **3. 直连 Shell 平面（[remote_run_local/shell/](remote_run_local/shell/)）**：`remote-run shell` 零远端文件、零 worker/tmux/远端 Python；正常 POSIX 成功路径仅 1 次 SSH（仅 `auto` bash→`/bin/sh` 回退或 Windows 探测时有界的额外探测）；本机持久会话连续性（`<config_id>/<host>/<session>.json`，端点固定 `ssh|port`）、`--stdin` heredoc 免引号注入、64 KiB 命令上限与分级能力探测/诊断。**主机级临时 Shell 命令走这里；托管项目工作区、同步、锁、artifacts 与持久运行仍走 `remote-run exec`。**
-- **4. Worker 执行与观测（[remote_run_local/worker/](remote_run_local/worker/)）**：纯 `PATH` + 字面量 `env`（注入 `$REMOTE_RUN_WORKSPACE` / `$REMOTE_RUN_ARTIFACTS` / `$REMOTE_RUN_SHARED`）、`tmux` 保活、`--timeout` 进程组超时回收、`--if-busy fail|queue` 非阻塞抢锁、UUID 排序防死锁 `flock`（当 GPU 机确实存在活跃 GPU 锁时，无 GPU 子进程自动抬高 Linux `oom_score_adj=500`）、持久 `--session` 与只读 `doctor`（`--all`、`--check-cmd`、`--check-path`）。worker 包在内存中通过标准库 `MetaPathFinder` 与确定性 `zlib` 压缩动态组装 — 线缆负载约 70 KiB，远端零安装、仓库内零生成构建文件。
-- **5. 配置与隔离绑定（[config.py](remote_run_local/config.py)）**：严格 `schema_version = 2` 三层所有权分离：
-  - **Layer 1 `hosts.toml`**：只描述机器（`ssh`、`root`、`note` 硬件画像、机器级 `path`/`env`、可选 `[gpu]`）。
-  - **Layer 2 `.remote-run.toml`**（可提交）：团队通用策略（`project`、工作区相对 `path`、`[workspace].shared`、`[sync]`/`[pull]`）。
-  - **Layer 3 XDG `bindings/`**（本机私有、按主机分槽）：`--scope repo` 由同仓库全部 Git worktree 自动继承；`--scope checkout` 仅覆盖当前 worktree。统一优先级：**CLI 显式参数（`--host`/`--path`/`--env`/`--gpus` 等） > checkout 绑定 > repo 绑定 > project > host > SSH 基准**。
-
-### 远端 4 级目录树
-
-```text
-<host.root>/                                    # Level 1: 状态根目录（默认 ~/.local/share/remote-run-v2）
-├── projects/<project_id>/                      # Level 2: 跨项目严格隔离
-│   ├── shared/<rel_dir>/                       #   跨 worktree 共享目录（$REMOTE_RUN_SHARED）
-│   └── workspaces/                             # Level 3: Git worktree 隔离
-│       ├── default/                            #   默认工作区
-│       └── wt-<hash>/（或 --workspace <id>）   #   独立 worktree 工作区
-├── runs/<run_id>/                              # Level 4: 0700 运行回执、日志与 artifacts
-├── adhoc/                                      # --no-project --no-sync 临时执行目录
-├── cache/                                      # 已初始化主机的 worker 内存包内容哈希缓存
-├── locks/                                      # 可选 0700 GPU flock 锁目录
-└── sessions/                                   # 可选 0700 持久 shell 会话
-```
+你的笔记本已经拥有编辑器、AI Coding Agent、Git 历史和 SSH 凭据，而算力在远端 Linux/WSL2 GPU 机器上。`remote-run` 通过 **9 动词双模 CLI**（终端默认输出紧凑人类表格、状态卡与单连接实时日志流；全命令支持 `--json` / `REMOTE_RUN_FORMAT=json` 供 Agent 确定性调用）和**内置 Agent Skill**（零常驻 MCP Schema 上下文开销）把两端安全连接起来。
 
 ---
 
-## 快速开始
+## 为什么选择 `remote-run`？
 
-### 前置依赖
-- **本机**：Linux 或 macOS，Python 3.11+，`ssh`、`rsync`（Git 仓库可选）。
-- **远端 Linux/WSL2**：托管 `remote-run exec` 需要 Python 3.11+、`bash`、`tmux`、`rsync` 与免交互批处理 SSH（`ssh -o BatchMode=yes <target> true`）；`remote-run shell` 只需 POSIX `/bin/sh`（远端零安装）。2FA/HPC 主机请设 `ssh_mux = "config"` 并预先建立自己的 ControlMaster。Windows 主机仅做只读探测并以 Phase-2 提示拒绝。
+| 能力 | `remote-run` | 手写 `ssh` + `rsync` | VS Code Remote-SSH | SkyPilot / Modal / Slurm |
+| --- | --- | --- | --- | --- |
+| 远端是否需预装 | **零安装**（内存动态投递 Py3.8+ worker） | 零安装 | 远端 Server（~300 MB） | 云端守护 / 集群调度器 |
+| 本机 Agent 与凭据留本地 | **是**（密钥不离本机） | 是 | 编辑器与插件迁往远端 | 视平台而定 |
+| 安全清单同步 + 幽灵文件清理 | **是**（`sync_manifest_sha256`、活跃作业保护） | 手工易误删 | 远端实时 FS | 任务级打包上传 |
+| 断线保活、实时日志与 GPU 锁 | **是**（`tmux` + UUID 排序 `flock` + 进程组超时） | 手工拼装 | 手工管理 | 支持（云/集群） |
+| 零配置直连 `~/.ssh/config` | **是**（Day-0 `--host <alias>`） | 是 | 是 | 否 |
+| 直连 Shell + 交互 PTY + 隧道 | **是**（`ssh` 与仅回环 `tunnel`） | 需分开操作 | 内置 | 部分支持 |
 
-### 1. 安装或链接 CLI
+---
+
+## 安装
+
+**前置依赖**
+- **本机**：Linux 或 macOS，Python 3.11+，`ssh`、`rsync`（建议配合 Git）。
+- **远端 Linux / WSL2 主机**：可用免交互 SSH（`ssh -o BatchMode=yes <target> true`）。托管 `run` 需要 Python 3.8+、`bash`、`tmux`、`rsync`；仅跑直连 `remote-run ssh` 命令只需 POSIX `/bin/sh`。
 
 ```bash
-git clone <repository-url> ~/remote-run
-# 方式 A：直接从仓库软链
+# 方式 A：uv tool / pipx 安装（纯标准库，wheel 内置 Agent Skill）
+uv tool install git+https://github.com/zhkzly/remote-run.git
+
+# 方式 B：从本地仓库链接
+git clone https://github.com/zhkzly/remote-run.git ~/remote-run
 mkdir -p ~/.local/bin
 ln -sf ~/remote-run/bin/remote-run ~/.local/bin/remote-run
-# 方式 B：通过 pyproject.toml 安装（零第三方依赖）
-# uv tool install ~/remote-run
+
+# 显式安装 Agent Skill 到 Claude Code / Codex / Antigravity
+remote-run skill install
 ```
 
-### 2. 配置 `~/.config/remote-run/hosts.toml`（仅机器信息）
+*（仓库根目录同时提供 [.claude-plugin/plugin.json](.claude-plugin/plugin.json)，可直接被 Claude Code 插件机制识别。）*
+
+---
+
+## 渐进式上手（Tier 0 → Tier 3）
+
+### Tier 0 — Day-0 零配置（30 秒直跑，不写任何配置文件）
+
+直接复用 `~/.ssh/config` 中的别名或 `user@host`：
 
 ```bash
-remote-run host probe linux-builder --pretty
-remote-run host upsert builder --ssh linux-builder --note "CPU-only Linux builder" --default
+# 直连执行主机命令（零远端文件、不启动 worker）
+remote-run ssh my-gpu-box -- nvidia-smi
+
+# 同步当前项目并实时流式查看远端执行输出
+remote-run run --host my-gpu-box -- pytest -q
+
+# 打开仅回环（127.0.0.1）TensorBoard / Jupyter 端口转发
+remote-run tunnel my-gpu-box 6006
 ```
 
-最小 `hosts.toml` 示例（完整配置见 [examples/hosts.example.toml](examples/hosts.example.toml)）：
-
-```toml
-schema_version = 2
-default_host = "builder"
-
-[hosts.builder]
-ssh = "linux-builder"
-# root = "~/.local/share/remote-run-v2"
-# note = "8 CPU, 32 GiB RAM, NVMe"
-# path = ["~/.local/bin", "~/.cargo/bin"]
-# ssh_mux = "managed"   # managed | config（遵循 ~/.ssh/config，适合 2FA/HPC） | off
-# shell = "auto"        # auto（bash -> /bin/sh 回退） | bash | sh
-
-# [hosts.gpu-workstation]
-# ssh = "workstation"
-# note = "2x RTX 4090 24GB, /data NVMe"
-# [hosts.gpu-workstation.gpu]
-# devices = [0, 1]
-```
-
-### 3. 可选：为仓库绑定一台或多台隔离主机（零仓库污染）
+### Tier 1 — 保存一台常用主机（开启 GPU 锁与多机健康检查）
 
 ```bash
-remote-run bind --scope repo --host builder \
-  --note "Prebuilt project toolchain & data root" \
-  --path /opt/envs/proj/bin \
-  --env DATASET_DIR=/srv/datasets/v2
+# 只读探测并自动写入检测到的 GPU、磁盘与工具链到 ~/.config/remote-run/hosts.toml
+remote-run host probe my-gpu-box
+remote-run host add my-gpu-box --probe --name gpu01 --default
 
-# 为同一仓库再挂第二台主机槽位（保留原 default_host，除非显式传 --default）
-remote-run bind --scope repo --host gpu-workstation --gpus 0,1 \
-  --note "Project env at /srv/envs/proj, datasets at /srv/datasets/v2" \
-  --path /srv/envs/proj/bin \
-  --env DATASET_DIR=/srv/datasets/v2
-
-remote-run config --pretty
-remote-run doctor --all --check-path env:DATASET_DIR --pretty
+# 并发查看全部已配置主机的实时资源与健康度
+remote-run host doctor --all
 ```
 
-### 4. 安装 Agent Skill（Claude Code / Codex / Antigravity `agy`）
+### Tier 2 — 绑定项目环境（零仓库污染）
 
 ```bash
-mkdir -p ~/.agents/skills ~/.claude/skills
-ln -sfn ~/remote-run/skills/remote-run ~/.agents/skills/remote-run
-ln -sfn ~/remote-run/skills/remote-run ~/.claude/skills/remote-run
+# 为当前仓库（自动覆盖所有 Git worktree）绑定主机、GPU 与远端 venv
+remote-run bind gpu01 --gpus 0 --venv /opt/envs/myproj --env DATA_DIR=/data/v2
+
+# 实时运行、打标签、查看列表、流式日志、取消与原子拉取产物
+remote-run run --label train-v1 --timeout 3600 -- python -u train.py
+remote-run ps                                # 默认只看当前仓库作业（--all 查看全集群）
+remote-run logs train-v1 -f                  # 单连接实时日志流（也支持 `logs last`）
+remote-run cancel last                       # SIGTERM -> SIGKILL 远端进程组清理
+remote-run pull train-v1                     # 原子拉取产物到 ./<run_id>/
+remote-run ssh                               # 交互式 PTY 直达远端已同步工作区
 ```
 
-### 5. 跨语言执行、数据同步与直连 Shell
+### Tier 3 — 多机协作、共享数据与 AI Agent 自动化
 
 ```bash
-remote-run exec --follow -- cargo test
-remote-run exec --follow -- go test ./...
-remote-run exec --follow -- cmake --build build
-remote-run exec --host gpu-workstation --gpus 0,1 --if-busy fail --timeout 3600 -- python -u run.py
-remote-run exec --no-gpu -- pytest -q
-remote-run push ./bundle.tar.gz datasets/v1.tar.gz
-remote-run pull ./shared-out --repo . --shared-path datasets/v1.tar.gz
-remote-run pull <run_id> ./pulled-run --path build/summary.json
+# 上传被 gitignore 的数据集到跨 worktree 共享目录 $REMOTE_RUN_SHARED
+remote-run push ./dataset.tar.gz datasets/v2.tar.gz
+remote-run pull shared:datasets/v2.tar.gz ./local-copy
 
-# 直连 Shell 平面：不同步、不启动 worker、不写托管 root
-remote-run shell --host builder "cd /var/log && grep -h error app.log | tail"
-remote-run shell --host builder --stdin <<'EOF'
-cd /var/log
-grep -h 'error' app.log | tail -n 20
-EOF
-remote-run shell --host builder --session ops --json "export MODE=debug; cd /srv && pwd"
-remote-run shell --host builder --cwd /tmp --timeout 30 "uname -a"
-remote-run session list --scope shell --host builder
-remote-run session reset ops --scope shell --host builder
+# 为同一仓库挂第二台主机并并发比对可用资源
+remote-run bind gpu02 --gpus 0,1 --venv /srv/envs/myproj
+remote-run host doctor --all --check-path env:DATA_DIR
+remote-run run --host gpu02 --if-busy fail -d -- python -u train.py
+
+# AI Coding Agent 专用结构化 JSON 模式（全命令支持 --json / REMOTE_RUN_FORMAT=json）
+remote-run host doctor --all --json
+remote-run run --host gpu01 --wait 15 --json -- pytest -q
+remote-run logs last --wait --json
 ```
 
-跨机数据：先 `pull` 再 `push`，或在主机间直接使用 `rsync` / `remote-run shell`。
+---
 
-**路由规则**：`remote-run shell` 用于主机级只读或临时 Shell 操作（正常 POSIX 成功路径 1 次 SSH，仅 `auto` bash→`/bin/sh` 回退或 Windows 探测时有界额外探测；零远端文件；可选本机持久化 `cwd`/`env`/`umask`）；`remote-run exec` 负责托管项目工作区、同步、GPU/工作区锁、artifacts 与持久运行。显式 `shell --cwd` 指向 `<root>/{projects,runs,locks,sessions,cache}` 会在本地（含 `~/` 与绝对路径别名）被拒绝，并在远端 wrapper 解析 `$HOME`/物理路径后再次校验，作为路由提示而非沙箱。`remote-run shell` 超时是硬性本机墙钟截止，仅终止本机 SSH 客户端进程组（尽力发送远端 SIGHUP；脱离终端/nohup 的远端进程可能存活，需要强制远端 PGID 清理时使用 `remote-run exec --timeout`）。
+## 文档索引
 
-完整 CLI / Schema / 终态与多机一致性规范见 [docs/usage.md](docs/usage.md)，Agent 引导流程见 [skills/remote-run/references/onboarding.md](skills/remote-run/references/onboarding.md) 与 [skills/remote-run/references/schema-and-setup.md](skills/remote-run/references/schema-and-setup.md)。
+- [docs/usage.md](docs/usage.md) — 完整 9 动词 CLI、双模输出、退出码、三层配置、直连 Shell 平面与多机一致性规范。
+- [docs/architecture.md](docs/architecture.md) — 核心模块架构与远端 4 级隔离目录树。
+- [skills/remote-run/SKILL.md](skills/remote-run/SKILL.md) — 紧凑 Agent Skill 速查表（附 [onboarding.md](skills/remote-run/references/onboarding.md) 与 [schema-and-setup.md](skills/remote-run/references/schema-and-setup.md)）。
+- [examples/hosts.example.toml](examples/hosts.example.toml) 与 [examples/project.example.toml](examples/project.example.toml) — 带注释的 v2 配置示例。

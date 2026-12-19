@@ -38,6 +38,11 @@ from remote_run_local.service.run_ops import (
     op_tunnel,
     parse_tunnel_spec,
 )
+from remote_run_local.service.skill_ops import (
+    locate_skill_source,
+    op_skill_install,
+    op_skill_path,
+)
 from remote_run_local.service.state import (
     _annotate_active_run_details,
     _doctor_fallback_eligible,
@@ -55,6 +60,7 @@ from remote_run_local.shell.probe import probe_host_capabilities, shell_doctor_h
 __all__ = [
     "continuation",
     "follow_run",
+    "locate_skill_source",
     "op_bind",
     "op_bind_inspect",
     "op_bind_rm",
@@ -72,6 +78,8 @@ __all__ = [
     "op_push",
     "op_run",
     "op_shell",
+    "op_skill_install",
+    "op_skill_path",
     "op_ssh_interactive",
     "op_ssh_sessions",
     "op_sync",

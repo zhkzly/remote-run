@@ -1,6 +1,6 @@
 # <repo>/.remote-run.toml  (v2 — Committable, machine-agnostic project policy)
 # Keep personal host names, remote absolute paths, and GPU picks out of this file;
-# bind those privately on your laptop with `remote-run bind --scope repo ...`.
+# bind those privately on your laptop with `remote-run bind <host> ...`.
 
 schema_version = 2
 project = "polyglot-demo"                     # Stable remote project ID across folder renames

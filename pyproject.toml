@@ -5,16 +5,32 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "remote-run"
 version = "2.0.0"
-description = "Language-universal, zero-remote-install SSH compute offload, safe sync, and GPU resource fabric for local coding agents."
+description = "Zero-remote-install SSH GPU/CPU compute offload, safe manifest sync, direct host shells, and loopback tunneling for local coding agents."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/zhkzly/remote-run"
+Repository = "https://github.com/zhkzly/remote-run"
+
 [project.scripts]
 remote-run = "remote_run:main"
 
 [tool.setuptools]
 py-modules = ["remote_run"]
-packages = ["remote_run_local", "remote_run_local.worker", "remote_run_local.shell", "remote_run_local.service"]
+packages = [
+  "remote_run_local",
+  "remote_run_local.worker",
+  "remote_run_local.shell",
+  "remote_run_local.service",
+  "remote_run_local._bundled_skill",
+]
+
+[tool.setuptools.package-dir]
+"remote_run_local._bundled_skill" = "skills/remote-run"
+
+[tool.setuptools.package-data]
+"remote_run_local._bundled_skill" = ["SKILL.md", "references/*.md"]

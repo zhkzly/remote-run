@@ -149,7 +149,7 @@ _VALUE_OPTS = frozenset({
     "--exclude", "--grace-sec", "--session", "--reset-session", "--cwd",
     "--max-output-bytes", "--target", "--max-file-mib", "--artifact", "--shared-path",
     "--port", "--root", "--ssh-mux", "--shell", "--name", "--ssh", "--locks-dir",
-    "--note", "--check-cmd", "--check-path", "--days", "--scope", "--venv",
+    "--note", "--check-cmd", "--check-path", "--days", "--scope", "--venv", "--dir",
 })
 _REMAINDER_VERBS = frozenset({"run", "ssh"})
 
@@ -376,6 +376,16 @@ def _build_host_bind_parsers(sub, common_no_host: argparse.ArgumentParser, commo
     bind_p.add_argument("--rm", action="store_true", help="Remove private repo/checkout binding (or one host slot)")
     bind_p.add_argument("--no-project", action="store_true", help="Inspect host-only config without project context")
     bind_p.add_argument("--max-untracked-mib", type=int, default=None, help="Preview untracked upload budget override (inspect mode)")
+
+    sk_p = sub.add_parser("skill", parents=[common_no_host], help="Locate or explicitly install the bundled Agent Skill")
+    sk_sub = sk_p.add_subparsers(dest="skill_action")
+    sk_sub.add_parser("path", parents=[common_no_host], help="Show bundled Agent Skill path and files (read-only)")
+    ski_p = sk_sub.add_parser("install", parents=[common_no_host], help="Install Agent Skill into ~/.agents/skills and/or ~/.claude/skills")
+    ski_p.add_argument("--target", choices=("all", "agents", "claude"), default="all", help="Install target(s): all (default), agents, or claude")
+    ski_p.add_argument("--dir", dest="dest_dir", type=Path, default=None, help="Install directly to a custom directory instead of --target")
+    ski_p.add_argument("--copy", action="store_true", help="Copy files instead of symlinking when running from a checkout")
+    ski_p.add_argument("--dry-run", action="store_true", help="Preview install targets without writing")
+    ski_p.add_argument("--force", action="store_true", help="Allow replacing an existing non-skill path at destination")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -875,6 +885,24 @@ def cli(argv: list[str] | None = None) -> tuple[str, dict, bool, bool]:
     if act == "host":
         rkind, out = _dispatch_host(args, config_path=config_path, cli_host=cli_host, cli_repo=cli_repo)
         return rkind, out, json_mode, False
+    if act == "skill":
+        if cli_host is not None:
+            raise ValueError("--host is not supported with `skill`")
+        if cli_repo is not None:
+            raise ValueError("--repo is not supported with `skill`")
+        from remote_run_local.service import skill_ops
+        sact = args.skill_action or "path"
+        if sact == "path":
+            return "skill_path", skill_ops.op_skill_path(), json_mode, False
+        if sact == "install":
+            return "skill_install", skill_ops.op_skill_install(
+                target=args.target,
+                dest_dir=args.dest_dir,
+                copy=args.copy,
+                dry_run=args.dry_run,
+                force=args.force,
+            ), json_mode, False
+        raise ValueError(f"Unsupported skill subcommand: {sact}")
     if act == "bind":
         rkind, out = _dispatch_bind(args, config_path=config_path, cli_host=cli_host, cli_repo=cli_repo)
         return rkind, out, json_mode, False
