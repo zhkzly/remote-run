@@ -13,6 +13,6 @@
 ## Permanent Engineering Rules
 
 - Runtime uses Python 3.11+ standard library only (zero third-party dependencies in `pyproject.toml`).
-- Keep CLI (`remote_run.py`), MCP (`remote_run_mcp.py`), docs, and Skill (`skills/remote-run/`) synchronized on every contract change.
+- Keep CLI (`remote_run.py`), docs, and Skill (`skills/remote-run/`) synchronized on every contract change.
 - Public repository privacy gate: never introduce personal usernames, private hostnames/aliases, internal IPs, or unrelated project names anywhere in code, tests, docs, or examples.
-- Verify edits with `python3 -m unittest discover -s tests`, `python3 -O -m unittest discover -s tests`, and the MCP schema budget assertion before claiming completion.
+- Verify edits with `python3 -m unittest discover -s tests`, `python3 -O -m unittest discover -s tests`, and the CLI/Skill contract & budget test before claiming completion.

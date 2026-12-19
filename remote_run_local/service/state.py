@@ -222,7 +222,7 @@ def continuation(
         holders = _lock_holder_summary(state)
         alt = (
             f" Other bound host(s) for this repo: {', '.join(other_bound_hosts)} "
-            "(check availability with doctor --all / remote_doctor(all_hosts=true); cancel and re-submit there if idle and suitable)."
+            "(check availability with `remote-run doctor --all`; cancel and re-submit there if idle and suitable)."
             if other_bound_hosts else ""
         )
         if holders:

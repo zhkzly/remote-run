@@ -14,8 +14,7 @@ dependencies = []
 
 [project.scripts]
 remote-run = "remote_run:main"
-remote-run-mcp = "remote_run_mcp:main"
 
 [tool.setuptools]
-py-modules = ["remote_run", "remote_run_mcp"]
+py-modules = ["remote_run"]
 packages = ["remote_run_local", "remote_run_local.worker", "remote_run_local.shell", "remote_run_local.service"]

@@ -1,4 +1,4 @@
-"""Unified typed service layer shared by both CLI (remote_run.py) and MCP (remote_run_mcp.py)."""
+"""Unified typed service layer for remote-run CLI (remote_run.py)."""
 from __future__ import annotations
 
 import time
@@ -6,12 +6,8 @@ import time
 from remote_run_local import shell as shell_plane
 from remote_run_local.config import load_hosts_config
 from remote_run_local.service.doctor import (
-    _doctor_all_hosts,
     _doctor_ssh_call,
-    _prepare_check_paths,
     _prepare_shell_check_paths,
-    _run_doctor_with_fallback,
-    _shell_probe_paths_for_resolved,
     op_doctor,
 )
 from remote_run_local.service.exec_ops import (
@@ -24,7 +20,6 @@ from remote_run_local.service.exec_ops import (
     wait_until_done,
 )
 from remote_run_local.service.host_ops import (
-    _apply_path_mutations,
     op_bind,
     op_config,
     op_host_probe,
@@ -43,10 +38,7 @@ from remote_run_local.service.run_ops import (
 )
 from remote_run_local.service.state import (
     _annotate_active_run_details,
-    _canonical_config_str,
-    _clean_note_token,
     _doctor_fallback_eligible,
-    _format_duration_short,
     _is_transient_transport_error,
     _lookup_run_host,
     _other_bound_hosts,
@@ -56,10 +48,8 @@ from remote_run_local.service.state import (
 )
 from remote_run_local.transfer import pull_run_files, push_data, sync_workspace
 from remote_run_local.transport import (
-    _ssh_auth_hint,
     evict_ssh_control,
     local_cache_dir,
-    local_state_dir,
     ssh_call,
     workspace_lease,
 )
@@ -75,32 +65,3 @@ def shell_doctor_host(*args, **kwargs):
 
 def op_shell(*args, **kwargs):
     return shell_plane.op_shell(*args, **kwargs)
-
-
-# === Typed Service Dispatch (for cancellable MCP subprocess invocations) ===
-
-OPERATIONS = {
-    "hosts": op_hosts,
-    "host_probe": op_host_probe,
-    "host_upsert": op_host_upsert,
-    "init": op_init,
-    "bind": op_bind,
-    "unbind": op_unbind,
-    "config": op_config,
-    "doctor": op_doctor,
-    "sync": op_sync,
-    "push": op_push,
-    "exec": op_exec,
-    "shell": op_shell,
-    "status": op_status,
-    "cancel": op_cancel,
-    "pull": op_pull,
-    "session": op_session,
-    "prune": op_prune,
-}
-
-
-def dispatch_operation(op: str, params: dict) -> dict:
-    if op not in OPERATIONS:
-        raise ValueError(f"Unknown service operation: {op!r}")
-    return OPERATIONS[op](**params)

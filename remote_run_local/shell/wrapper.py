@@ -26,7 +26,7 @@ def _managed_cwd_refusal_message(cwd_display: str, managed_display: str, *, reso
     where = "it resolves inside managed remote root subtree" if resolved else "it lies inside managed remote root subtree"
     return (
         f"Refusing shell --cwd {cwd_display!r}: {where} "
-        f"{managed_display!r}. Use remote_exec for managed project/workspace execution; remote_shell is "
+        f"{managed_display!r}. Use `remote-run exec` for managed project/workspace execution; `remote-run shell` is "
         "host-scoped and leaves managed state untouched (advisory routing guard, not a sandbox)."
     )
 

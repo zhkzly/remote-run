@@ -10,17 +10,19 @@
   spanning both lightweight direct shell workflows and managed sync/long/GPU
   execution with zero remote installation.
 - **Done & Quality Bar**:
-  - **Good**: Clean orthogonal modules, CLI/MCP/Skill parity, explicit
-    structured status/error/truncation contracts, bounded memory and timeouts,
-    and clean deletion of superseded code or tests after refactoring.
+  - **Good**: Clean orthogonal modules, CLI/Skill parity (CLI structured JSON
+    output, with `shell --json` for raw/JSON modes, as the unified structured
+    contract), explicit structured status/error/truncation contracts, bounded
+    memory and timeouts, and clean deletion of superseded code or tests after
+    refactoring. (amended 2026-12-19)
   - **Bad / Avoid**: Stacking compatibility shims or dead fallbacks over flawed
     abstractions, retaining stale tests that lock in obsolete behavior,
     unbounded output buffering, silent config loss, or claiming cross-OS
     support without real verification.
   - **Verification**: Full `unittest` regression (standard, `-O`, and supported
-    Python versions), MCP schema budget test, zero-PII scan, measured
+    Python versions), CLI/Skill contract & budget test, zero-PII scan, measured
     performance check on streaming/hot paths, and independent code/security
-    review before closing a stage.
+    review before closing a stage. (amended 2026-12-19)
 - **Hard Invariants (`C-*`)**:
   - `C-01` **Local Authority & Zero Remote Install**: Source editing, VCS, and
     credentials remain local; remote hosts require zero preinstalled
@@ -41,7 +43,7 @@
   - `C-05` **Agent-First Determinism & Low Context Cost**: Return concise,
     machine-checkable structured outputs (`status`, `exit_code`, truncation
     counts, explicit error reasons), enforce bounded streaming buffers, and keep
-    MCP tool count and schema size tightly budgeted.
+    CLI structured JSON contracts and Skill guidance concise with zero idle schema bloat. (amended 2026-12-19)
   - `C-06` **Honest Capability Boundaries**: Discover and expose host
     capabilities dynamically; never advertise cross-platform execution as
     production-ready until verified against real target environments.

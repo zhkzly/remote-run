@@ -556,7 +556,7 @@ def prepare_remote_workspace(
         if managed and not wdir.exists():
             raise ValueError(
                 f"No remote workspace at {wdir}. Sync it first, or run an ad-hoc command without a workspace "
-                "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
+                "(CLI: --no-project --no-sync; defaults safely to "
                 "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
             )
         if managed and found is None:

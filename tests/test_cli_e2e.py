@@ -1,4 +1,4 @@
-"""CLI, MCP stdio protocol, and standalone-worker end-to-end tests for remote-run v2."""
+"""CLI, Skill contract, and standalone-worker end-to-end tests for remote-run v2."""
 from __future__ import annotations
 
 import importlib.metadata
@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,8 +19,9 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import remote_run as rr_cli
+from remote_run_local import service as svc
 from tests._helpers import ROOT, git, install_fake_ssh_tmux, make_exec
-import remote_run_mcp as mcp
 
 
 def _local_e2e_fixture(t: Path) -> types.SimpleNamespace:
@@ -182,8 +184,8 @@ def _gpu_e2e_fixture(t: Path) -> types.SimpleNamespace:
     )
 
 
-class CliMcpAndE2ETests(unittest.TestCase):
-    def test_bin_launchers_and_mcp_protocol_schemas(self):
+class CliAndE2ETests(unittest.TestCase):
+    def test_bin_launcher_and_removed_mcp_entrypoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             xdg = t / "xdg"
@@ -212,99 +214,19 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(data["default_host"], "b")
             self.assertIsNone(data["hosts"]["b"]["gpu"])
 
-            mcp_link = t / "remote-run-mcp-link"
-            mcp_link.symlink_to(ROOT / "bin" / "remote-run-mcp")
-            reqs = "\n".join([
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                json.dumps({
-                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                    "params": {"name": "remote_hosts", "arguments": {}},
-                }),
-                json.dumps({
-                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                    "params": {
-                        "name": "remote_exec",
-                        "arguments": {"repo": str(t), "argv": ["echo", "hi"], "shell": "echo hi"},
-                    },
-                }),
-                json.dumps({
-                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                    "params": {
-                        "name": "remote_exec",
-                        "arguments": {"repo": str(t), "argv": [], "shell": "echo hi"},
-                    },
-                }),
-            ]) + "\n"
-            mres = subprocess.run([str(mcp_link)], input=reqs, env=env, capture_output=True, text=True, check=True)
-            responses = {json.loads(line)["id"]: json.loads(line) for line in mres.stdout.splitlines() if line.strip()}
-            self.assertEqual(responses[1]["result"]["protocolVersion"], "2025-06-18")
-            self.assertEqual(responses[1]["result"]["serverInfo"]["version"], "2.0.0")
-
-            tools = {tool["name"]: tool for tool in responses[2]["result"]["tools"]}
-            self.assertTrue(tools["remote_doctor"]["annotations"]["readOnlyHint"])
-            self.assertTrue(tools["remote_doctor"]["annotations"]["idempotentHint"])
-            self.assertTrue(tools["remote_host_probe"]["annotations"]["readOnlyHint"])
-            self.assertFalse(tools["remote_host_upsert"]["annotations"]["readOnlyHint"])
-            self.assertIn("default", tools["remote_bind"]["inputSchema"]["properties"])
-            self.assertIn("add_paths", tools["remote_bind"]["inputSchema"]["properties"])
-            self.assertIn("host", tools["remote_unbind"]["inputSchema"]["properties"])
-            self.assertNotIn("check_imports", tools["remote_doctor"]["inputSchema"]["properties"])
-            self.assertNotIn("check_cuda", tools["remote_doctor"]["inputSchema"]["properties"])
-            self.assertIn("oneOf", tools["remote_exec"]["inputSchema"])
-            self.assertIn("REMOTE_RUN_SHARED", tools["remote_exec"]["description"])
-            self.assertIn("shared_paths", tools["remote_pull"]["inputSchema"]["properties"])
-            self.assertEqual(tools["remote_pull"]["inputSchema"]["required"], ["destination"])
-            self.assertEqual(tools["remote_push"]["inputSchema"]["required"], ["repo", "source"])
-            self.assertFalse(tools["remote_push"]["annotations"]["readOnlyHint"])
-            self.assertTrue(tools["remote_push"]["annotations"]["destructiveHint"])
-            self.assertIn("grace_sec", tools["remote_cancel"]["inputSchema"]["properties"])
-            self.assertEqual(tools["remote_cancel"]["inputSchema"]["properties"]["grace_sec"]["maximum"], 60)
-
-            import remote_run_mcp as mcp
-            op_cancel, params_cancel, timeout_cancel = mcp.translate_tool(
-                "remote_cancel", {"run_id": "rr-c1", "grace_sec": 25},
-            )
-            self.assertEqual(op_cancel, "cancel")
-            self.assertEqual(params_cancel["grace_sec"], 25.0)
-            self.assertEqual(timeout_cancel, 70.0)
-            with self.assertRaisesRegex(ValueError, "between 0 and 60"):
-                mcp.translate_tool("remote_cancel", {"run_id": "rr-c1", "grace_sec": 61})
-
-            self.assertFalse(responses[3]["result"]["isError"])
-            self.assertTrue(responses[3]["result"]["structuredContent"]["configured"])
-            self.assertEqual(responses[3]["result"]["structuredContent"]["default_host"], "b")
-            txt3 = responses[3]["result"]["content"][0]["text"]
-            self.assertNotIn("\n  ", txt3)
-            self.assertEqual(json.loads(txt3), responses[3]["result"]["structuredContent"])
-            # Structured rc=2 error (e.g. doctor all_hosts with unreachable hosts) returns compact equal JSON + isError=True.
-            reqs_err = json.dumps({
-                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                "params": {"name": "remote_doctor", "arguments": {"all_hosts": True}},
-            }) + "\n"
-            merr = subprocess.run([str(mcp_link)], input=reqs_err, env=env, capture_output=True, text=True, check=True)
-            resp6 = json.loads(merr.stdout.splitlines()[0])["result"]
-            self.assertTrue(resp6["isError"])
-            self.assertNotIn("\n  ", resp6["content"][0]["text"])
-            self.assertEqual(json.loads(resp6["content"][0]["text"]), resp6["structuredContent"])
-            # Mutual exclusion error for passing both argv and shell (even when argv is empty).
-            self.assertTrue(responses[4]["result"]["isError"])
-            self.assertIn("never both", responses[4]["result"]["content"][0]["text"])
-            self.assertTrue(responses[5]["result"]["isError"])
-            self.assertIn("never both", responses[5]["result"]["content"][0]["text"])
+            # doctor --all with unreachable host returns rc=2 with structured JSON.
+            doc_err = subprocess.run([str(cli_link), "doctor", "--all", "--no-project"], env=env, capture_output=True, text=True)
+            self.assertEqual(doc_err.returncode, 2)
+            self.assertEqual(json.loads(doc_err.stdout)["hosts"][0]["status"], "unreachable")
 
             # status --print-log without RUN_ID fails cleanly.
             bad_st = subprocess.run([str(cli_link), "status", "--print-log"], env=env, capture_output=True, text=True)
             self.assertEqual(bad_st.returncode, 1)
             self.assertIn("--print-log requires a RUN_ID", bad_st.stderr)
 
-            # _service_rpc validates malformed JSON cleanly without traceback.
-            bad_rpc = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "remote_run.py"), "_service_rpc"],
-                input="not-json", env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(bad_rpc.returncode, 1)
-            self.assertIn("Invalid service RPC JSON", bad_rpc.stderr)
+            # Removed _service_rpc entrypoint is rejected cleanly by argparse.
+            bad_rpc = subprocess.run([str(cli_link), "_service_rpc"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_rpc.returncode, 0)
 
     def test_local_e2e_cold_start_probe_doctor_sync_exec_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,7 +285,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(st_missing.returncode, 1)
             self.assertIn("No such run", st_missing.stderr)
 
-    def test_local_e2e_pull_force_symlink_prune_and_mcp_validation(self):
+    def test_local_e2e_pull_force_symlink_prune_and_cli_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = _local_e2e_fixture(Path(tmp))
             t, cli, env, repo = fx.t, fx.cli, fx.env, fx.repo
@@ -429,11 +351,14 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(pr["runs_count"], 1)
             self.assertEqual(pr["skipped_unmanaged_count"], 0)
 
-            # 5. MCP rejects empty gpus=[] cleanly (caller must use no_gpu=true / clear_gpus=true).
-            with self.assertRaisesRegex(ValueError, "non-empty"):
-                mcp.translate_tool("remote_exec", {"argv": ["true"], "no_sync": True, "gpus": []})
-            with self.assertRaisesRegex(ValueError, "non-empty"):
-                mcp.translate_tool("remote_bind", {"repo": str(repo), "gpus": []})
+            # 5. CLI rejects blank/malformed --gpus cleanly.
+            for cmd in (
+                [*cli, "exec", "--repo", str(repo), "--no-sync", "--gpus", " ", "--", "true"],
+                [*cli, "bind", "--repo", str(repo), "--gpus", "bad"],
+            ):
+                bad_gpu = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertEqual(bad_gpu.returncode, 1)
+                self.assertIn("--gpus", bad_gpu.stderr)
 
     def test_e2e_sync_push_shared_exec_and_doctor_check_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -611,10 +536,6 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(st_filt["log"]["matched_lines"], 2)
             self.assertNotIn("UserWarning", st_filt["log"]["text"])
             self.assertIn("step=2 done", st_filt["log"]["text"])
-            _, mcp_st_filt, _ = mcp.translate_tool("remote_status", {
-                "run_id": noisy_ex["run_id"], "log_grep": "step=", "log_exclude": "UserWarning",
-            })
-            self.assertEqual((mcp_st_filt["log_grep"], mcp_st_filt["log_exclude"]), ("step=", "UserWarning"))
             lst_compact = json.loads(subprocess.run(
                 [*cli, "status", "--host", "host_b", "--limit", "5"],
                 env=env, capture_output=True, text=True, check=True,
@@ -661,53 +582,67 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(json.loads((dest_hostless / "state.json").read_text())["status"], "timed_out")
             self.assertTrue((dest_hostless / "run.log").is_file())
 
-    def test_mcp_schema_budget_and_tool_count(self):
-        self.assertEqual(len(mcp.TOOLS), 16)
-        compact_tools = json.dumps(mcp.TOOLS, separators=(",", ":"))
-        self.assertLessEqual(len(compact_tools.encode("utf-8")), 13500)
-        self.assertNotIn("isError=true", mcp.TOOLS_BY_NAME["remote_status"]["description"])
-        self.assertIn("isError=true", mcp.TOOLS_BY_NAME["remote_exec"]["description"])
-        cc_desc = mcp.TOOLS_BY_NAME["remote_doctor"]["inputSchema"]["properties"]["check_cmds"]["description"]
-        self.assertIn("Executables", cc_desc)
-        self.assertNotIn("paths", cc_desc.lower())
-        with self.assertRaisesRegex(ValueError, "requires 'repo'"):
-            mcp.translate_tool("remote_exec", {"repo": "", "argv": ["ls"]})
-        _, ex_empty_repo, _ = mcp.translate_tool("remote_exec", {"repo": "", "no_sync": True, "argv": ["ls"]})
-        self.assertIsNone(ex_empty_repo["repo"])
-        self.assertTrue(ex_empty_repo["no_project"])
-        tools_map_ex = mcp.TOOLS_BY_NAME["remote_exec"]["inputSchema"]["properties"]["timeout_sec"]
-        self.assertEqual(
-            tools_map_ex,
-            {"type": "number", "exclusiveMinimum": 0, "description": tools_map_ex["description"]},
-        )
-        with self.assertRaisesRegex(ValueError, "Unknown argument"):
-            mcp.translate_tool("remote_exec", {"repo": str(ROOT), "auto_host": True, "argv": ["true"]})
-        with self.assertRaisesRegex(ValueError, "timeout_sec"):
-            mcp.translate_tool("remote_exec", {"repo": str(ROOT), "argv": ["true"], "timeout_sec": 0})
-        _, ex_null, _ = mcp.translate_tool("remote_exec", {"repo": str(ROOT), "argv": ["true"], "tail_bytes": None})
-        self.assertEqual(ex_null["tail_bytes"], 8192)
-        _, st_null, _ = mcp.translate_tool("remote_status", {"run_id": "rr-1", "tail_bytes": None, "limit": None})
-        self.assertEqual((st_null["tail_bytes"], st_null["limit"]), (8192, 20))
+    def test_cli_json_and_skill_contract_budget(self):
+        self.assertFalse((ROOT / "remote_run_mcp.py").exists())
+        self.assertFalse((ROOT / "bin" / "remote-run-mcp").exists())
+        self.assertFalse(hasattr(svc, "dispatch_operation"))
+        self.assertFalse(hasattr(svc, "OPERATIONS"))
+        self.assertFalse(hasattr(rr_cli, "_run_service_rpc"))
+
         with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            repo = t / "repo"
-            repo.mkdir()
-            _, pull_empty_rid, _ = mcp.translate_tool("remote_pull", {
-                "run_id": "", "repo": str(repo), "shared_paths": ["x"], "destination": str(t / "out"),
-            })
-            self.assertIsNone(pull_empty_rid["run_id"])
-            for bad_tool, bad_args in (
-                ("remote_bind", {"repo": str(repo), "scope": ""}),
-                ("remote_push", {"repo": str(repo), "source": "a", "target": ""}),
-                ("remote_exec", {"repo": str(repo), "argv": ["true"], "if_busy": ""}),
+            fx = _gpu_e2e_fixture(Path(tmp))
+            cli, env, repo, custom_cfg = fx.cli, fx.env, fx.repo, fx.custom_cfg
+            # Mutual exclusion / missing cmd / bounds validation in CLI
+            for argv, expected in (
+                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--shell", "echo hi", "--", "echo", "hi"], "never both"),
+                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--no-sync"], "Provide either argv"),
+                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--gpus", "abc", "--", "true"], "Invalid GPU index"),
+                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--wait", "-1", "--", "true"], "non-negative"),
+                ([*cli, "--config", str(custom_cfg), "exec", "--repo", str(repo), "--timeout", "0", "--", "true"], "positive"),
+                ([*cli, "--config", str(custom_cfg), "cancel", "rr-c1", "--grace-sec", "61"], "between 0 and 60"),
             ):
-                with self.assertRaisesRegex(ValueError, "must be one of"):
-                    mcp.translate_tool(bad_tool, bad_args)
-            _, ex_args, _ = mcp.translate_tool("remote_exec", {
-                "repo": str(repo), "timeout_sec": 30, "if_busy": "fail", "argv": ["true"],
-            })
-            self.assertEqual(ex_args["if_busy"], "fail")
-            self.assertEqual(ex_args["timeout_sec"], 30.0)
+                bad = subprocess.run(argv, env=env, capture_output=True, text=True)
+                self.assertEqual(bad.returncode, 1, (argv, bad.stdout, bad.stderr))
+                self.assertIn(expected, bad.stderr)
+
+            bad_sh = subprocess.run(
+                [*cli, "--config", str(custom_cfg), "shell", "--json"],
+                env=env, input="", capture_output=True, text=True,
+            )
+            self.assertEqual(bad_sh.returncode, 1)
+            self.assertEqual(json.loads(bad_sh.stdout)["status"], "invalid_request")
+
+        skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
+        self.assertLessEqual(skill_md.stat().st_size, 8000)
+
+        stale_mcp_tokens = (
+            "remote-run-mcp", "remote_run_mcp", "structuredContent", "isError", "mcp_servers",
+            "remote_host_upsert", "remote_host_probe", "remote_doctor", "remote_exec",
+            "remote_shell", "remote_hosts", "remote_bind", "remote_unbind", "remote_config",
+            "remote_sync", "remote_push", "remote_status", "remote_cancel", "remote_pull",
+            "remote_session", "remote_prune",
+        )
+        doc_paths = [
+            ROOT / "README.md",
+            ROOT / "README.zh-CN.md",
+            ROOT / "docs" / "usage.md",
+            ROOT / "CONSTRAINTS.md",
+            ROOT / "AGENTS.md",
+            skill_md,
+            ROOT / "skills" / "remote-run" / "references" / "onboarding.md",
+            ROOT / "skills" / "remote-run" / "references" / "schema-and-setup.md",
+        ]
+        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+        for path in doc_paths:
+            text = path.read_text(encoding="utf-8")
+            for token in stale_mcp_tokens:
+                self.assertNotIn(token, text, f"stale MCP token {token!r} in {path}")
+            for raw_target in link_re.findall(text):
+                if raw_target.startswith(("http://", "https://", "#")):
+                    continue
+                rel = raw_target.split("#", 1)[0]
+                if rel:
+                    self.assertTrue((path.parent / rel).exists(), f"broken link {raw_target!r} in {path}")
 
     def test_cli_rejects_global_host_repo_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -857,10 +792,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
             self.assertEqual(pyproject_data["project"]["license"], "MIT")
             self.assertEqual(pyproject_data["project"]["license-files"], ["LICENSE"])
             self.assertEqual(pyproject_data["project"]["dependencies"], [])
-            self.assertEqual(pyproject_data["project"]["scripts"], {
-                "remote-run": "remote_run:main",
-                "remote-run-mcp": "remote_run_mcp:main",
-            })
+            self.assertEqual(pyproject_data["project"]["scripts"], {"remote-run": "remote_run:main"})
 
             st_ver = ()
             if importlib.util.find_spec("setuptools") is not None and importlib.util.find_spec("setuptools.build_meta") is not None:
@@ -874,7 +806,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
             if st_ver >= (77, 0):
                 pkg_src = t / "pkg_src"
                 pkg_src.mkdir()
-                for fname in ("pyproject.toml", "LICENSE", "README.md", "remote_run.py", "remote_run_mcp.py"):
+                for fname in ("pyproject.toml", "LICENSE", "README.md", "remote_run.py"):
                     shutil.copy2(ROOT / fname, pkg_src / fname)
                 shutil.copytree(ROOT / "remote_run_local", pkg_src / "remote_run_local", ignore=shutil.ignore_patterns("__pycache__"))
 
@@ -891,11 +823,12 @@ class CliMcpAndE2ETests(unittest.TestCase):
                     self.assertIn("remote_run_local/worker/control.py", names)
                     self.assertIn("remote_run_local/worker/workspace.py", names)
                     self.assertNotIn("remote_worker.py", names)
+                    self.assertNotIn("remote_run_mcp.py", names)
                     ep_name = next((n for n in names if n.endswith(".dist-info/entry_points.txt")), "")
                     self.assertTrue(ep_name)
                     ep_text = zf.read(ep_name).decode("utf-8")
                     self.assertIn("remote-run = remote_run:main", ep_text)
-                    self.assertIn("remote-run-mcp = remote_run_mcp:main", ep_text)
+                    self.assertNotIn("remote-run-mcp", ep_text)
                     self.assertTrue(any(n.endswith("LICENSE") and ".dist-info/" in n for n in names))
                     zf.extractall(site_dir)
             else:
@@ -908,7 +841,7 @@ class CliMcpAndE2ETests(unittest.TestCase):
                         ROOT / rel_pkg, site_dir / rel_pkg,
                         ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True,
                     )
-            pkg_env = {**env, "PYTHONPATH": str(site_dir)}
+            pkg_env = {**env, "PYTHONPATH": str(site_dir), "REMOTE_RUN_CONFIG": str(custom_cfg)}
             ver_installed = subprocess.run(
                 [sys.executable, "-B", "-c",
                  "import sys, remote_run, remote_run_local.transport as tr; "
@@ -917,18 +850,11 @@ class CliMcpAndE2ETests(unittest.TestCase):
                 cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
             )
             self.assertIn("2.0.0", ver_installed.stdout)
-            mcp_reqs = "\n".join([
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "remote_hosts", "arguments": {"config": str(custom_cfg)}}}),
-            ]) + "\n"
-            mcp_installed = subprocess.run(
-                [sys.executable, "-B", "-c", "import remote_run_mcp; remote_run_mcp.main()"],
-                cwd=t, input=mcp_reqs, env=pkg_env, capture_output=True, text=True, check=True,
+            hosts_installed = subprocess.run(
+                [sys.executable, "-B", "-c", "import sys, remote_run; sys.argv=['remote-run','hosts']; remote_run.main()"],
+                cwd=t, env=pkg_env, capture_output=True, text=True, check=True,
             )
-            mres = {json.loads(line)["id"]: json.loads(line) for line in mcp_installed.stdout.splitlines() if line.strip()}
-            self.assertEqual(len(mres[2]["result"]["tools"]), 16)
-            self.assertEqual(mres[3]["result"]["structuredContent"]["default_host"], "host_a")
+            self.assertEqual(json.loads(hosts_installed.stdout)["default_host"], "host_a")
 
 
 if __name__ == "__main__":

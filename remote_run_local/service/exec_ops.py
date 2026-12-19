@@ -242,9 +242,9 @@ def _validate_exec_request(
     has_shell = bool(shell)
     has_argv = bool(argv)
     if has_shell and has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') OR shell, never both")
+        raise ValueError("Provide either argv (after '--') OR --shell, never both")
     if not has_shell and not has_argv:
-        raise ValueError("Provide either argv (after '--' / MCP 'argv') or shell")
+        raise ValueError("Provide either argv (after '--') or --shell")
     if has_argv:
         if not all(isinstance(a, str) and "\0" not in a for a in argv or ()):
             raise ValueError("argv must be a list of strings without NUL bytes")

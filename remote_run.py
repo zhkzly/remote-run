@@ -18,6 +18,7 @@ from remote_run_local.core import (
     DEFAULT_SHELL_TIMEOUT_SEC,
     HOST_SHELL_VALUES,
     HOST_SSH_MUX_VALUES,
+    MAX_SHELL_COMMAND_BYTES,
     identifier,
 )
 from remote_run_local import __version__
@@ -47,29 +48,67 @@ def parse_env_items(items: list[str]) -> dict[str, str]:
     return out
 
 
-def _run_service_rpc() -> int:
-    """Internal typed-JSON entrypoint invoked by remote_run_mcp.py as a cancellable subprocess."""
+def _decode_bounded_utf8(buf: bytes | bytearray) -> str:
+    if len(buf) > MAX_SHELL_COMMAND_BYTES:
+        raise ValueError(f"command exceeds maximum length of {MAX_SHELL_COMMAND_BYTES} bytes")
     try:
-        req = json.loads(sys.stdin.read())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid service RPC JSON: {exc}") from exc
-    if not isinstance(req, dict):
-        raise ValueError("Service RPC payload must be a JSON object")
-    op = req.get("op")
-    if not isinstance(op, str) or not op:
-        raise ValueError("Service RPC payload requires string 'op'")
-    params = req.get("params")
-    if params is None:
-        params = {}
-    elif not isinstance(params, dict):
-        raise ValueError("Service RPC 'params' must be a JSON object")
-    out = svc.dispatch_operation(op, params)
-    exec_failed = isinstance(out, dict) and bool(out.pop("_exec_failed", False))
-    if isinstance(out, dict):
-        out.pop("_stdout_raw_b64", None)
-        out.pop("_stderr_raw_b64", None)
-    print(json.dumps(out, ensure_ascii=False))
-    return 2 if exec_failed else 0
+        return bytes(buf).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"stdin command must be valid UTF-8: {exc}") from exc
+
+
+def _read_shell_command_stdin() -> str:
+    """Read a shell command from stdin without unbounded buffering (max 64 KiB UTF-8)."""
+    if sys.stdin is None:
+        raise ValueError("--stdin requires readable stdin")
+    limit = MAX_SHELL_COMMAND_BYTES + 1
+    bin_stream = getattr(sys.stdin, "buffer", None)
+    if bin_stream is not None:
+        buf = bytearray()
+        while len(buf) < limit:
+            chunk = bin_stream.read(limit - len(buf))
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("--stdin binary stream returned non-bytes")
+            buf.extend(chunk)
+        return _decode_bounded_utf8(buf)
+    read_fn = getattr(sys.stdin, "read", None)
+    if not callable(read_fn):
+        raise ValueError("--stdin requires readable stdin")
+    first = read_fn(limit)
+    if not first:
+        return ""
+    if isinstance(first, (bytes, bytearray)):
+        buf = bytearray(first)
+        while len(buf) < limit:
+            chunk = read_fn(limit - len(buf))
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("--stdin stream returned mixed chunk types")
+            buf.extend(chunk)
+        return _decode_bounded_utf8(buf)
+    if not isinstance(first, str):
+        raise ValueError("--stdin requires a text or bytes stdin stream")
+    chunks = [first]
+    total_chars = len(first)
+    while total_chars < limit:
+        chunk = read_fn(limit - total_chars)
+        if not chunk:
+            break
+        if not isinstance(chunk, str):
+            raise ValueError("--stdin stream returned mixed chunk types")
+        chunks.append(chunk)
+        total_chars += len(chunk)
+    cmd = "".join(chunks)
+    try:
+        encoded = cmd.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"stdin command must be valid UTF-8: {exc}") from exc
+    if len(encoded) > MAX_SHELL_COMMAND_BYTES:
+        raise ValueError(f"command exceeds maximum length of {MAX_SHELL_COMMAND_BYTES} bytes")
+    return cmd
 
 
 def _add_host_policy_args(parser: argparse.ArgumentParser) -> None:
@@ -217,7 +256,17 @@ def _build_shell_parser(sub, common_no_host: argparse.ArgumentParser) -> None:
     sh_p.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES, help="Bounded head+tail bytes per stream (256-262144, default 32768)")
     sh_p.add_argument("--env", action="append", default=[], help="Extra literal KEY=VALUE env var for this invocation (repeatable)")
     sh_p.add_argument("--json", action="store_true", help="Print JSON envelope instead of raw stdout/stderr")
-    sh_p.add_argument("command", help="Single shell command string to evaluate (quote it locally; use '--' before commands starting with '-')")
+    sh_p.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read shell command string from stdin instead of positional COMMAND (avoids local shell quoting; capped at 64 KiB UTF-8)",
+    )
+    sh_p.add_argument(
+        "command",
+        nargs="?",
+        default=None,
+        help="Single shell command string to evaluate (quote locally; use '--' before commands starting with '-'; mutually exclusive with --stdin)",
+    )
 
 
 def _build_status_cancel_parsers(sub, common: argparse.ArgumentParser) -> None:
@@ -446,8 +495,13 @@ def cli(argv: list[str] | None = None) -> tuple[dict, bool, bool]:
         return out, pretty, bool(args.print_log or args.follow)
     if act == "shell":
         try:
+            if args.stdin and args.command is not None:
+                raise ValueError("Provide either COMMAND or --stdin, never both")
+            if not args.stdin and args.command is None:
+                raise ValueError("Provide either COMMAND or --stdin")
+            command = _read_shell_command_stdin() if args.stdin else args.command
             out = svc.op_shell(
-                args.command, host=cli_host, session=args.session,
+                command, host=cli_host, session=args.session,
                 cwd=args.cwd, timeout_sec=args.timeout,
                 max_output_bytes=args.max_output_bytes,
                 env_vars=parse_env_items(args.env),
@@ -579,12 +633,6 @@ def _emit_shell_raw(out: dict) -> None:
 
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
-    if sys.argv[1:2] == ["_service_rpc"]:
-        try:
-            raise SystemExit(_run_service_rpc())
-        except (ValueError, TypeError, KeyError, OSError, RuntimeError, OverflowError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError) as error:
-            print(f"remote-run: {error}", file=sys.stderr)
-            raise SystemExit(1)
 
     try:
         out, pretty, print_log = cli()

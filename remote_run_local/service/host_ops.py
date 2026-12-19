@@ -503,7 +503,7 @@ def op_init(
         warnings.append(
             "Shell-only POSIX host: managed worker tooling missing"
             + (f" ({', '.join(missing_managed)})" if missing_managed else "")
-            + "; host added for direct shell usage (remote_shell) only"
+            + "; host added for direct shell usage (remote-run shell) only"
         )
     up = _pkg().op_host_upsert(
         host_name,

@@ -162,9 +162,8 @@ def _ssh_auth_hint(argv: list[str], returncode: int, detail: str) -> str:
     sock = os.environ.get("SSH_AUTH_SOCK", "")
     if not sock:
         return (
-            " [Hint: SSH_AUTH_SOCK is unset in this process. If running via an MCP client such as Codex, "
-            "add `env_vars = [\"SSH_AUTH_SOCK\"]` to `[mcp_servers.remote-run]` in ~/.codex/config.toml, "
-            "or configure an unencrypted IdentityFile in ~/.ssh/config." + mux_hint + "]"
+            " [Hint: SSH_AUTH_SOCK is unset in this process. Ensure your shell or agent environment forwards "
+            "SSH_AUTH_SOCK (ssh-agent), or configure an unencrypted IdentityFile in ~/.ssh/config." + mux_hint + "]"
         )
     if not os.path.exists(sock) or not _unix_socket_connectable(sock):
         return (
@@ -569,7 +568,7 @@ def ssh_run_stream(
     the local SSH client process group terminated. Timeout guarantees only a hard
     local wall-clock deadline and termination of the local SSH client group:
     channel close gives a best-effort remote SIGHUP, and detached/nohup remote
-    processes may survive. Use managed ``remote_exec --timeout`` when enforced
+    processes may survive. Use managed ``remote-run exec --timeout`` when enforced
     remote PGID cleanup is required.
 
     The writer thread has sole ownership of ``proc.stdin`` (including closing it);

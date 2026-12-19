@@ -1,8 +1,9 @@
-"""Direct Shell Plane (Phase 1) tests: transport streaming, persistent shell continuity, sessions, probe, CLI/MCP."""
+"""Direct Shell Plane (Phase 1) tests: transport streaming, persistent shell continuity, sessions, probe, CLI."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tests._helpers import ROOT, install_fake_ssh, make_exec, repr_shell
-import remote_run_mcp as mcp
+import remote_run as rr_cli
 from remote_run_local import config as cfg
 from remote_run_local import service as svc
 from remote_run_local import shell
@@ -87,10 +88,10 @@ class ShellTestBase(unittest.TestCase):
     def clear_ssh_log(self) -> None:
         self.log.unlink(missing_ok=True)
 
-    def cli(self, *args: str, env: dict | None = None, cwd: Path | None = None, text: bool = True):
+    def cli(self, *args: str, env: dict | None = None, cwd: Path | None = None, text: bool = True, input: str | bytes | None = None):
         return subprocess.run(
             [*CLI, *args], env={**self.env, **(env or {})}, cwd=str(cwd) if cwd else None,
-            capture_output=True, text=text,
+            input=input, capture_output=True, text=text,
         )
 
 
@@ -597,7 +598,7 @@ class ShellPlaneTests(ShellTestBase):
         self.clear_ssh_log()
         for sub in ("projects", "runs", "locks", "sessions", "cache"):
             for cwd in (f"{remote_root}/{sub}", f"{remote_root}/{sub}/nested"):
-                with self.assertRaisesRegex(ValueError, "remote_exec") as ctx:
+                with self.assertRaisesRegex(ValueError, "remote-run exec") as ctx:
                     shell.op_shell("pwd", cwd=str(cwd), config=self.config)
                 self.assertIn("advisory", str(ctx.exception).lower())
         self.assertEqual(self.ssh_calls(), [], "managed-root guard must reject before any SSH call")
@@ -857,7 +858,7 @@ class ShellPlaneTests(ShellTestBase):
         self.assertTrue(p_partial.protocol_tail_incomplete)
         self.assertFalse(p_partial.done)
 
-    def test_shell_command_size_cap_service_cli_mcp(self):
+    def test_shell_command_size_cap_service_and_cli(self):
         self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n')
         exact = "true" + " " * (shell.MAX_SHELL_COMMAND_BYTES - 4)
         self.assertEqual(len(exact.encode("utf-8")), shell.MAX_SHELL_COMMAND_BYTES)
@@ -910,12 +911,12 @@ class ShellPlaneTests(ShellTestBase):
             ("/srv/rr-root", "~/rr-root/projects/nested"),
         ):
             with self.subTest(root=root, cwd=cwd):
-                with self.assertRaisesRegex(ValueError, "remote_exec"):
+                with self.assertRaisesRegex(ValueError, "remote-run exec"):
                     shell._effective_cwd_guard({"root": root}, cwd)
         shell._effective_cwd_guard({"root": "/srv/rr-root"}, "/tmp/allowed-cwd")
         shell._effective_cwd_guard({"root": "~/.local/share/remote-run-v2"}, "/opt/other/remote-run-v2/projects")
         shell._effective_cwd_guard({"root": "/srv/remote-run/v2"}, "~/v2/projects")
-        with self.assertRaisesRegex(ValueError, "remote_exec"):
+        with self.assertRaisesRegex(ValueError, "remote-run exec"):
             shell._effective_cwd_guard({"root": "~/.local/share/remote-run-v2"}, "/home/bob/.local/share/remote-run-v2/projects")
         self.write_hosts(
             'schema_version = 2\ndefault_host = "box"\n'
@@ -927,14 +928,14 @@ class ShellPlaneTests(ShellTestBase):
         alias = self.tmp / "cwd-alias"
         alias.symlink_to(target)
         sentinel = self.tmp / "wrapper-guard-ran"
-        with self.assertRaisesRegex(ValueError, "remote_exec"):
+        with self.assertRaisesRegex(ValueError, "remote-run exec"):
             shell.op_shell(f"touch {sentinel}", cwd=str(alias), config=self.config)
         self.assertFalse(sentinel.exists(), "wrapper managed-root refusal must run before user command")
-        # Surface the wrapper refusal to MCP/CLI as an error (invalid_request under --json).
+        # Surface the wrapper refusal to CLI as an error (invalid_request under --json).
         proc = self.cli("shell", "--host", "box", "--json", "--cwd", str(alias), f"touch {sentinel}")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(json.loads(proc.stdout)["status"], "invalid_request")
-        self.assertIn("remote_exec", json.loads(proc.stdout)["error"])
+        self.assertIn("remote-run exec", json.loads(proc.stdout)["error"])
         self.assertFalse(sentinel.exists())
         # Non-managed physical cwd works and special characters quote safely.
         special = self.tmp / "sp ace'q$x`b`^z"
@@ -1621,7 +1622,7 @@ class ShellProbeDoctorTests(ShellTestBase):
         self.assertEqual((doc_sh["shell"], doc_sh["shell_policy"], doc_sh["probe_shell"]), ("sh", "sh", "sh"))
 
 
-class ShellCliMcpTests(ShellTestBase):
+class ShellCliTests(ShellTestBase):
     def test_cli_shell_raw_json_exit_codes_broken_repo_and_shell_session_scope(self):
         self.write_hosts(
             'schema_version = 2\ndefault_host = "box"\n'
@@ -1698,134 +1699,7 @@ class ShellCliMcpTests(ShellTestBase):
         host_data = json.loads(p.stdout)["hosts"]["newh"]
         self.assertEqual((host_data["ssh_mux"], host_data["shell"]), ("config", "sh"))
 
-    def test_mcp_stdio_remote_shell_iserror_and_extended_tools(self):
-        remote_root = self.tmp / "managed-root"
-        self.write_hosts(
-            'schema_version = 2\ndefault_host = "box"\n'
-            f'[hosts.box]\nssh = "sim-box"\nshell = "bash"\nroot = "{remote_root}"\n'
-            '[hosts.dead]\nssh = "sim-dead"\nshell = "bash"\n'
-            '[hosts.win]\nssh = "sim-win"\nshell = "bash"\n'
-            '[hosts.dropmid]\nssh = "sim-drop"\nshell = "bash"\n'
-        )
-        env = {
-            **self.env,
-            "FAKE_SSH_DEAD_HOSTS": "sim-dead",
-            "FAKE_SSH_WINDOWS_HOSTS": "sim-win",
-            "FAKE_SSH_MID_DROP_HOSTS": "sim-drop",
-        }
-        requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "box", "command": "exit 42"},
-            }},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "box", "command": "echo hi", "session": "m1"},
-            }},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "box", "command": "sleep 5", "timeout_sec": 0.25},
-            }},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "dead", "command": "echo hi"},
-            }},
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "win", "command": "echo hi"},
-            }},
-            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "box", "command": "pwd", "cwd": f"{remote_root}/projects/p1"},
-            }},
-            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
-                "name": "remote_shell", "arguments": {"host": "dropmid", "command": "echo hi"},
-            }},
-        ]
-        payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-        proc = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "remote_run_mcp.py")],
-            input=payload, env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=90,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        responses = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
-        r2 = responses[2]["result"]
-        self.assertFalse(r2["isError"])
-        self.assertEqual(r2["structuredContent"]["status"], "completed")
-        self.assertEqual(r2["structuredContent"]["exit_code"], 42)
-        r3 = responses[3]["result"]
-        self.assertFalse(r3["isError"])
-        self.assertEqual(r3["structuredContent"]["stdout"], "hi\n")
-        self.assertTrue(r3["structuredContent"]["state_updated"])
-        r4 = responses[4]["result"]
-        self.assertTrue(r4["isError"])
-        self.assertEqual(r4["structuredContent"]["status"], "timed_out")
-        r5 = responses[5]["result"]
-        self.assertTrue(r5["isError"])
-        self.assertEqual(r5["structuredContent"]["status"], "transport_error")
-        r6 = responses[6]["result"]
-        self.assertTrue(r6["isError"])
-        self.assertEqual(r6["structuredContent"]["status"], "unsupported_platform")
-        self.assertEqual(r6["structuredContent"]["default_shell_hint"], "cmd")
-        r7 = responses[7]["result"]
-        self.assertTrue(r7["isError"])
-        self.assertIn("remote_exec", r7["content"][0]["text"])
-        r10 = responses[10]["result"]
-        self.assertTrue(r10["isError"])
-        self.assertEqual(r10["structuredContent"]["status"], "transport_error")
-        self.assertIsNone(r10["structuredContent"]["exit_code"])
-        self.assertEqual(r10["structuredContent"]["state_reason"], "transport_error")
-        # Follow-up MCP process for offline shell-session list/reset (state written by r3).
-        second_reqs = [
-            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
-                "name": "remote_session", "arguments": {"action": "list", "scope": "shell", "host": "box"},
-            }},
-        ]
-        proc2 = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "remote_run_mcp.py")],
-            input="\n".join(json.dumps(r) for r in second_reqs) + "\n",
-            env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        resp2 = {json.loads(line)["id"]: json.loads(line) for line in proc2.stdout.splitlines() if line.strip()}
-        r8 = resp2[8]["result"]
-        self.assertFalse(r8["isError"])
-        self.assertEqual(r8["structuredContent"]["scope"], "shell")
-        self.assertEqual([s["name"] for s in r8["structuredContent"]["sessions"]], ["m1"])
-        third_reqs = [
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
-                "name": "remote_session", "arguments": {"action": "reset", "scope": "shell", "host": "box", "name": "m1"},
-            }},
-        ]
-        proc3 = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "remote_run_mcp.py")],
-            input="\n".join(json.dumps(r) for r in third_reqs) + "\n",
-            env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(proc3.returncode, 0, proc3.stderr)
-        resp3 = {json.loads(line)["id"]: json.loads(line) for line in proc3.stdout.splitlines() if line.strip()}
-        r9 = resp3[9]["result"]
-        self.assertFalse(r9["isError"])
-        self.assertTrue(r9["structuredContent"]["reset"])
-        self.assertEqual(len(mcp.TOOLS), 16)
-        compact = json.dumps(mcp.TOOLS, separators=(",", ":"))
-        self.assertLessEqual(len(compact.encode("utf-8")), 13500)
-        self.assertEqual(
-            mcp.TOOLS_BY_NAME["remote_shell"]["inputSchema"]["properties"]["command"]["maxLength"],
-            65536,
-        )
-        # translator coverage
-        _, args, _ = mcp.translate_tool("remote_shell", {"command": "echo hi"})
-        self.assertEqual((args["command"], args["timeout_sec"], args["max_output_bytes"]), ("echo hi", 60.0, 32768))
-        _, sargs, _ = mcp.translate_tool("remote_session", {"action": "list", "scope": "shell"})
-        self.assertEqual(sargs["scope"], "shell")
-        _, pargs, _ = mcp.translate_tool("remote_host_probe", {"target": "sim", "ssh_mux": "config"})
-        self.assertEqual(pargs["ssh_mux"], "config")
-        _, uargs, _ = mcp.translate_tool("remote_host_upsert", {
-            "name": "n", "ssh": "sim", "ssh_mux": "off", "shell": "sh",
-        })
-        self.assertEqual((uargs["ssh_mux"], uargs["shell"]), ("off", "sh"))
-        with self.assertRaisesRegex(ValueError, "max_output_bytes"):
-            mcp.translate_tool("remote_shell", {"command": "echo hi", "max_output_bytes": 10})
-        with self.assertRaisesRegex(ValueError, "must be one of"):
-            mcp.translate_tool("remote_session", {"action": "list", "scope": "bogus"})
-
-    def test_cli_shell_single_command_quoting_dash_and_mcp_validation(self):
+    def test_cli_shell_quoting_dash_and_validation(self):
         self.write_hosts(
             'schema_version = 2\ndefault_host = "box"\n'
             '[hosts.box]\nssh = "sim-box"\nshell = "bash"\n'
@@ -1851,30 +1725,22 @@ class ShellCliMcpTests(ShellTestBase):
         p = self.cli("shell", "--host", "box", "--", "-v")
         self.assertEqual(p.returncode, 2)
         self.assertIn("-v", p.stderr)
-        # MCP translator validation for command/timeout/output bounds and byte cap.
-        with self.assertRaisesRegex(ValueError, "command"):
-            mcp.translate_tool("remote_shell", {})
-        with self.assertRaisesRegex(ValueError, "non-empty"):
-            mcp.translate_tool("remote_shell", {"command": ""})
-        with self.assertRaisesRegex(ValueError, "NUL"):
-            mcp.translate_tool("remote_shell", {"command": "a\x00b"})
-        with self.assertRaisesRegex(ValueError, "65536"):
-            mcp.translate_tool("remote_shell", {"command": "a" * 65537})
-        with self.assertRaisesRegex(ValueError, "timeout_sec"):
-            mcp.translate_tool("remote_shell", {"command": "true", "timeout_sec": -1})
-        with self.assertRaisesRegex(ValueError, "timeout_sec"):
-            mcp.translate_tool("remote_shell", {"command": "true", "timeout_sec": 0})
-        for bad in (10, 255, 262145, "big", True):
-            with self.assertRaisesRegex(ValueError, "max_output_bytes"):
-                mcp.translate_tool("remote_shell", {"command": "true", "max_output_bytes": bad})
-        _, args_ok, _ = mcp.translate_tool("remote_shell", {"command": "a" * 65536})
-        self.assertEqual(len(args_ok["command"]), 65536)
-        _, _, shell_timeout = mcp.translate_tool("remote_shell", {"command": "true", "timeout_sec": 300})
-        self.assertEqual(shell_timeout, 360.0)
-        _, _, shell_timeout_floor = mcp.translate_tool("remote_shell", {"command": "true", "timeout_sec": 5})
-        self.assertEqual(shell_timeout_floor, 120.0)
-        _, _, probe_timeout = mcp.translate_tool("remote_host_probe", {"target": "sim"})
-        self.assertEqual(probe_timeout, 90.0)
+        # CLI validation for empty command, timeout bounds, and max_output_bytes bounds.
+        self.clear_ssh_log()
+        for argv, needle in (
+            (["shell", "--host", "box", "--json", ""], "non-empty"),
+            (["shell", "--host", "box", "--json", "--timeout", "-1", "true"], "timeout_sec"),
+            (["shell", "--host", "box", "--json", "--timeout", "0", "true"], "timeout_sec"),
+            (["shell", "--host", "box", "--json", "--max-output-bytes", "10", "true"], "max_output_bytes"),
+            (["shell", "--host", "box", "--json", "--max-output-bytes", "255", "true"], "max_output_bytes"),
+            (["shell", "--host", "box", "--json", "--max-output-bytes", "262145", "true"], "max_output_bytes"),
+        ):
+            bad = self.cli(*argv)
+            self.assertEqual(bad.returncode, 1, (argv, bad.stdout, bad.stderr))
+            payload = json.loads(bad.stdout)
+            self.assertEqual(payload["status"], "invalid_request")
+            self.assertIn(needle, payload["error"])
+        self.assertEqual(self.ssh_calls(), [])
         # Shell session scope list/reset works with multiple hosts and no default_host when --host given.
         self.write_hosts(
             'schema_version = 2\n'
@@ -1894,6 +1760,117 @@ class ShellCliMcpTests(ShellTestBase):
         with mock.patch.object(svc, "ssh_call", side_effect=AssertionError("offline")):
             sole = svc.op_session("list", scope="shell", config=self.config)
         self.assertEqual(sole["host"], "box")
+
+    def test_cli_shell_stdin_multiline_session_and_bounds(self):
+        self.write_hosts('schema_version = 2\ndefault_host = "box"\n[hosts.box]\nssh = "sim-box"\nshell = "bash"\n')
+        multiline = "X='sq \"dq\" `bt`'\nprintf '%s\\n' \"$X\"\n"
+        p_raw = self.cli("shell", "--host", "box", "--stdin", input=multiline)
+        self.assertEqual(p_raw.returncode, 0, p_raw.stderr)
+        self.assertEqual(p_raw.stdout, 'sq "dq" `bt`\n')
+
+        p_json = self.cli("shell", "--host", "box", "--stdin", "--json", input=multiline)
+        self.assertEqual(p_json.returncode, 0, p_json.stderr)
+        data = json.loads(p_json.stdout)
+        self.assertEqual((data["status"], data["exit_code"], data["stdout"]), ("completed", 0, 'sq "dq" `bt`\n'))
+
+        # --stdin with --session and --cwd commits state across calls.
+        work_dir = self.tmp / "stdin_work"
+        work_dir.mkdir()
+        p_s1 = self.cli(
+            "shell", "--host", "box", "--session", "st1", "--cwd", str(work_dir), "--stdin", "--json",
+            input="export STDIN_KEY='hello world'\npwd\n",
+        )
+        self.assertEqual(p_s1.returncode, 0, p_s1.stderr)
+        d_s1 = json.loads(p_s1.stdout)
+        self.assertEqual((d_s1["status"], d_s1["state_updated"], d_s1["cwd"]), ("completed", True, str(work_dir)))
+        p_s2 = self.cli(
+            "shell", "--host", "box", "--session", "st1", "--stdin", "--json",
+            input="printf '%s|%s\\n' \"$PWD\" \"$STDIN_KEY\"\n",
+        )
+        self.assertEqual(p_s2.returncode, 0, p_s2.stderr)
+        self.assertEqual(json.loads(p_s2.stdout)["stdout"].strip(), f"{work_dir}|hello world")
+
+        # Mutual exclusion & missing/empty/oversize/NUL/non-UTF-8 rejection BEFORE SSH.
+        self.clear_ssh_log()
+        for argv, stdin_data, needle in (
+            (["shell", "--host", "box", "--stdin", "echo hi"], "echo two", "never both"),
+            (["shell", "--host", "box", "--stdin", ""], "echo two", "never both"),
+            (["shell", "--host", "box"], None, "COMMAND or --stdin"),
+            (["shell", "--host", "box", "--stdin"], b"", "non-empty"),
+            (["shell", "--host", "box", "--stdin"], b"echo " + b"x" * 65532, "65536"),
+            (["shell", "--host", "box", "--stdin"], b"echo a\x00b", "NUL"),
+            (["shell", "--host", "box", "--stdin"], b"\xff\xfe", "UTF-8"),
+        ):
+            payload = stdin_data if isinstance(stdin_data, bytes) else (stdin_data.encode("utf-8") if stdin_data is not None else None)
+            raw_bad = self.cli(*argv, text=False, input=payload)
+            self.assertEqual(raw_bad.returncode, 1, (argv, raw_bad.stdout, raw_bad.stderr))
+            self.assertIn(needle.encode("utf-8"), raw_bad.stderr)
+            js_bad = self.cli(argv[0], "--json", *argv[1:], text=False, input=payload)
+            self.assertEqual(js_bad.returncode, 1)
+            js_err = json.loads(js_bad.stdout.decode("utf-8"))
+            self.assertEqual(js_err["status"], "invalid_request")
+            self.assertIn(needle, js_err["error"])
+        self.assertEqual(self.ssh_calls(), [])
+
+        # Exact 65536-byte command over --stdin succeeds (including trailing newline preservation).
+        exact_stdin = ("true" + " " * (shell.MAX_SHELL_COMMAND_BYTES - 5) + "\n").encode("utf-8")
+        self.assertEqual(len(exact_stdin), shell.MAX_SHELL_COMMAND_BYTES)
+        ok_max = self.cli("shell", "--host", "box", "--stdin", "--json", text=False, input=exact_stdin)
+        self.assertEqual(ok_max.returncode, 0, ok_max.stderr)
+        self.assertEqual(json.loads(ok_max.stdout.decode("utf-8"))["status"], "completed")
+
+        # Direct bounded read unit check: stops at 65537 bytes without consuming 1 MiB stream; StringIO fallback too.
+        class _CountingStream:
+            def __init__(self, total: int) -> None:
+                self.remaining = total
+                self.read_bytes = 0
+                self.buffer = self
+
+            def read(self, n: int = -1) -> bytes:
+                take = self.remaining if (n is None or n < 0) else min(self.remaining, n)
+                self.remaining -= take
+                self.read_bytes += take
+                return b"a" * take
+
+        big = _CountingStream(1024 * 1024)
+        with mock.patch.object(sys, "stdin", big):
+            with self.assertRaisesRegex(ValueError, "65536"):
+                rr_cli._read_shell_command_stdin()
+        self.assertEqual(big.read_bytes, shell.MAX_SHELL_COMMAND_BYTES + 1)
+
+        with mock.patch.object(sys, "stdin", io.StringIO("line1\n  line2 \n")):
+            self.assertEqual(rr_cli._read_shell_command_stdin(), "line1\n  line2 \n")
+        with mock.patch.object(sys, "stdin", io.StringIO("\udcff")):
+            with self.assertRaisesRegex(ValueError, "UTF-8"):
+                rr_cli._read_shell_command_stdin()
+        with mock.patch.object(sys, "stdin", None):
+            with self.assertRaisesRegex(ValueError, "readable stdin"):
+                rr_cli._read_shell_command_stdin()
+        with mock.patch.object(sys, "stdin", io.BytesIO(b"echo ok\n")):
+            self.assertEqual(rr_cli._read_shell_command_stdin(), "echo ok\n")
+        with mock.patch.object(sys, "stdin", io.BytesIO(b"\xff\xfe")):
+            with self.assertRaisesRegex(ValueError, "UTF-8"):
+                rr_cli._read_shell_command_stdin()
+        with mock.patch.object(sys, "stdin", io.BytesIO(b"a" * (shell.MAX_SHELL_COMMAND_BYTES + 1))):
+            with self.assertRaisesRegex(ValueError, "65536"):
+                rr_cli._read_shell_command_stdin()
+
+        # Closed fd 0 (<&-) sets sys.stdin = None in CPython: raw mode -> stderr (no traceback), --json -> invalid_request.
+        raw_closed = subprocess.run(
+            ["/bin/sh", "-c", '"$@" <&-', "--", *CLI, "shell", "--host", "box", "--stdin"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(raw_closed.returncode, 1)
+        self.assertNotIn("Traceback", raw_closed.stderr)
+        self.assertIn("readable stdin", raw_closed.stderr)
+        js_closed = subprocess.run(
+            ["/bin/sh", "-c", '"$@" <&-', "--", *CLI, "shell", "--host", "box", "--json", "--stdin"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(js_closed.returncode, 1)
+        self.assertNotIn("Traceback", js_closed.stderr)
+        self.assertEqual(json.loads(js_closed.stdout)["status"], "invalid_request")
+        self.assertIn("readable stdin", json.loads(js_closed.stdout)["error"])
 
 
 if __name__ == "__main__":

@@ -776,7 +776,7 @@ def remote_submit(
         if not workdir.is_dir():
             raise ValueError(
                 f"No remote workspace at {workdir}. Sync it first, or run an ad-hoc command without a workspace "
-                "(MCP: omit 'repo' with no_sync=true; CLI: --no-project --no-sync; defaults safely to "
+                "(CLI: --no-project --no-sync; defaults safely to "
                 "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
             )
     if request.get("adhoc_existing_dir") and not workdir.is_dir():

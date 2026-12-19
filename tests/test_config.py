@@ -204,7 +204,8 @@ class ConfigAndBindingsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             hint = transport._ssh_auth_hint(["ssh", "box"], 255, "Permission denied (publickey,password).")
             self.assertIn("SSH_AUTH_SOCK", hint)
-            self.assertIn("env_vars", hint)
+            self.assertIn("IdentityFile", hint)
+            self.assertNotIn("mcp", hint.lower())
         with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": str(self.tmp / "missing.sock")}, clear=True):
             hint2 = transport._ssh_auth_hint(["ssh", "box"], 255, "Permission denied (publickey).")
             self.assertIn("missing or unreachable socket", hint2)
@@ -565,7 +566,7 @@ class ConfigAndBindingsTests(unittest.TestCase):
         )
         self.assertIn("Queued waiting for GPU lock (held by rr-prev)", queued)
         self.assertIn("Other bound host(s) for this repo: gpu-a", queued)
-        self.assertIn("all_hosts=true", queued)
+        self.assertIn("remote-run doctor --all", queued)
 
         single = svc.continuation(
             {"name": "gpu-b"},

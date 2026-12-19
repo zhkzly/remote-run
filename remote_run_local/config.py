@@ -1091,7 +1091,7 @@ def resolve_effective_config(
 
 
 def redact_config_view(resolved: dict) -> dict:
-    """Public redacted representation returned by `remote-run config` and `remote_config`."""
+    """Public redacted representation returned by `remote-run config`."""
     host = resolved["host"]
     repo_bind = resolved["bindings"]["repo"]
     co_bind = resolved["bindings"]["checkout"]
