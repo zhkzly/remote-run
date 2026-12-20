@@ -1,4 +1,4 @@
-"""Agent Skill discovery and explicit installation for Claude Code, Codex, and Antigravity."""
+"""Agent Skill discovery and single-file SKILL.md installation."""
 from __future__ import annotations
 
 import os
@@ -11,21 +11,13 @@ _SKILL_TARGETS = ("agents", "claude")
 
 
 def _skill_files(src: Path) -> list[str]:
-    files: list[str] = []
     skill_md = src / "SKILL.md"
     if not skill_md.is_file() or skill_md.is_symlink():
         raise FileNotFoundError(f"Bundled SKILL.md not found under {src}")
-    files.append("SKILL.md")
-    refs_dir = src / "references"
-    if refs_dir.is_dir() and not refs_dir.is_symlink():
-        for item in sorted(refs_dir.iterdir()):
-            if item.suffix == ".md" and item.is_file() and not item.is_symlink():
-                files.append(f"references/{item.name}")
-    return files
+    return ["SKILL.md"]
 
 
 def locate_skill_source() -> tuple[Path, str]:
-    """Locate the canonical skill directory from either a git checkout or a bundled wheel install."""
     pkg_dir = Path(__file__).resolve().parent.parent
     checkout_src = pkg_dir.parent / "skills" / "remote-run"
     if (checkout_src / "SKILL.md").is_file() and not (checkout_src / "SKILL.md").is_symlink():
@@ -33,11 +25,10 @@ def locate_skill_source() -> tuple[Path, str]:
     bundled_src = pkg_dir / "_bundled_skill"
     if (bundled_src / "SKILL.md").is_file() and not (bundled_src / "SKILL.md").is_symlink():
         return bundled_src, "bundled"
-    raise FileNotFoundError("Could not locate bundled remote-run skill files")
+    raise FileNotFoundError("Could not locate bundled remote-run skill")
 
 
 def op_skill_path() -> dict:
-    """Return the resolved path and file list for the bundled remote-run Agent Skill (read-only)."""
     src, origin = locate_skill_source()
     return {
         "status": "ok",
@@ -55,8 +46,7 @@ def _resolve_install_targets(target: str, dest_dir: str | Path | None) -> list[t
         if not str(raw).strip():
             raise ValueError("--dir must be a non-empty path")
         resolved = raw.resolve()
-        home = Path.home().resolve()
-        if resolved == Path("/") or home.is_relative_to(resolved):
+        if resolved == Path("/") or Path.home().resolve().is_relative_to(resolved):
             raise ValueError(f"Refusing unsafe skill install directory: {resolved}")
         return [("custom", resolved)]
     if target not in ("all", *_SKILL_TARGETS):
@@ -71,21 +61,18 @@ def _resolve_install_targets(target: str, dest_dir: str | Path | None) -> list[t
 
 
 def _check_existing_dest(dest: Path, *, force: bool) -> str:
-    """Return existing kind ('absent', 'symlink', 'managed_dir') or raise on unsafe overwrite."""
     if dest.is_symlink():
         return "symlink"
     if not dest.exists():
         return "absent"
     if not dest.is_dir():
         if not force:
-            raise ValueError(f"Destination exists and is not a directory: {dest} (pass --force to replace)")
+            raise ValueError(f"Destination exists and is not a directory: {dest} (pass --force)")
         return "file"
     if (dest / "SKILL.md").is_file() or not any(dest.iterdir()):
         return "managed_dir"
     if not force:
-        raise ValueError(
-            f"Destination exists and does not look like a remote-run skill directory: {dest} (pass --force to replace)"
-        )
+        raise ValueError(f"Destination exists and is not a remote-run skill directory: {dest} (pass --force)")
     return "managed_dir"
 
 
@@ -97,14 +84,12 @@ def _copy_skill_tree(src: Path, files: list[str], dest: Path, existing_kind: str
         stage.mkdir(mode=0o755)
         for rel in files:
             src_file = src / rel
-            st = os.lstat(src_file)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(os.lstat(src_file).st_mode):
                 raise ValueError(f"Refusing non-regular skill source file: {src_file}")
             out_file = stage / rel
-            out_file.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src_file, out_file)
             os.chmod(out_file, 0o644)
-        if existing_kind == "symlink" or existing_kind == "file":
+        if existing_kind in ("symlink", "file"):
             dest.unlink()
             os.replace(stage, dest)
         elif existing_kind == "managed_dir":
@@ -148,13 +133,11 @@ def op_skill_install(
     dry_run: bool = False,
     force: bool = False,
 ) -> dict:
-    """Explicitly install the bundled remote-run Agent Skill into agent skill directories."""
     src, origin = locate_skill_source()
     files = _skill_files(src)
     targets = _resolve_install_targets(target, dest_dir)
     mode = "copy" if (copy or origin != "checkout") else "symlink"
 
-    # Validate every destination before mutating anything.
     checked: list[tuple[str, Path, str]] = []
     for tname, dest in targets:
         if not dest.is_symlink() and dest.resolve() == src.resolve():

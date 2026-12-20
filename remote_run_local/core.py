@@ -1,11 +1,9 @@
-"""Shared zero-dependency primitives, validators, and protocol constants for remote-run v2."""
+"""Shared zero-dependency primitives, validators, and protocol constants for remote-run v3 (Py3.8+ safe)."""
 from __future__ import annotations
 
-import base64
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import errno
-import fcntl
 from fnmatch import fnmatchcase
 import functools
 import grp
@@ -16,18 +14,18 @@ import os
 from pathlib import Path, PurePosixPath
 import pwd
 import re
-import signal
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
 import time
 
-PROTOCOL_VERSION = 2
-SCHEMA_VERSION = 2
+PROTOCOL_VERSION = 3
+MARKER_VERSION = 3
 CONTROL_REPLY = "__REMOTE_RUN_REPLY__:"
 STREAM_EVENT_PREFIX = "__REMOTE_RUN_STREAM__:"
-DEFAULT_REMOTE_ROOT = "~/.local/share/remote-run-v2"
+DEFAULT_REMOTE_ROOT = "~/.local/share/remote-run-v3"
 
 ROOT_MARKER = ".remote-run-root.json"
 WORKSPACE_MARKER = ".remote-run-workspace.json"
@@ -36,35 +34,29 @@ RUN_MARKER = ".remote-run-job.json"
 PULL_STAGE_MARKER = ".remote-run-pull-stage.json"
 CONTROL_ROOT_FILES = {ROOT_MARKER, WORKSPACE_MARKER, SYNCED_MANIFEST, RUN_MARKER}
 
-HARD_EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".env", ".env.local"}
+HARD_EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".gnupg", ".env", ".env.local", ".remote-run-pulls"}
+HARD_EXCLUDED_ROOT_FILES = {".remote-run.toml", ".remote-run.local.toml"}
 ENV_LOCAL_RE = re.compile(r"^\.env\.[^/]+\.local$")
-_PRIVATE_BINDING_FILE_RE = re.compile(r"^(?:repo|checkout)-[0-9a-f]{64}\.toml(?:\.lock)?$")
+ENV_TEMPLATE_ALLOWLIST = {".env.example", ".env.sample", ".env.template"}
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class RemoteProtocolError(RuntimeError):
+    """Raised when remote worker framing/reply fails (eligible for transient transport retry)."""
 
 TERMINAL = {"completed", "failed", "interrupted", "cancelled", "timed_out", "busy"}
 POSIX_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-RESERVED_ENV_KEYS = {"PATH", "BASH_ENV"}
-SKIP_SSH_BASELINE_ENV = {
-    "_", "PWD", "OLDPWD", "SHLVL", "BASH_EXECUTION_STRING", "PPID",
-    "PATH", "BASH_ENV",
-}
-SKIP_SESSION_PREFIXES = ("TMUX", "REMOTE_RUN_", "__RR_", "__rr_")
-
-ENV_IGNORED_EXACT = {"PWD", "OLDPWD", "SHLVL", "_", "IFS", "ENV", "BASH_ENV"}
-ENV_IGNORED_PREFIXES = ("TMUX", "SSH_", "REMOTE_RUN_", "__RR_", "__rr_")
+RESERVED_ENV_KEYS = {"PATH", "BASH_ENV", "VIRTUAL_ENV"}
+SKIP_SSH_BASELINE_ENV = {"_", "PWD", "OLDPWD", "SHLVL", "BASH_EXECUTION_STRING", "PPID", "PATH", "BASH_ENV"}
 
 MAX_LOG_TAIL_BYTES = 4 * 1024 * 1024
-MAX_LOG_SCAN_BYTES = 16 * 1024 * 1024
-MAX_LOG_FILTER_LINE_CHARS = 16384
-
-HOST_SSH_MUX_VALUES = ("managed", "config", "off")
-HOST_SHELL_VALUES = ("auto", "bash", "sh")
-DEFAULT_SSH_MUX = "managed"
-DEFAULT_SHELL = "auto"
-MAX_SHELL_COMMAND_BYTES = 64 * 1024
+MAX_STDIN_SCRIPT_BYTES = 64 * 1024
 DEFAULT_SHELL_TIMEOUT_SEC = 60.0
 DEFAULT_MAX_OUTPUT_BYTES = 32768
+
+HOST_SSH_MUX_VALUES = ("managed", "config", "off")
+DEFAULT_SSH_MUX = "managed"
 
 
 # === Pure Validators & Pathname Matching ===
@@ -89,14 +81,10 @@ def clean_label(value: object, label: str = "label") -> str:
 
 
 def command_preview(argv: list[str] | None, shell: str = "", *, max_len: int = 80) -> str:
-    """Compact single-line sanitized preview of a run's command for ps/logs display."""
+    """Compact single-line sanitized preview of a run's command for ps/status display."""
     raw = ""
     if argv:
-        parts = []
-        for a in argv:
-            if isinstance(a, str) and a:
-                parts.append(a)
-        raw = " ".join(parts)
+        raw = " ".join(a for a in argv if isinstance(a, str) and a)
     elif isinstance(shell, str) and shell:
         fallback_line = ""
         for line in shell.splitlines():
@@ -134,30 +122,19 @@ def is_hard_excluded(
     extra_blocked_prefixes: tuple[str, ...] = (),
 ) -> bool:
     norm = rel.strip("/")
-    if not norm:
-        return True
-    if norm in extra_blocked or norm in CONTROL_ROOT_FILES:
+    if not norm or norm in extra_blocked or norm in CONTROL_ROOT_FILES or norm in HARD_EXCLUDED_ROOT_FILES:
         return True
     if any(norm == p or norm.startswith(p + "/") for p in extra_blocked_prefixes):
         return True
     parts = norm.split("/")
     if parts[0].startswith(".remote-run-gc-"):
         return True
-    if norm == ".remote-run.toml":
-        return True
     for part in parts:
-        if part in HARD_EXCLUDED_COMPONENTS or ENV_LOCAL_RE.fullmatch(part):
-            return True
-    return False
-
-
-def _is_private_remote_run_state(rel: str) -> bool:
-    """Catch private remote-run XDG binding/catalog files anywhere in a repo across XDG contexts."""
-    parts = rel.strip("/").split("/")
-    for i, part in enumerate(parts):
-        if _PRIVATE_BINDING_FILE_RE.fullmatch(part) or (part.startswith(".") and _PRIVATE_BINDING_FILE_RE.fullmatch(part[1:])):
-            return True
-        if part == "remote-run" and i + 1 < len(parts) and parts[i + 1] in ("hosts.toml", "bindings"):
+        if (
+            part in HARD_EXCLUDED_COMPONENTS
+            or ENV_LOCAL_RE.fullmatch(part)
+            or (part.startswith(".env.") and part not in ENV_TEMPLATE_ALLOWLIST)
+        ):
             return True
     return False
 
@@ -180,11 +157,11 @@ def check_env_map(
             if name in RESERVED_ENV_KEYS or name.startswith(("REMOTE_RUN_", "__RR_", "__rr_")):
                 raise ValueError(
                     f"{label} cannot set reserved variable {name!r} "
-                    f"(use 'path' for PATH; REMOTE_RUN_*, __RR_*, __rr_*, and BASH_ENV are reserved)"
+                    "(use 'path'/'venv' instead; REMOTE_RUN_*, BASH_ENV, PATH, and VIRTUAL_ENV are managed)"
                 )
             if gpu_managed and name == "CUDA_VISIBLE_DEVICES":
                 raise ValueError(
-                    f"{label} cannot set CUDA_VISIBLE_DEVICES on a GPU-managed host; use --gpus / --no-gpu"
+                    f"{label} cannot set CUDA_VISIBLE_DEVICES on a GPU-managed run; use --gpu"
                 )
         out[name] = v
     return out
@@ -253,37 +230,6 @@ def validate_path_entry(value: object, label: str, *, allow_relative: bool = Fal
     raise ValueError(f"Expected absolute or '~/...' {label}: {value!r}")
 
 
-def validate_check_path_spec(value: object) -> str:
-    """Validate read-only doctor path check syntax without touching the remote host."""
-    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
-        raise ValueError(f"Invalid path check spec {value!r}")
-    if value.startswith("shared:"):
-        sub = value[len("shared:"):]
-        if sub not in ("", "."):
-            rel_path(sub, "shared check_path")
-        return value
-    if value.startswith("workspace:"):
-        sub = value[len("workspace:"):]
-        if sub not in ("", "."):
-            rel_path(sub, "workspace check_path")
-        return value
-    if value.startswith("env:"):
-        body = value[len("env:"):]
-        if "/" in body:
-            var, sub = body.split("/", 1)
-            posix_env_name(var, "env check_path variable")
-            if sub:
-                rel_path(sub, "env check_path subpath")
-        else:
-            posix_env_name(body, "env check_path variable")
-        return value
-    if value.startswith("/") or value.startswith("~"):
-        return remote_path(value, "check_path")
-    raise ValueError(
-        f"Invalid path check {value!r}; expected 'shared:<rel>', 'workspace:<rel>', 'env:<VAR>[/<rel>]', '/...', or '~/...'"
-    )
-
-
 def validate_pattern(value: object, label: str = "pattern") -> str:
     if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
         raise ValueError(f"Invalid {label}: {value!r}")
@@ -326,14 +272,13 @@ def _match_segments(path_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> 
 
 
 def match_pattern(rel: str, pattern: str) -> bool:
-    """Match root-relative POSIX path against validated v2 glob pattern."""
+    """Match root-relative POSIX path against validated glob pattern."""
     dir_only = pattern.endswith("/")
     pat_parts = tuple(pattern.rstrip("/").split("/"))
     path_parts = tuple(rel.strip("/").split("/"))
     if not path_parts or path_parts == ("",):
         return False
     if dir_only:
-        # Matches the directory itself or any path beneath a matching directory prefix.
         for end in range(1, len(path_parts) + 1):
             if _match_segments(path_parts[:end], pat_parts):
                 return True
@@ -356,71 +301,71 @@ def validate_gpu_indices(values: object, label: str = "gpus") -> list[int]:
     return out
 
 
+def parse_gpu_spec(raw: object, label: str = "gpus") -> dict:
+    """Parse None | dict | 'auto' | 'auto:N' | 'none' | '0,1' | [0, 1] into canonical GPU spec."""
+    if raw is None:
+        return {"mode": "none", "indices": [], "count": 0}
+    if isinstance(raw, dict):
+        mode = raw.get("mode")
+        if mode == "none":
+            return {"mode": "none", "indices": [], "count": 0}
+        if mode == "auto":
+            cnt = raw.get("count", 1)
+            if type(cnt) is not int or cnt < 1:
+                raise ValueError(f"Invalid {label} count: {cnt!r}")
+            return {"mode": "auto", "indices": [], "count": cnt}
+        if mode == "explicit":
+            idxs = validate_gpu_indices(raw.get("indices", []), label)
+            if not idxs:
+                raise ValueError(f"Explicit {label} cannot be empty")
+            return {"mode": "explicit", "indices": idxs, "count": len(idxs)}
+        raise ValueError(f"Invalid {label} dict mode: {raw!r}")
+    if isinstance(raw, list):
+        if not raw:
+            return {"mode": "none", "indices": [], "count": 0}
+        idxs = validate_gpu_indices(raw, label)
+        return {"mode": "explicit", "indices": idxs, "count": len(idxs)}
+    if isinstance(raw, str):
+        text = raw.strip()
+        low = text.lower()
+        if not text:
+            raise ValueError(f"{label} cannot be empty; use 'auto', 'auto:N', 'none', or '0,1'")
+        if low == "none":
+            return {"mode": "none", "indices": [], "count": 0}
+        if low == "auto":
+            return {"mode": "auto", "indices": [], "count": 1}
+        if low.startswith("auto:"):
+            cnt_s = low[len("auto:"):]
+            if not cnt_s.isdigit() or int(cnt_s) < 1:
+                raise ValueError(f"Invalid {label} {raw!r}; expected 'auto:<positive int>' (e.g. 'auto:2')")
+            return {"mode": "auto", "indices": [], "count": int(cnt_s)}
+        parts: list[int] = []
+        for tok in text.split(","):
+            p = tok.strip()
+            if not p.isdigit():
+                raise ValueError(
+                    f"Invalid {label} {raw!r}; expected 'auto', 'auto:N', 'none', or GPU indices like '0,1'"
+                )
+            parts.append(int(p))
+        idxs = validate_gpu_indices(parts, label)
+        return {"mode": "explicit", "indices": idxs, "count": len(idxs)}
+    raise ValueError(f"{label} must be 'auto', 'auto:N', 'none', or a list of GPU indices (got {raw!r})")
+
+
+def format_gpu_spec(spec: dict | None) -> str:
+    if not isinstance(spec, dict) or spec.get("mode") == "none":
+        return "none"
+    if spec.get("mode") == "auto":
+        cnt = int(spec.get("count", 1))
+        return "auto" if cnt == 1 else f"auto:{cnt}"
+    idxs = spec.get("indices") or []
+    return ",".join(str(int(x)) for x in idxs) if idxs else "none"
+
+
 def validate_host_ssh_mux(value: object, label: str = "ssh_mux") -> str:
     if not isinstance(value, str) or value not in HOST_SSH_MUX_VALUES:
         raise ValueError(f"{label} must be one of {', '.join(HOST_SSH_MUX_VALUES)} (got {value!r})")
     return value
-
-
-def validate_host_shell(value: object, label: str = "shell") -> str:
-    if not isinstance(value, str) or value not in HOST_SHELL_VALUES:
-        raise ValueError(f"{label} must be one of {', '.join(HOST_SHELL_VALUES)} (got {value!r})")
-    return value
-
-
-def valid_env_key(key: str) -> bool:
-    return isinstance(key, str) and bool(POSIX_ENV_RE.fullmatch(key))
-
-
-def ignored_env_key(
-    key: str,
-    *,
-    ignored_exact: set[str] | frozenset[str] = ENV_IGNORED_EXACT,
-    ignored_prefixes: tuple[str, ...] = ENV_IGNORED_PREFIXES,
-) -> bool:
-    return key in ignored_exact or any(key.startswith(prefix) for prefix in ignored_prefixes)
-
-
-def parse_env0(data: bytes) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for item in data.split(b"\0"):
-        if not item or b"=" not in item:
-            continue
-        raw_key, raw_val = item.split(b"=", 1)
-        if not raw_key:
-            continue
-        out[os.fsdecode(raw_key)] = os.fsdecode(raw_val)
-    return out
-
-
-def merge_env_delta(
-    prev_env: dict[str, str],
-    prev_unset: list[str],
-    baseline: dict[str, str],
-    after: dict[str, str],
-    *,
-    ignored_exact: set[str] | frozenset[str] = ENV_IGNORED_EXACT,
-    ignored_prefixes: tuple[str, ...] = ENV_IGNORED_PREFIXES,
-) -> tuple[dict[str, str], list[str]]:
-    new_env = dict(prev_env)
-    new_unset = set(prev_unset)
-    changed = [
-        k for k, v in after.items()
-        if baseline.get(k) != v and valid_env_key(k)
-        and not ignored_env_key(k, ignored_exact=ignored_exact, ignored_prefixes=ignored_prefixes)
-    ]
-    removed = [
-        k for k in baseline
-        if k not in after and valid_env_key(k)
-        and not ignored_env_key(k, ignored_exact=ignored_exact, ignored_prefixes=ignored_prefixes)
-    ]
-    for k in changed:
-        new_env[k] = after[k]
-        new_unset.discard(k)
-    for k in removed:
-        new_env.pop(k, None)
-        new_unset.add(k)
-    return new_env, sorted(new_unset)
 
 
 # === Logging & UTF-8-Safe Slicing ===
@@ -455,8 +400,7 @@ def _trailing_incomplete_utf8_len(data: bytes) -> int:
     n = len(data)
     if n == 0:
         return 0
-    max_lookback = min(3, n)
-    for back in range(1, max_lookback + 1):
+    for back in range(1, min(3, n) + 1):
         b = data[n - back]
         if b < 0x80:
             return 0
@@ -464,35 +408,17 @@ def _trailing_incomplete_utf8_len(data: bytes) -> int:
             continue
         expected = _utf8_expected_len(b)
         if expected > back:
-            # Verify all following bytes are valid continuation bytes and prefix is legal.
             tail = data[n - back:]
             if all(0x80 <= c <= 0xBF for c in tail[1:]):
                 if expected == 3 and len(tail) >= 2:
-                    if b == 0xE0 and tail[1] < 0xA0:
-                        return 0
-                    if b == 0xED and tail[1] >= 0xA0:
+                    if (b == 0xE0 and tail[1] < 0xA0) or (b == 0xED and tail[1] >= 0xA0):
                         return 0
                 if expected == 4 and len(tail) >= 2:
-                    if b == 0xF0 and tail[1] < 0x90:
-                        return 0
-                    if b == 0xF4 and tail[1] >= 0x90:
+                    if (b == 0xF0 and tail[1] < 0x90) or (b == 0xF4 and tail[1] >= 0x90):
                         return 0
                 return back
         return 0
     return 0
-
-
-def _compile_log_filter(pattern: object, label: str) -> re.Pattern[str] | None:
-    if not pattern:
-        return None
-    if not isinstance(pattern, str):
-        raise ValueError(f"{label} must be a string")
-    if len(pattern) > 256:
-        raise ValueError(f"{label} exceeds 256 characters")
-    try:
-        return re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"Invalid {label} regex {pattern!r}: {exc}") from exc
 
 
 def read_log_slice(
@@ -500,108 +426,23 @@ def read_log_slice(
     *,
     offset: int | None = None,
     tail_bytes: int = 8192,
-    raw_log: bool = False,
-    binary: bool = False,
     active: bool = False,
-    log_grep: str = "",
-    log_exclude: str = "",
 ) -> dict:
     if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
-        raise ValueError(f"--tail-bytes must be between 1 and {MAX_LOG_TAIL_BYTES}")
+        raise ValueError(f"--tail must be between 1 and {MAX_LOG_TAIL_BYTES}")
     if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):
-        raise ValueError("--offset must be non-negative")
-    grep_re = _compile_log_filter(log_grep, "log_grep")
-    excl_re = _compile_log_filter(log_exclude, "log_exclude")
-    has_filter = grep_re is not None or excl_re is not None
-    if has_filter:
-        if raw_log or binary:
-            raise ValueError("log_grep/log_exclude cannot be combined with raw_log or binary mode")
-        if offset is not None:
-            raise ValueError("log_grep/log_exclude cannot be combined with offset")
+        raise ValueError("offset must be non-negative")
     try:
         fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        result: dict = {"total_bytes": 0, "offset": 0, "next_offset": 0, "truncated": False}
-        if has_filter:
-            result.update(text="", filtered=True, matched_lines=0, scanned_bytes=0)
-            return result
-        if not binary:
-            result["text"] = ""
-        if raw_log or binary:
-            result["data"] = ""
-        return result
+        return {"total_bytes": 0, "offset": 0, "next_offset": 0, "truncated": False, "text": ""}
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Run log is not a regular file: {log_path}")
+        if info.st_mode & 0o002:
+            raise ValueError(f"Refusing world-writable run log: {log_path}")
         size = info.st_size
-        if has_filter:
-            max_scan = min(max(tail_bytes * 64, 4 * 1024 * 1024), MAX_LOG_SCAN_BYTES)
-            scan_start = max(0, size - max_scan) if size > max_scan else 0
-            f.seek(scan_start)
-            raw_chunk = f.read(max_scan)
-            if scan_start > 0:
-                skip = 0
-                while skip < min(3, len(raw_chunk)) and (0x80 <= raw_chunk[skip] <= 0xBF):
-                    skip += 1
-                if skip:
-                    scan_start += skip
-                    raw_chunk = raw_chunk[skip:]
-                nl = raw_chunk.find(b"\n")
-                if nl != -1 and nl + 1 < len(raw_chunk):
-                    scan_start += nl + 1
-                    raw_chunk = raw_chunk[nl + 1:]
-            scanned_bytes = len(raw_chunk)
-            decoded = fold_cr(raw_chunk.decode("utf-8", errors="replace"))
-            matched: list[str] = []
-            filter_line_truncated = False
-            for line in decoded.splitlines(keepends=True):
-                raw_line = line.rstrip("\r\n")
-                if len(raw_line) > MAX_LOG_FILTER_LINE_CHARS:
-                    filter_line_truncated = True
-                    probe = raw_line[:MAX_LOG_FILTER_LINE_CHARS]
-                else:
-                    probe = raw_line
-                if grep_re is not None and not grep_re.search(probe):
-                    continue
-                if excl_re is not None and excl_re.search(probe):
-                    continue
-                matched.append(line)
-            total_matched = len(matched)
-            dropped = False
-            if tail_bytes > 0:
-                kept: list[str] = []
-                used = 0
-                for line in reversed(matched):
-                    lb = len(line.encode("utf-8"))
-                    if used + lb > tail_bytes:
-                        if not kept:
-                            enc = line.encode("utf-8")[-tail_bytes:]
-                            skip_u = 0
-                            while skip_u < min(3, len(enc)) and (0x80 <= enc[skip_u] <= 0xBF):
-                                skip_u += 1
-                            kept.append(enc[skip_u:].decode("utf-8", errors="replace"))
-                        dropped = True
-                        break
-                    kept.append(line)
-                    used += lb
-                kept.reverse()
-                filtered_text = "".join(kept)
-            else:
-                filtered_text = "".join(matched)
-            res_f = {
-                "total_bytes": size,
-                "offset": scan_start,
-                "next_offset": size,
-                "truncated": scan_start > 0 or dropped,
-                "text": filtered_text,
-                "filtered": True,
-                "matched_lines": total_matched,
-                "scanned_bytes": scanned_bytes,
-            }
-            if filter_line_truncated:
-                res_f["filter_line_truncated"] = True
-            return res_f
         if offset is not None:
             start = max(0, min(offset, size))
             f.seek(start)
@@ -610,67 +451,57 @@ def read_log_slice(
             start = size - tail_bytes
             f.seek(start)
             chunk = f.read(tail_bytes)
-            if not binary:
-                skip = 0
-                while skip < min(3, len(chunk)) and (0x80 <= chunk[skip] <= 0xBF):
-                    skip += 1
-                if skip:
-                    start += skip
-                    chunk = chunk[skip:]
-                if not raw_log:
-                    nl = chunk.find(b"\n")
-                    if nl != -1 and nl + 1 < len(chunk):
-                        start += nl + 1
-                        chunk = chunk[nl + 1:]
+            skip = 0
+            while skip < min(3, len(chunk)) and (0x80 <= chunk[skip] <= 0xBF):
+                skip += 1
+            if skip:
+                start += skip
+                chunk = chunk[skip:]
+            nl = chunk.find(b"\n")
+            if nl != -1 and nl + 1 < len(chunk):
+                start += nl + 1
+                chunk = chunk[nl + 1:]
         else:
             start = 0
             chunk = f.read(tail_bytes)
 
-        if not binary:
-            more_in_file = (start + len(chunk)) < size
-            if more_in_file or active:
-                incomplete = _trailing_incomplete_utf8_len(chunk)
-                if incomplete:
-                    if incomplete < len(chunk):
-                        chunk = chunk[:-incomplete]
-                    elif more_in_file:
-                        # Single multi-byte char exceeds tiny requested page: peek ahead safely and
-                        # only consume valid continuation bytes so invalid bytes aren't eaten.
-                        needed = _utf8_expected_len(chunk[0]) - len(chunk)
-                        if needed > 0:
-                            extra = f.read(needed)
-                            cand = chunk + extra
-                            valid_len = len(chunk)
-                            for idx in range(len(chunk), len(cand)):
-                                b = cand[idx]
-                                if not (0x80 <= b <= 0xBF):
+        more_in_file = (start + len(chunk)) < size
+        if more_in_file or active:
+            incomplete = _trailing_incomplete_utf8_len(chunk)
+            if incomplete:
+                if incomplete < len(chunk):
+                    chunk = chunk[:-incomplete]
+                elif more_in_file:
+                    needed = _utf8_expected_len(chunk[0]) - len(chunk)
+                    if needed > 0:
+                        extra = f.read(needed)
+                        cand = chunk + extra
+                        valid_len = len(chunk)
+                        for idx in range(len(chunk), len(cand)):
+                            b = cand[idx]
+                            if not (0x80 <= b <= 0xBF):
+                                break
+                            if idx == 1:
+                                b0 = cand[0]
+                                if (b0 == 0xE0 and b < 0xA0) or (b0 == 0xED and b >= 0xA0):
                                     break
-                                if idx == 1:
-                                    b0 = cand[0]
-                                    if (b0 == 0xE0 and b < 0xA0) or (b0 == 0xED and b >= 0xA0):
-                                        break
-                                    if (b0 == 0xF0 and b < 0x90) or (b0 == 0xF4 and b >= 0x90):
-                                        break
-                                valid_len = idx + 1
-                            chunk = cand[:valid_len]
-                    elif active:
-                        # Only incomplete sequence at active EOF: hold back until writer finishes codepoint.
-                        chunk = b""
+                                if (b0 == 0xF0 and b < 0x90) or (b0 == 0xF4 and b >= 0x90):
+                                    break
+                            valid_len = idx + 1
+                        chunk = cand[:valid_len]
+                elif active:
+                    chunk = b""
 
     next_offset = start + len(chunk)
     truncated = next_offset < size if offset is not None else (start > 0 or next_offset < size)
-    result: dict = {
+    decoded = chunk.decode("utf-8", errors="replace")
+    return {
         "total_bytes": size,
         "offset": start,
         "next_offset": next_offset,
         "truncated": truncated,
+        "text": fold_cr(decoded),
     }
-    if not binary:
-        decoded = chunk.decode("utf-8", errors="replace")
-        result["text"] = decoded if raw_log else fold_cr(decoded)
-    if raw_log or binary:
-        result["data"] = base64.b64encode(chunk).decode("ascii")
-    return result
 
 
 # === Security, Filesystem & Process Primitives ===
@@ -768,7 +599,7 @@ def check_directory_chain(path: Path, label: str, *, trusted: bool = False) -> N
             if bad_owner or world_writable or group_writable:
                 raise ValueError(
                     f"{label} includes a directory writable by another user: {part} "
-                    f"(fix permissions or choose a root under your home directory)"
+                    "(fix permissions or choose a root under your home directory)"
                 )
         private_parent |= (
             info.st_uid == euid
@@ -862,7 +693,7 @@ def boot_id() -> str:
 
 
 def _read_proc_stat_fields(stat_path: Path) -> list[str]:
-    """Parse fields after '(comm) ' from Linux /proc/*/stat using raw bytes (comm may be truncated mid-UTF-8)."""
+    """Parse fields after '(comm) ' from Linux /proc/*/stat using raw bytes."""
     raw = stat_path.read_bytes()
     tail = raw.rpartition(b") ")[2]
     if not tail:
@@ -882,9 +713,7 @@ def process_identity(pid) -> list[str] | None:
 
 def owns_process(pid, expected, *, group: bool = False) -> bool:
     if expected is None:
-        if boot_id():
-            return False
-        if type(pid) is not int or pid < 1:
+        if boot_id() or type(pid) is not int or pid < 1:
             return False
         if group:
             if not pid_alive(pid):
@@ -955,7 +784,6 @@ def file_snapshot(directory: int, name: str) -> dict:
 
 
 def _is_proc_entry_live(entry: Path, fields: list[str]) -> bool:
-    """Return True if process entry is non-zombie or has a live sibling thread in /proc/<pid>/task."""
     if fields[0] not in ("Z", "X", "x"):
         return True
     task_dir = entry / "task"
@@ -973,25 +801,18 @@ def _is_proc_entry_live(entry: Path, fields: list[str]) -> bool:
 
 
 def _has_other_pgid_members(pgid: int, exclude_pid: int) -> bool:
-    """Return True if any live (non-zombie) process OR thread other than exclude_pid belongs to process group pgid."""
     if not os.path.isdir("/proc"):
         return False
     target = str(pgid)
     try:
         with os.scandir("/proc") as entries:
             for entry in entries:
-                name = entry.name
-                if not name.isdigit():
-                    continue
-                pid = int(name)
-                if pid == exclude_pid:
+                if not entry.name.isdigit() or int(entry.name) == exclude_pid:
                     continue
                 try:
-                    fields = _read_proc_stat_fields(Path(entry.path) / "stat")
-                    # fields[0] is state ('Z' = zombie, 'X'/'x' = dead), fields[2] is pgrp
-                    if len(fields) < 3 or fields[2] != target:
-                        continue
-                    if _is_proc_entry_live(Path(entry.path), fields):
+                    p = Path(entry.path)
+                    fields = _read_proc_stat_fields(p / "stat")
+                    if len(fields) >= 3 and fields[2] == target and _is_proc_entry_live(p, fields):
                         return True
                 except (OSError, IndexError, UnicodeError):
                     continue
@@ -1077,22 +898,28 @@ def stream_event_line(event: dict) -> str:
 def parse_stream_event(line: str) -> dict | None:
     if not line.startswith(STREAM_EVENT_PREFIX):
         return None
-    envelope = json.loads(line[len(STREAM_EVENT_PREFIX):])
+    try:
+        envelope = json.loads(line[len(STREAM_EVENT_PREFIX):])
+    except ValueError as exc:
+        raise RemoteProtocolError(f"Malformed remote worker stream event JSON: {exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("protocol_version") != PROTOCOL_VERSION or "event" not in envelope:
-        raise ValueError("Incompatible remote worker stream event")
+        raise RemoteProtocolError("Incompatible remote worker stream event")
     ev = envelope["event"]
     if not isinstance(ev, dict):
-        raise ValueError("Malformed remote worker stream event")
+        raise RemoteProtocolError("Malformed remote worker stream event")
     return ev
 
 
 def parse_reply(output: str) -> dict:
     replies = [line[len(CONTROL_REPLY):] for line in output.splitlines() if line.startswith(CONTROL_REPLY)]
     if len(replies) != 1:
-        raise ValueError(
+        raise RemoteProtocolError(
             "Could not read the remote worker reply. Check SSH shell startup output and remote Python 3.8+."
         )
-    envelope = json.loads(replies[0])
+    try:
+        envelope = json.loads(replies[0])
+    except ValueError as exc:
+        raise RemoteProtocolError(f"Malformed remote worker protocol reply JSON: {exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("protocol_version") != PROTOCOL_VERSION or "data" not in envelope:
-        raise ValueError("Incompatible remote worker protocol reply")
+        raise RemoteProtocolError("Incompatible remote worker protocol reply")
     return envelope["data"]

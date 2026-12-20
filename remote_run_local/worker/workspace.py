@@ -1,460 +1,168 @@
-"""Remote workspace ownership, safe no-follow traversal, push preparation, and manifest reconciliation."""
+"""Remote workspace ownership markers, synced manifest reconciliation, and push preparation."""
 from __future__ import annotations
 
 from contextlib import suppress
-import errno
+import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
-from uuid import uuid4
 
 from remote_run_local.core import (
-    CONTROL_ROOT_FILES,
-    DEFAULT_REMOTE_ROOT,
-    ROOT_MARKER,
-    SCHEMA_VERSION,
-    SYNCED_MANIFEST,
-    TERMINAL,
-    WORKSPACE_MARKER,
-    _is_private_remote_run_state,
     _valid_sha256,
     check_directory_chain,
+    CONTROL_ROOT_FILES,
     expand_remote_path,
     file_snapshot,
     file_version,
     identifier,
     is_hard_excluded,
+    MARKER_VERSION,
     now,
     path_is_relative_to,
     private_directory,
     read_json,
     rel_path,
-    remote_path,
     remote_rsync_info,
+    ROOT_MARKER,
+    SYNCED_MANIFEST,
+    WORKSPACE_MARKER,
     workspace_file,
     write_json,
 )
-def validate_remote_root(root: Path) -> Path:
-    r = root.resolve()
-    home = Path.home().resolve()
-    if r == Path("/") or r == home or path_is_relative_to(home, r):
-        raise ValueError(
-            f"Refusing unsafe remote root {r} (cannot be '/', remote $HOME, or an ancestor of $HOME)"
-        )
-    return r
+
+_FORBIDDEN_WORKDIR_ROOTS = (
+    Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"),
+    Path("/run"), Path("/boot"), Path("/root"), Path("/var/run"),
+    Path("/usr"), Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"),
+)
+_ROOT_CONTROL_NAMES = (
+    "runs", "locks", "pull-stages", "retired-runs", "workspace-locks",
+    "submit.lock", ".remote-run-root.json",
+)
 
 
-def validate_remote_workdir(root: Path, wdir: Path) -> Path:
-    r = validate_remote_root(root)
-    w = wdir.resolve()
-    home = Path.home().resolve()
-    if w == Path("/") or w == home or path_is_relative_to(home, w):
-        raise ValueError(
-            f"Refusing unsafe remote workdir {w} (cannot be '/', remote $HOME, or an ancestor of $HOME)"
-        )
-    if w == r or path_is_relative_to(r, w):
-        raise ValueError(
-            f"Refusing remote workdir {w}: cannot equal or contain remote root {r}. "
-            "For ad-hoc host probes, omit remote_dir (runs in <root>/adhoc) and pass absolute paths to your command."
-        )
-    for reserved in ("runs", "locks", "sessions", "workspace-locks", "retired-runs", "pull-stages", "cache"):
-        if path_is_relative_to(w, r / reserved) or path_is_relative_to(w, (r / reserved).resolve()):
-            raise ValueError(f"Refusing remote workdir {w}: inside reserved control dir {r / reserved}")
-    proj_base = r / "projects"
-    if path_is_relative_to(w, proj_base):
-        rel_parts = w.relative_to(proj_base).parts
-        if len(rel_parts) >= 2 and rel_parts[1] == "shared":
-            raise ValueError(f"Refusing remote workdir {w}: inside project shared dir")
-        if len(rel_parts) != 3 or rel_parts[1] != "workspaces":
-            raise ValueError(
-                f"Refusing remote workdir {w}: paths under projects/ must be projects/<project>/workspaces/<workspace>. "
-                "To inspect a synced workspace subpath, pass --repo with --no-sync instead of --remote-dir."
-            )
-    return w
+def ensure_root_owned(root: Path, *, dry_run: bool = False) -> None:
+    """Verify (or create) an owned 0700 remote-run state root with ROOT_MARKER."""
+    if root.exists() or root.is_symlink():
+        st = root.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Remote root exists and is not a directory: {root}")
+        if st.st_uid != os.geteuid():
+            raise ValueError(f"Remote root {root} is owned by uid {st.st_uid}, expected {os.geteuid()}")
+        if st.st_mode & 0o022:
+            raise ValueError(f"Remote root {root} has group/world write bits")
+        check_directory_chain(root, "Remote root", trusted=not dry_run)
+        marker = root / ROOT_MARKER
+        if marker.exists() or marker.is_symlink():
+            mst = marker.lstat()
+            if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.geteuid():
+                raise ValueError(f"Unsafe root marker: {marker}")
+            data = read_json(marker)
+            if not isinstance(data, dict) or data.get("schema_version") != MARKER_VERSION:
+                raise ValueError(f"Unsupported or corrupt root marker schema at {root}")
+            return
+        if any(root.iterdir()):
+            raise ValueError(f"Refusing to adopt non-empty remote root without {ROOT_MARKER}: {root}")
+        if not dry_run:
+            write_json(marker, {"schema_version": MARKER_VERSION, "created_at": now()})
+        return
+    if not dry_run:
+        private_directory(root)
+        check_directory_chain(root, "Remote root", trusted=True)
+        write_json(root / ROOT_MARKER, {"schema_version": MARKER_VERSION, "created_at": now()})
+
+
+def is_control_state_rel(rel: str) -> bool:
+    """True if relative path targets any internal remote-run marker or local override file."""
+    clean = rel.strip("/")
+    if not clean:
+        return False
+    for part in PurePosixPath(clean).parts:
+        if part == ".remote-run.local.toml" or part.startswith(".remote-run-"):
+            return True
+    return clean in CONTROL_ROOT_FILES
+
+
+def validate_remote_workdir(root: Path, wdir: Path) -> None:
+    root_abs = Path(os.path.abspath(root))
+    home_abs = Path(os.path.abspath(Path.home()))
+    w_abs = Path(os.path.abspath(wdir))
+    if w_abs == Path("/") or path_is_relative_to(home_abs, w_abs) or w_abs == home_abs or w_abs == root_abs:
+        raise ValueError(f"Refusing unsafe remote workdir {wdir}: cannot be '/', '$HOME', ancestor, or root")
+    for sys_root in _FORBIDDEN_WORKDIR_ROOTS:
+        if w_abs == sys_root or path_is_relative_to(w_abs, sys_root):
+            raise ValueError(f"Refusing system directory as remote workdir: {wdir}")
+    for cname in _ROOT_CONTROL_NAMES:
+        cpath = root_abs / cname
+        if w_abs == cpath or path_is_relative_to(w_abs, cpath):
+            raise ValueError(f"Refusing internal remote-run control directory as workdir: {wdir}")
+    proj_root = root_abs / "projects"
+    if path_is_relative_to(w_abs, proj_root):
+        rel = w_abs.relative_to(proj_root).parts
+        if len(rel) < 2 or rel[1] not in ("workspaces", "shared"):
+            raise ValueError(f"Unsafe workspace layout under projects root: {wdir}")
 
 
 def validate_remote_shared_dir(root: Path, sdir: Path, project_id: str) -> Path:
-    r = validate_remote_root(root)
     pid = identifier(project_id, "project_id")
-    check_directory_chain(sdir, "Project shared directory", trusted=True)
-    expected = (r / "projects" / pid / "shared").resolve()
-    resolved = sdir.resolve()
-    if resolved != expected:
-        raise ValueError(f"Refusing invalid project shared dir {sdir}: expected {expected}")
-    if sdir.exists() or sdir.is_symlink():
-        try:
-            fd = os.open(sdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as exc:
-            raise ValueError(f"Unsafe project shared directory {sdir}: {exc}") from exc
-        try:
-            st = os.fstat(fd)
-            if st.st_uid != os.geteuid():
-                raise ValueError(f"Project shared directory {sdir} is not owned by current user")
-        finally:
-            os.close(fd)
-    return resolved
+    expected = Path(os.path.abspath(root / "projects" / pid / "shared"))
+    actual = Path(os.path.abspath(sdir))
+    if actual != expected:
+        raise ValueError(f"Unsafe shared_dir {sdir}: expected {expected}")
+    check_directory_chain(actual, "Project shared directory", trusted=True)
+    return actual
 
 
-def validate_locks_dir(root: Path, locks_dir: Path, workdir: Path | None = None) -> None:
-    if locks_dir == root / "locks":
-        check_directory_chain(locks_dir, "GPU locks directory", trusted=True)
-        return
-    validate_remote_root(locks_dir)
-    path = locks_dir.resolve()
-    reserved = (
-        root / name
-        for name in ("runs", "sessions", "projects", "workspace-locks", "retired-runs", "pull-stages", "adhoc", "cache")
-    )
-    if path_is_relative_to(root.resolve(), path) or any(path_is_relative_to(path, d.resolve()) for d in reserved):
-        raise ValueError(f"GPU locks directory overlaps remote state: {locks_dir}")
-    if workdir and (path_is_relative_to(path, workdir.resolve()) or path_is_relative_to(workdir.resolve(), path)):
-        raise ValueError(f"GPU locks directory overlaps the workdir: {locks_dir}")
-    private_directory(locks_dir, create=False, tighten=False)
-
-
-def ensure_root_owned(root: Path, *, dry_run: bool = False) -> str:
-    """Validate ownership of root. Returns 'ready' or 'pending' (when dry_run and not yet initialized)."""
-    validate_remote_root(root)
-    check_directory_chain(root, "Remote root", trusted=True)
-    marker = root / ROOT_MARKER
-    if marker.exists() or marker.is_symlink():
-        info = marker.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_mode & 0o022
-            or info.st_nlink != 1
-            or not isinstance(data := read_json(marker), dict)
-            or type(data.get("schema_version")) is not int
-            or data["schema_version"] != SCHEMA_VERSION
-            or not isinstance(data.get("created_at"), str)
-        ):
-            raise ValueError(f"Invalid v2 ownership marker: {marker}")
-        return "ready"
-    if root.exists():
-        if not root.is_dir():
-            raise ValueError(f"Configured remote root is not a directory: {root}")
-        if any(root.iterdir()):
-            raise ValueError(
-                f"Refusing to use non-empty unmanaged remote root {root}; "
-                f"choose a clean v2 root directory (default: {DEFAULT_REMOTE_ROOT})"
-            )
-    if dry_run:
-        return "pending"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_json(marker, {"schema_version": SCHEMA_VERSION, "created_at": now()})
-    return "ready"
-
-
-def read_synced_manifest(wdir: Path) -> dict:
-    mpath = wdir / SYNCED_MANIFEST
-    if mpath.is_symlink() or not mpath.is_file():
-        return {}
+def _read_owned_json(path: Path, label: str) -> dict | None:
+    """Atomically read JSON metadata via O_NOFOLLOW fd after verifying regular file, owner, mode, nlink."""
     try:
-        data = read_json(mpath)
-        files = data.get("files") if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION else None
-        return files if isinstance(files, dict) else {}
-    except (ValueError, OSError):
-        return {}
-
-
-def _open_or_create_dir_nofollow(base: Path, rel_parent: str) -> int:
-    """Open base[/rel_parent] step-by-step with O_NOFOLLOW, creating missing subdirs safely."""
-    cur_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if not rel_parent or rel_parent == ".":
-            return cur_fd
-        norm = rel_path(rel_parent, "parent directory")
-        for part in norm.split("/"):
-            try:
-                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-            except FileNotFoundError:
-                try:
-                    os.mkdir(part, mode=0o755, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise ValueError(f"Refusing symlink or non-directory component {part!r} under {base}") from exc
-                raise
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-        return cur_fd
-    except BaseException:
-        os.close(cur_fd)
-        raise
-
-
-def _check_existing_path_containment(
-    base: Path,
-    rel: str,
-    *,
-    label: str,
-    expected_size: int | None = None,
-) -> dict | None:
-    """Verify no symlink or type conflict along existing prefix of base/rel; return snapshot if regular file exists."""
-    cur = base
-    parts = PurePosixPath(rel).parts
-    for part in parts[:-1]:
-        cur = cur / part
-        try:
-            st_p = cur.lstat()
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISDIR(st_p.st_mode):
-            raise ValueError(f"Refusing {label}: remote parent path {cur} is a symlink or non-directory")
-    leaf = cur / parts[-1]
-    try:
-        st_l = leaf.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(st_l.st_mode):
-        raise ValueError(f"Refusing {label}: remote target {leaf} is a symlink, directory, or special file")
-    if expected_size is not None and st_l.st_size != expected_size:
-        return {"size": st_l.st_size, "sha256": None}
-    with workspace_file(base, rel) as (d_fd, name):
-        snap = file_snapshot(d_fd, name)
-    return {"size": st_l.st_size, "sha256": snap["sha256"]}
-
-
-def push_prepare(
-    root: Path,
-    payload: dict,
-    *,
-    trusted_path: str,
-) -> dict:
-    target = payload.get("target")
-    if target not in ("shared", "workspace"):
-        raise ValueError(f"Push target must be 'shared' or 'workspace', got {target!r}")
-    dry_run = bool(payload.get("dry_run", False))
-    overwrite = bool(payload.get("overwrite", False))
-    ws_info = payload["workspace"]
-    dest = rel_path(payload["dest"], "dest")
-    shared_dirs = list(payload.get("shared_dirs") or ())
-    create_parents = [rel_path(p, "parent dir") for p in (payload.get("create_parents") or ())]
-    raw_files = [rel_path(r, "push file") for r in (payload.get("files") or ())]
-
-    ensure_root_owned(root, dry_run=dry_run)
-    project_id = ws_info.get("project_id", "")
-    if not project_id:
-        raise ValueError("Controlled push requires a managed project")
-
-    synced_owned: set[str] = set()
-    shared_prefixes: list[str] = []
-    if target == "shared":
-        if not ws_info.get("shared_dir"):
-            raise ValueError("Missing managed shared_dir for push target='shared'")
-        base = validate_remote_shared_dir(
-            root, Path(expand_remote_path(ws_info["shared_dir"], "shared_dir")), project_id,
-        )
-        active_warning = active_runs_for_project(root, project_id, trusted_path)
-        if overwrite and not dry_run and active_warning:
-            raise ValueError(
-                f"Cannot overwrite project shared files while active runs exist: {', '.join(active_warning)}"
-            )
-    else:
-        if not ws_info.get("workdir") or not ws_info.get("workspace_id"):
-            raise ValueError("Missing managed workdir/workspace_id for push target='workspace'")
-        wdir = Path(expand_remote_path(ws_info["workdir"], "workdir"))
-        validate_remote_workdir(root, wdir)
-        check_directory_chain(wdir, "Remote workdir", trusted=True)
-        found = _read_workspace_marker(wdir)
-        if found is None:
-            raise ValueError(f"Managed workspace {wdir} does not exist or is missing ownership marker; sync it first")
-        _validate_workspace_owner(wdir, found, {
-            "project_id": project_id,
-            "workspace_id": ws_info["workspace_id"],
-            "root_commit": ws_info.get("root_commit", ""),
-            "managed": bool(ws_info.get("managed", True)),
-        })
-        if found.get("sync_completed") is not True:
-            raise ValueError(
-                f"Managed workspace {wdir} has not completed a sync (sync_completed=false); run `remote-run sync` first"
-            )
-        active_warning = active_runs_for_workdir(root, str(wdir), trusted_path)
-        if not dry_run and active_warning:
-            raise ValueError(
-                f"Cannot push into workspace used by active runs: {', '.join(active_warning)}. "
-                "Push to shared (`--target shared`) or use an isolated `--workspace`."
-            )
-        synced_owned = set(read_synced_manifest(wdir))
-        reg_shares = _validated_registered_shares(found.get("shared_links", {}), ws_info.get("shared_dir", ""))
-        shared_prefixes = sorted({rel_path(s, "workspace.shared") for s in shared_dirs} | set(reg_shares))
-        base = wdir
-
-    for p in create_parents:
-        if p != dest and not p.startswith(dest + "/") and not dest.startswith(p + "/"):
-            raise ValueError(f"Push parent {p!r} is unrelated to dest {dest!r}")
-        if is_hard_excluded(p) or _is_private_remote_run_state(p):
-            raise ValueError(f"Refusing security-excluded push parent: {p!r}")
-        if target == "workspace":
-            for sp in shared_prefixes:
-                if p == sp or p.startswith(sp + "/") or sp.startswith(p + "/"):
-                    raise ValueError(
-                        f"Refusing push parent inside [workspace].shared mount path {p!r}; use --target shared"
-                    )
-
-    raw_file_sizes = payload.get("file_sizes")
-    file_sizes = raw_file_sizes if isinstance(raw_file_sizes, dict) else {}
-    existing_files: dict[str, dict] = {}
-    for rel in raw_files:
-        if rel != dest and not rel.startswith(dest + "/"):
-            raise ValueError(f"Push path {rel!r} escapes dest {dest!r}")
-        if is_hard_excluded(rel) or _is_private_remote_run_state(rel):
-            raise ValueError(f"Refusing security-excluded push path: {rel!r}")
-        if target == "workspace":
-            for sp in shared_prefixes:
-                if rel == sp or rel.startswith(sp + "/") or sp.startswith(rel + "/"):
-                    raise ValueError(
-                        f"Refusing push into [workspace].shared mount path {rel!r}; use --target shared"
-                    )
-            if rel in synced_owned:
-                raise ValueError(
-                    f"Refusing to overwrite synced code file {rel!r}; edit locally and use `remote-run sync`"
-                )
-        if base.is_dir():
-            exp_sz = file_sizes.get(rel)
-            expected_size = exp_sz if (type(exp_sz) is int and exp_sz >= 0) else None
-            snap = _check_existing_path_containment(base, rel, label="push", expected_size=expected_size)
-            if snap is not None:
-                existing_files[rel] = snap
-
-    create_now = (not dry_run) and (overwrite or not existing_files or not raw_files)
-    if create_now:
-        if target == "shared":
-            base.mkdir(parents=True, exist_ok=True)
-            validate_remote_shared_dir(root, base, project_id)
-        else:
-            validate_remote_workdir(root, base)
-        for p in create_parents:
-            fd = _open_or_create_dir_nofollow(base, p)
-            os.close(fd)
-
-    return {
-        "target": target,
-        "target_dir": str(base),
-        "existing_files": existing_files,
-        "parents_created": create_now,
-        "rsync": remote_rsync_info(trusted_path),
-        "active_runs_warning": active_warning,
-    }
-
-
-def remove_verified_file(directory: int, name: str, expected: dict, path: Path) -> bool:
-    holding = ".remote-run-gc-" + uuid4().hex
-    os.mkdir(holding, mode=0o700, dir_fd=directory)
+    except OSError as exc:
+        raise ValueError(f"Unsafe {label}: {path}") from exc
     try:
-        fd = os.open(holding, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-        try:
-            os.rename(name, "file", src_dir_fd=directory, dst_dir_fd=fd)
-            try:
-                actual = file_snapshot(fd, "file")
-            except (OSError, ValueError):
-                actual = None
-            matched = actual and actual["sha256"] == expected["sha256"] and (
-                actual["version"][:3] + actual["version"][4:]
-                == expected["version"][:3] + expected["version"][4:]
-            )
-            if not matched:
-                try:
-                    os.link("file", name, src_dir_fd=fd, dst_dir_fd=directory, follow_symlinks=False)
-                except OSError as exc:
-                    recovery = path.parent / holding / "file"
-                    raise RuntimeError(f"File changed during cleanup. Recover it from {recovery}") from exc
-            os.unlink("file", dir_fd=fd)
-            return bool(matched)
-        finally:
-            os.close(fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o022) or st.st_nlink != 1:
+            raise ValueError(f"Unsafe {label}: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            data = json.load(fh)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Corrupt {label}: {path}") from exc
     finally:
-        with suppress(OSError):
-            os.rmdir(holding, dir_fd=directory)
-
-
-def active_runs_for_workdir(root: Path, workdir: str, trusted_path: str) -> list[str]:
-    from remote_run_local.worker.runs import state_of
-    runs_dir = root / "runs"
-    if not private_directory(runs_dir, create=False):
-        return []
-    active = []
-    target = Path(workdir).resolve()
-    for child in runs_dir.iterdir():
-        st_path = child / "state.json"
-        if not child.is_dir() or not st_path.is_file() or not (child / "request.json").is_file():
-            continue
-        try:
-            raw_st = read_json(st_path)
-            raw_status = raw_st.get("status") if isinstance(raw_st, dict) else None
-            if not isinstance(raw_status, str) or raw_status in TERMINAL:
-                continue
-            st = state_of(child, root, trusted_path, include_blockers=False)
-        except (ValueError, KeyError, TypeError, OSError):
-            continue
-        other = Path(st["workdir"]).resolve()
-        if st["status"] not in TERMINAL and (path_is_relative_to(other, target) or path_is_relative_to(target, other)):
-            active.append(st["run_id"])
-    return active
-
-
-def active_runs_for_project(root: Path, project_id: str, trusted_path: str) -> list[str]:
-    from remote_run_local.worker.runs import state_of
-    if not project_id:
-        return []
-    runs_dir = root / "runs"
-    if not private_directory(runs_dir, create=False):
-        return []
-    active: list[str] = []
-    for child in runs_dir.iterdir():
-        if child.name.startswith(".pending-") or child.is_symlink() or not child.is_dir():
-            continue
-        st_p = child / "state.json"
-        req_p = child / "request.json"
-        if st_p.is_symlink() or req_p.is_symlink() or not st_p.is_file() or not req_p.is_file():
-            continue
-        try:
-            raw_st = read_json(st_p)
-            raw_status = raw_st.get("status") if isinstance(raw_st, dict) else None
-            if not isinstance(raw_status, str) or raw_status in TERMINAL:
-                continue
-            raw_req = read_json(req_p)
-            if not isinstance(raw_req, dict) or raw_req.get("project_id") != project_id:
-                continue
-            st = state_of(child, root, trusted_path, include_blockers=False)
-        except (ValueError, KeyError, TypeError, OSError):
-            continue
-        if st["status"] not in TERMINAL:
-            active.append(st["run_id"])
-    return active
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt {label}: {path}")
+    return data
 
 
 def _read_workspace_marker(wdir: Path) -> dict | None:
-    """Read and strictly validate .remote-run-workspace.json anchored to wdir."""
     marker = wdir / WORKSPACE_MARKER
-    if not (marker.exists() or marker.is_symlink()):
+    data = _read_owned_json(marker, "workspace marker")
+    if data is None:
         return None
-    info = marker.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or info.st_mode & 0o022
-        or info.st_nlink != 1
-    ):
-        raise ValueError(f"Unsafe workspace marker: {marker}")
-    found = read_json(marker)
-    if not isinstance(found, dict) or found.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(f"Corrupt or incompatible workspace marker at {marker}")
-    return found
+    ver = data.get("schema_version")
+    if ver != MARKER_VERSION:
+        raise ValueError(
+            f"Unsupported workspace marker schema_version={ver!r} at {wdir} (expected v3 schema {MARKER_VERSION})"
+        )
+    return data
 
 
 def _validate_workspace_owner(wdir: Path, found: dict, expected: dict) -> None:
     managed = bool(expected.get("managed", True))
+    fp_exp = expected.get("repo_fingerprint", "")
+    rc_exp = expected.get("root_commit", "")
     mismatch = (
         found.get("project_id") != expected["project_id"]
-        or (
-            found.get("root_commit", "")
-            and expected["root_commit"]
-            and found["root_commit"] != expected["root_commit"]
-        )
+        or (fp_exp and found.get("repo_fingerprint") != fp_exp)
+        or (rc_exp and found.get("root_commit") != rc_exp)
         or (managed and found.get("workspace_id") != expected["workspace_id"])
     )
     if mismatch:
@@ -475,12 +183,69 @@ def _validated_registered_shares(raw_reg: object, sdir_raw: str) -> dict[str, st
             continue
         try:
             rel = rel_path(k, "registered shared_link")
-            target = remote_path(v, "registered shared_link target")
+            target = expand_remote_path(v, "registered shared_link target")
         except ValueError:
             continue
         if sdir is not None and str(sdir / rel) == target:
             out[rel] = target
     return out
+
+
+def read_synced_manifest(wdir: Path) -> dict[str, dict]:
+    manifest = wdir / SYNCED_MANIFEST
+    data = _read_owned_json(manifest, "synced manifest")
+    if data is None:
+        return {}
+    files = data.get("files")
+    return dict(files) if isinstance(files, dict) else {}
+
+
+def remove_verified_file(dir_fd: int, name: str, expected: dict, full_path: Path) -> bool:
+    """Atomically verify size+mtime+sha256 on an O_NOFOLLOW descriptor before unlinking."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or file_version(info) != expected.get("version"):
+            return False
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        if hasher.hexdigest() != expected.get("sha256"):
+            return False
+        os.unlink(name, dir_fd=dir_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def active_runs_for_workdir(root: Path, workdir_str: str, trusted_path: str) -> list[str]:
+    from remote_run_local.worker.runs import _iter_live_run_records
+
+    target = os.path.abspath(expand_remote_path(workdir_str, "workdir"))
+    return [
+        rec["run_id"]
+        for rec in _iter_live_run_records(root, trusted_path=trusted_path)
+        if rec["workdir"] and os.path.abspath(rec["workdir"]) == target
+    ]
+
+
+def active_runs_for_project(root: Path, project_id: str, trusted_path: str) -> list[str]:
+    from remote_run_local.worker.runs import _iter_live_run_records
+
+    return [
+        rec["run_id"]
+        for rec in _iter_live_run_records(root, trusted_path=trusted_path)
+        if rec["project_id"] == project_id
+    ]
 
 
 def prepare_remote_workspace(
@@ -494,12 +259,9 @@ def prepare_remote_workspace(
     for_sync: bool = True,
     create_if_missing: bool = True,
     manifest_parents: list[str] = (),
-    locks_dir: Path | None = None,
 ) -> dict:
     wdir = Path(expand_remote_path(ws_info["workdir"], "workdir"))
     validate_remote_workdir(root, wdir)
-    if locks_dir is not None:
-        validate_locks_dir(root, locks_dir, wdir)
     check_directory_chain(wdir, "Remote workdir", trusted=for_sync)
     ensure_root_owned(root, dry_run=dry_run)
     sdir_raw = expand_remote_path(ws_info["shared_dir"], "shared_dir") if ws_info.get("shared_dir") else ""
@@ -517,7 +279,6 @@ def prepare_remote_workspace(
             "prev_synced_files": [],
         }
 
-    # Check active runs BEFORE any filesystem mutation so a rejected sync never touches mounts or markers.
     active_runs = active_runs_for_workdir(root, str(wdir), trusted_path)
     if for_sync and not dry_run and active_runs:
         raise ValueError(
@@ -529,6 +290,7 @@ def prepare_remote_workspace(
     managed = bool(ws_info.get("managed", True))
     expected = {
         "project_id": ws_info["project_id"],
+        "repo_fingerprint": ws_info.get("repo_fingerprint", ""),
         "root_commit": ws_info.get("root_commit", ""),
         "managed": managed,
         "workspace_id": ws_info["workspace_id"] if managed else "",
@@ -540,13 +302,11 @@ def prepare_remote_workspace(
         _validate_workspace_owner(wdir, found, expected)
         registered_shares = _validated_registered_shares(found.get("shared_links", {}), sdir_raw)
         if not for_sync and managed:
-            # Project --no-sync strictly requires a completed sync flag (a pre-existing manifest alone is insufficient).
             if found.get("sync_completed") is not True:
                 raise ValueError(
                     f"Managed workspace {wdir} has not completed an initial sync; run `remote-run sync` first"
                 )
         elif for_sync and not dry_run and found.get("sync_completed") is True:
-            # Mark sync in-progress until reconcile_synced_manifest completes cleanly!
             cur = dict(found)
             cur["sync_completed"] = False
             write_json(marker, cur)
@@ -557,27 +317,27 @@ def prepare_remote_workspace(
             if any(wdir.iterdir()):
                 raise ValueError(
                     f"Refusing to use non-empty unmanaged remote directory {wdir}; "
-                    "choose a fresh workspace ID or clean v2 root"
+                    "choose a fresh workspace ID or clean v3 root"
                 )
         if not dry_run:
             wdir.mkdir(parents=True, exist_ok=True)
             write_json(marker, {
-                "schema_version": SCHEMA_VERSION, "created_at": now(),
-                **expected, "shared_links": {}, "sync_completed": False,
+                "schema_version": MARKER_VERSION,
+                "created_at": now(),
+                **expected,
+                "shared_links": {},
+                "sync_completed": False,
             })
     else:
         if managed and not wdir.exists():
             raise ValueError(
-                f"No remote workspace at {wdir}. Sync it first, or run an ad-hoc command without a workspace "
-                "(CLI: --no-project --no-sync; defaults safely to "
-                "<root>/adhoc — omit remote_dir unless targeting a specific subdirectory, never '/' or $HOME)."
+                f"No remote workspace at {wdir}. Run `remote-run sync` (or `remote-run run` without `--no-sync`) first."
             )
         if managed and found is None:
             raise ValueError(f"Refusing unowned managed workspace without marker: {wdir}")
         if wdir.exists() and not wdir.is_dir():
             raise ValueError(f"Remote workdir exists and is not a directory: {wdir}")
 
-    # Verify receiver containment for all incoming manifest parent directories BEFORE rsync runs.
     if for_sync and manifest_parents and wdir.is_dir():
         for raw_parent in manifest_parents:
             p_rel = rel_path(raw_parent, "manifest parent")
@@ -602,20 +362,17 @@ def prepare_remote_workspace(
         if not sdir_raw:
             raise ValueError("Cannot mount project shared directories without a managed shared_dir")
         sdir = validate_remote_shared_dir(root, Path(sdir_raw), ws_info["project_id"]) if managed else Path(sdir_raw)
-        # Validate all shared_dirs upfront before any mutation (prevents partial mounts).
         planned: list[tuple[str, Path, Path]] = []
         for name in shared_dirs:
-            rel = rel_path(name, "workspace.shared")
+            rel = rel_path(name, "sync.shared")
             link_path = wdir / rel
             target_path = sdir / rel
             check_directory_chain(link_path.parent, "Project shared mount parent", trusted=True)
             check_directory_chain(target_path, "Project shared directory", trusted=True)
-            expected_target = str(target_path)
-            desired_shares[rel] = expected_target
+            desired_shares[rel] = str(target_path)
             if link_path.is_symlink():
                 actual_target = os.readlink(link_path)
-                is_owned = registered_shares.get(rel) == actual_target
-                if not is_owned or link_path.resolve() != target_path.resolve():
+                if registered_shares.get(rel) != actual_target or link_path.resolve() != target_path.resolve():
                     raise ValueError(f"Refusing to reuse unowned or mismatched symlink at {link_path}")
             elif not for_sync:
                 raise ValueError(
@@ -631,7 +388,6 @@ def prepare_remote_workspace(
                     raise ValueError(f"Cannot mount shared dir {rel!r}: file exists at {link_path}")
             planned.append((rel, link_path, target_path))
 
-        # Only mutate shared mounts during sync (never during --no-sync while active runs may read workspace).
         if for_sync and not dry_run:
             sdir.mkdir(parents=True, exist_ok=True)
             if marker.is_file():
@@ -656,7 +412,6 @@ def prepare_remote_workspace(
                         else:
                             raise ValueError(f"Cannot mount shared dir {rel!r}: file exists at {link_path}")
 
-    # Unlink previously registered workspace shares removed from config (only when syncing, descriptor-anchored).
     if for_sync and not dry_run and marker.is_file():
         for old_rel, old_target in list(registered_shares.items()):
             if old_rel not in desired_shares:
@@ -710,7 +465,7 @@ def reconcile_synced_manifest(
         return rel not in markers and not any(rel == p or rel.startswith(p + "/") for p in prot)
 
     pruned: list[str] = []
-    for raw in sorted(set(prune_candidates) & owned.keys() - set(uploaded_files) - set(up_links)):
+    for raw in sorted(set(prune_candidates) & set(owned.keys()) - set(uploaded_files) - set(up_links)):
         try:
             rel = rel_path(raw, "stale file")
             if not unprotected(rel):
@@ -724,11 +479,9 @@ def reconcile_synced_manifest(
                         and file_version(info) == expected["version"]
                     )
                     if stat.S_ISLNK(info.st_mode) and ver_ok and os.readlink(name, dir_fd=directory) == expected["symlink"]:
-                        if dry_run:
-                            pruned.append(rel)
-                        else:
+                        if not dry_run:
                             os.unlink(name, dir_fd=directory)
-                            pruned.append(rel)
+                        pruned.append(rel)
                 elif (
                     stat.S_ISREG(info.st_mode)
                     and isinstance(expected, dict)
@@ -768,7 +521,7 @@ def reconcile_synced_manifest(
             except (ValueError, FileNotFoundError, NotADirectoryError):
                 continue
         write_json(wdir / SYNCED_MANIFEST, {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": MARKER_VERSION,
             "updated_at": now(),
             "files": owned,
         })
@@ -785,3 +538,106 @@ def reconcile_synced_manifest(
             if marker_changed:
                 write_json(wdir / WORKSPACE_MARKER, cur_marker)
     return {"pruned_ghost_files": pruned}
+
+
+def push_prepare(root: Path, payload: dict, trusted_path: str) -> dict:
+    """Validate target directory, guards, parent chains, and create missing dirs before push rsync."""
+    ensure_root_owned(root, dry_run=bool(payload.get("dry_run", False)))
+    target = payload.get("target", "shared")
+    if target not in ("shared", "workspace"):
+        raise ValueError(f"target must be 'shared' or 'workspace', got {target!r}")
+    ws_info = payload.get("workspace") or {}
+    project_id = ws_info.get("project_id", "")
+    if not project_id:
+        raise ValueError("Controlled push requires a project repository")
+    dest_rel = rel_path(payload["dest"], "dest")
+    shared_dirs = [rel_path(s, "sync.shared") for s in (payload.get("shared_dirs") or ())]
+    files = [rel_path(f, "push file") for f in (payload.get("files") or ())]
+    overwrite = bool(payload.get("overwrite", False))
+    dry_run = bool(payload.get("dry_run", False))
+    create_parents = [rel_path(p, "push parent") for p in (payload.get("create_parents") or ())]
+
+    if target == "shared":
+        sdir = validate_remote_shared_dir(
+            root, Path(expand_remote_path(ws_info["shared_dir"], "shared_dir")), project_id,
+        )
+        base_dir = sdir
+        if not dry_run and overwrite:
+            active_proj = active_runs_for_project(root, project_id, trusted_path)
+            if active_proj:
+                raise ValueError(
+                    f"Cannot overwrite project shared files while runs are active: {', '.join(active_proj)}"
+                )
+    else:
+        wdir = Path(expand_remote_path(ws_info["workdir"], "workdir"))
+        validate_remote_workdir(root, wdir)
+        check_directory_chain(wdir, "Remote workdir", trusted=not dry_run)
+        found = _read_workspace_marker(wdir)
+        if found is None:
+            raise ValueError(f"Managed workspace {wdir} does not exist yet; run `remote-run sync` first")
+        _validate_workspace_owner(wdir, found, {
+            "project_id": project_id,
+            "repo_fingerprint": ws_info.get("repo_fingerprint", ""),
+            "root_commit": ws_info.get("root_commit", ""),
+            "managed": True,
+            "workspace_id": ws_info.get("workspace_id", ""),
+        })
+        if any(dest_rel == s or dest_rel.startswith(s + "/") for s in shared_dirs):
+            raise ValueError(
+                f"Destination {dest_rel!r} falls inside shared directory; omit --to-workspace to push into shared/"
+            )
+        active_ws = active_runs_for_workdir(root, str(wdir), trusted_path)
+        if not dry_run and active_ws:
+            raise ValueError(f"Cannot push to workspace used by active runs: {', '.join(active_ws)}")
+        synced_owned = read_synced_manifest(wdir)
+        colliding = [f for f in files if f in synced_owned]
+        if colliding:
+            raise ValueError(
+                f"Refusing to push into synced code path(s): {', '.join(colliding[:5])}; "
+                "use shared/ or commit code and run `remote-run sync`"
+            )
+        base_dir = wdir
+
+    if is_control_state_rel(dest_rel) or is_hard_excluded(dest_rel):
+        raise ValueError(f"Refusing internal/excluded push destination path: {dest_rel!r}")
+    for rel in files:
+        if is_control_state_rel(rel) or is_hard_excluded(rel):
+            raise ValueError(f"Refusing internal/excluded push file path: {rel!r}")
+
+    existing_count = 0
+    if base_dir.exists():
+        check_directory_chain(base_dir, "Push target root", trusted=True)
+        for rel in create_parents:
+            cur = base_dir
+            for part in PurePosixPath(rel).parts:
+                cur = cur / part
+                try:
+                    st_p = cur.lstat()
+                except FileNotFoundError:
+                    break
+                if not stat.S_ISDIR(st_p.st_mode):
+                    raise ValueError(f"Refusing push: remote path component {cur} is a symlink or non-directory")
+        for rel in files:
+            try:
+                with workspace_file(base_dir, rel) as (parent_fd, leaf):
+                    st_t = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st_t.st_mode):
+                        raise ValueError(f"Refusing push over symlink at remote path: {base_dir / rel}")
+                    if not stat.S_ISREG(st_t.st_mode):
+                        raise ValueError(f"Refusing push over non-regular file: {base_dir / rel}")
+                    existing_count += 1
+            except FileNotFoundError:
+                continue
+
+    if not dry_run:
+        base_dir.mkdir(parents=True, exist_ok=True)
+        for rel in create_parents:
+            (base_dir / rel).mkdir(parents=True, exist_ok=True)
+
+    return {
+        "target": target,
+        "target_dir": str(base_dir),
+        "existing_count": existing_count,
+        "parents_created": not dry_run,
+        "rsync": remote_rsync_info(trusted_path),
+    }

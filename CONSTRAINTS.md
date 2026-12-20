@@ -4,27 +4,29 @@
 > cite the exact ID alongside its plain-language rule and receive explicit user
 > approval before updating code or waiving rules.
 
-- **Mission**: Enable AI coding agents and developers to keep editing, Git
-  history, and credentials on their local machine while executing transparently,
-  safely, and observably across heterogeneous remote hosts over OpenSSH —
-  spanning both lightweight direct shell workflows and managed sync/long/GPU
-  execution with zero remote installation.
+- **Mission**: Enable developers and AI coding agents to keep editing, Git
+  history, and credentials on their local machine while running jobs
+  transparently, safely, and observably on remote Linux/WSL2 machines over
+  OpenSSH — with zero remote installation, 2-file human-readable configuration,
+  safe manifest sync, per-GPU locking, and deterministic JSON output.
 - **Done & Quality Bar**:
-  - **Good**: Clean orthogonal modules, universal Dual-Mode CLI output (human-friendly
-    compact tables, cards, and live streaming logs on TTY by default; universal
-    `--json` or `REMOTE_RUN_FORMAT=json` across every command with a unified JSON
-    error envelope on exit `1`, reserving exit `2` strictly for remote semantic
-    failures), CLI/Skill parity, explicit structured status/error/truncation
-    contracts, bounded memory and timeouts, and clean deletion of superseded code
-    or tests after refactoring. (amended 2026-12-20)
-  - **Bad / Avoid**: Stacking compatibility shims or dead fallbacks over flawed
-    abstractions, retaining stale tests that lock in obsolete behavior,
-    unbounded output buffering, silent config loss, or claiming cross-OS
-    support without real verification.
+  - **Good**: Clean, lean orthogonal modules (target <= 7.2k prod LOC), 2-file
+    human-readable configuration (`~/.config/remote-run.toml` + optional
+    `<repo>/.remote-run.toml` / gitignored `.remote-run.local.toml`) governed by
+    one universal precedence rule (`CLI > Project > Host`), clean human TTY
+    tables/cards/live streams by default alongside auto-JSON on non-TTY and
+    universal `--json` / `REMOTE_RUN_FORMAT=json` with one uniform JSON envelope
+    (`{"ok","status","data","next","error"}`) and strict exit codes `0/1/2`,
+    single-file `SKILL.md` (`<= 2.5 KB`), single managed worker + thin OpenSSH
+    passthrough, and clean deletion of superseded code or tests. (amended 2026-12-20)
+  - **Bad / Avoid**: Stacked opaque config/binding layers, shadow CLI TOML
+    editors, duplicate probing engines or bespoke fake-session wrappers over
+    plain OpenSSH, compatibility shims over broken designs, unbounded output
+    buffering, or claiming cross-OS support without verification. (amended 2026-12-20)
   - **Verification**: Full `unittest` regression (standard, `-O`, and supported
-    Python versions), CLI/Skill contract & budget test, zero-PII scan, measured
-    performance check on streaming/hot paths, and independent code/security
-    review before closing a stage. (amended 2026-12-19)
+    Python versions), Python 3.8+ worker AST & isolated smoke check, CLI/Skill
+    contract & `<= 2.5 KB` budget test, zero-PII scan, live host smoke, and
+    independent code/security review before closing a stage. (amended 2026-12-20)
 - **Hard Invariants (`C-*`)**:
   - `C-01` **Local Authority & Zero Remote Install**: Source editing, VCS, and
     credentials remain local; remote hosts require zero preinstalled
@@ -35,29 +37,34 @@
     remove obsolete code, compatibility layers, dead fallbacks, and outdated
     tests outright instead of accumulating technical debt.
   - `C-03` **Security & Isolation by Default**: Enforce hardened non-interactive
-    SSH (`BatchMode=yes`, `ForwardAgent=no`, explicit host-key verification),
-    strict path/symlink/ownership checks, private state files (`0700`/`0600`),
-    isolated managed workspaces/locks, and strictly read-only probes/doctors.
+    SSH on RPC/batch/tunnel paths (`BatchMode=yes`, `ForwardAgent=no`, explicit
+    host-key verification), strict path/symlink/ownership checks, private state
+    files (`0700`/`0600`), isolated managed workspaces/locks, and strictly
+    read-only status/config inspection. (amended 2026-12-20)
   - `C-04` **Appropriate Transparency**: Keep host registration, transport,
     timeouts, output capping, and result envelopes uniform across targets, while
-    surfacing genuine OS/shell/capability differences explicitly rather than
-    hiding them behind leaky abstractions or fake command translation.
+    surfacing genuine capability differences explicitly rather than hiding them
+    behind leaky abstractions or silent degradation. (amended 2026-12-20)
   - `C-05` **Human Usability & Agent-First Determinism**: Default to concise,
     color-respecting (`NO_COLOR`/`TERM=dumb`) human output on terminals while
-    supporting universal `--json` / `REMOTE_RUN_FORMAT=json` across every command
-    with deduplicated machine-checkable envelopes (`status`, `exit_code`,
-    truncation counts, explicit error reasons), bounded streaming buffers, and
-    compact Skill guidance with zero idle schema bloat. (amended 2026-12-20)
+    automatically emitting compact JSON (`{"ok","status","data","next","error"}`)
+    on non-TTY stdout (or explicit `--json` / `REMOTE_RUN_FORMAT=json`), with
+    strict exit `0/1/2` semantics and a single-file `SKILL.md` (`<= 2.5 KB`)
+    with zero idle schema bloat. (amended 2026-12-20)
   - `C-06` **Honest Capability Boundaries**: Discover and expose host
     capabilities dynamically; never advertise cross-platform execution as
     production-ready until verified against real target environments.
 - **Negative Space (`NO-*`)**:
   - `NO-01`: Do not turn `remote-run` into a multi-tenant cluster scheduler
-    (e.g., Slurm/Kubernetes) or an opaque automatic host-placement engine.
+    (e.g., Slurm/Kubernetes) or an opaque cross-host automatic placement
+    engine. Single-host explicit `--gpu auto[:N]` free-GPU lock selection is
+    permitted; cross-host placement stays explicit. (amended 2026-12-20)
   - `NO-02`: Do not add third-party runtime dependencies; keep runtime strictly
-    Python 3.11+ standard library.
-  - `NO-03`: Do not silently mutate a user's `~/.ssh/config`, `hosts.toml`, or
-    private bindings without explicit user approval.
+    Python 3.11+ standard library locally and Python 3.8+ standard library for
+    remote workers. (amended 2026-12-20)
+  - `NO-03`: Do not silently mutate a user's `~/.ssh/config`,
+    `~/.config/remote-run.toml`, or `.remote-run.local.toml` without explicit
+    user approval. (amended 2026-12-20)
   - `NO-04`: Do not commit personal identifiers, real private hostnames/IPs, or
     one-off temporary scripts into this public repository.
 <!-- Repo-wide permanent engineering rules live in AGENTS.md (referenced here rather than copied).

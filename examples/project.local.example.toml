@@ -1,0 +1,10 @@
+# Developer-local repo overrides (<repo>/.remote-run.local.toml — gitignored via .git/info/exclude)
+# Overrides .remote-run.toml and host defaults (`CLI > Project > Host`).
+
+host = "gpu1"
+workspace = "exp-a"
+venv = "/opt/envs/train"
+
+[hosts.cpu-box]
+gpus = "none"
+venv = "~/.venv-cpu"

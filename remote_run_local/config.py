@@ -1,7 +1,8 @@
-"""Three-layer configuration, repository identity, bindings, and provenance merging (v2)."""
+"""Two-file human-readable configuration (Model 1A) and single-rule resolution (CLI > Project > Host)."""
 from __future__ import annotations
 
 import fcntl
+from glob import glob
 from hashlib import sha256
 import json
 import os
@@ -12,89 +13,46 @@ import tomllib
 
 from remote_run_local.core import (
     DEFAULT_REMOTE_ROOT,
-    DEFAULT_SHELL,
     DEFAULT_SSH_MUX,
-    HOST_SHELL_VALUES,
-    HOST_SSH_MUX_VALUES,
-    SCHEMA_VERSION,
     check_directory_chain,
     check_env_map,
+    format_gpu_spec,
     identifier,
     join_remote_path,
     open_lock,
+    parse_gpu_spec,
     rel_path,
     remote_path,
     validate_gpu_indices,
-    validate_host_shell,
     validate_host_ssh_mux,
     validate_path_entry,
     validate_pattern,
     write_private_text,
 )
 
-HOST_TOP_KEYS = {"schema_version", "default_host", "hosts"}
-HOST_ENTRY_KEYS = {"ssh", "port", "root", "path", "env", "gpu", "note", "ssh_mux", "shell"}
-HOST_GPU_KEYS = {"devices", "locks_dir"}
+HOST_TOP_KEYS = {"default_host", "hosts"}
+HOST_ENTRY_KEYS = {"ssh", "port", "root", "gpus", "note", "path", "env", "ssh_mux"}
 
-PROJECT_TOP_KEYS = {"schema_version", "project", "path", "env", "workspace", "sync", "pull"}
-PROJECT_WORKSPACE_KEYS = {"shared"}
-PROJECT_SYNC_KEYS = {"exclude", "preserve", "max_untracked_mib"}
-PROJECT_PULL_KEYS = {"max_file_mib", "exclude"}
+PROJECT_SHARED_KEYS = {"project", "path", "env", "sync"}
+PROJECT_LOCAL_KEYS = {"project", "host", "gpus", "venv", "workspace", "path", "env", "sync", "hosts"}
+PROJECT_SYNC_KEYS = {"exclude", "preserve", "shared", "max_untracked_mib"}
+PROJECT_HOST_OVERRIDE_KEYS = {"gpus", "venv", "workspace", "path", "env"}
 
-REPO_BINDING_TOP_KEYS = {"schema_version", "default_host", "hosts"}
-CHECKOUT_BINDING_TOP_KEYS = {"schema_version", "default_host", "workspace", "hosts"}
-BINDING_HOST_SLOT_KEYS = {"host_endpoint", "gpus", "note", "path", "env"}
-
-
-def host_endpoint_id(host: dict) -> str:
-    """Stable endpoint identity so bindings never cross different SSH targets/roots sharing an alias."""
-    port_s = str(host["port"]) if host.get("port") else ""
-    return f"{host['ssh']}|{port_s}|{host['root']}"
-
-
-def slot_has_host_fields(slot: dict) -> bool:
-    return bool(slot.get("gpus") is not None or slot.get("path") or slot.get("env") or slot.get("note"))
-
-
-def slot_endpoint_ok(slot: dict | None, host_ep: str, *, in_catalog: bool = True) -> bool:
-    """Canonical endpoint-pin compatibility check for a binding host slot."""
-    if slot is None or not in_catalog:
-        return False
-    if slot_has_host_fields(slot):
-        return slot.get("host_endpoint") == host_ep
-    return not slot.get("host_endpoint") or slot.get("host_endpoint") == host_ep
-
-
-def match_binding_slot(slot: dict | None, host_name: str, host_ep: str) -> tuple[dict | None, str]:
-    """Return (matched_slot, reason) for one binding slot against the selected catalog host."""
-    if slot is None:
-        return None, ""
-    if slot_has_host_fields(slot) and slot.get("host_endpoint") != host_ep:
-        return None, (
-            f"host {host_name!r} endpoint does not match binding "
-            f"(re-run `remote-run bind {host_name}`)"
-        )
-    if slot.get("host_endpoint") and slot["host_endpoint"] != host_ep:
-        return None, f"host {host_name!r} endpoint changed since binding was saved"
-    return slot, ""
+_SENSITIVE_DIR_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".pki"})
 
 
 def xdg_config_root() -> Path:
     raw = os.environ.get("XDG_CONFIG_HOME", "")
     if raw and os.path.isabs(raw):
-        return Path(raw) / "remote-run"
-    return Path.home() / ".config" / "remote-run"
+        return Path(raw)
+    return Path.home() / ".config"
 
 
 def default_hosts_config_path() -> Path:
-    env_cfg = os.environ.get("REMOTE_RUN_CONFIG", "")
+    env_cfg = os.environ.get("REMOTE_RUN_CONFIG", "").strip()
     if env_cfg:
-        return Path(env_cfg)
-    return xdg_config_root() / "hosts.toml"
-
-
-def bindings_dir() -> Path:
-    return xdg_config_root() / "bindings"
+        return Path(env_cfg).expanduser()
+    return xdg_config_root() / "remote-run.toml"
 
 
 def toml_string(value: str) -> str:
@@ -119,19 +77,7 @@ def check_keys(mapping: object, allowed: set[str], section: str) -> None:
     unknown = set(mapping) - allowed
     if unknown:
         raise ValueError(
-            f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}; "
-            f"allowed: {', '.join(sorted(allowed))}"
-        )
-
-
-def check_schema_version(mapping: dict, label: str) -> None:
-    if "schema_version" not in mapping:
-        raise ValueError(f"{label} requires integer schema_version = {SCHEMA_VERSION}")
-    version = mapping["schema_version"]
-    if type(version) is not int or version != SCHEMA_VERSION:
-        raise ValueError(
-            f"{label} schema_version must be integer {SCHEMA_VERSION} (got {version!r}; "
-            f"v1 configs are not supported in remote-run v2)."
+            f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}; allowed: {', '.join(sorted(allowed))}"
         )
 
 
@@ -139,9 +85,7 @@ def ssh_target(value: object, label: str = "ssh") -> str:
     if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value) or value.startswith("-"):
         raise ValueError(f"Invalid {label} {value!r}; use a ~/.ssh/config alias or 'user@host'")
     if ":" in value:
-        raise ValueError(
-            f"Invalid {label} {value!r}: ':' is not allowed here; set 'port = <number>' or use ~/.ssh/config"
-        )
+        raise ValueError(f"Invalid {label} {value!r}: ':' not allowed; set 'port = <number>' or ~/.ssh/config")
     if "@" in value:
         user, _, hostname = value.partition("@")
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", user) or not re.fullmatch(
@@ -152,12 +96,12 @@ def ssh_target(value: object, label: str = "ssh") -> str:
     return identifier(value, label)
 
 
-def sanitize_id(value: str, fallback: str = "item") -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "-", str(value)).strip(".-_")
-    if not cleaned:
+def sanitize_slug(value: str, fallback: str = "item") -> str:
+    cleaned = re.sub(r"[^a-z0-9_.-]+", "-", str(value).lower()).strip(".-_")
+    if not cleaned or cleaned in (".", ".."):
         cleaned = fallback
     if not cleaned[0].isalnum():
-        cleaned = "x" + cleaned
+        cleaned = "p" + cleaned
     return cleaned[:64]
 
 
@@ -195,32 +139,73 @@ def git_query(
     return completed.returncode in accepted, out
 
 
-# === Layer 1: Host Catalog (~/.config/remote-run/hosts.toml) ===
+# === Read-Only ~/.ssh/config Discovery & Host Catalog (~/.config/remote-run.toml) ===
+
+def parse_ssh_config_hosts(ssh_dir: Path | None = None) -> list[str]:
+    """Return sorted unique non-wildcard Host aliases from ~/.ssh/config (read-only)."""
+    base = ssh_dir if ssh_dir is not None else (Path.home() / ".ssh")
+    cfg = base / "config"
+    if not cfg.is_file():
+        return []
+    visited: set[Path] = set()
+    aliases: list[str] = []
+
+    def scan(path: Path, depth: int = 0) -> None:
+        if depth > 4:
+            return
+        try:
+            real = path.resolve()
+            if real in visited or not real.is_file():
+                return
+            visited.add(real)
+            text = real.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts[0].lower(), parts[1].strip()
+            if key == "include":
+                for pat in val.split():
+                    p_str = os.path.expanduser(pat)
+                    if not os.path.isabs(p_str):
+                        p_str = str(base / p_str)
+                    for hit in sorted(glob(p_str)):
+                        scan(Path(hit), depth + 1)
+            elif key == "host":
+                for tok in val.split():
+                    if any(ch in tok for ch in ("*", "?", "!", "[", "]")):
+                        continue
+                    if tok not in aliases:
+                        aliases.append(tok)
+
+    scan(cfg)
+    return aliases
+
 
 def ephemeral_host_entry(target: str) -> dict:
-    """Build an in-memory Day-0 zero-config host entry from an ~/.ssh/config alias or user@host (never writes hosts.toml)."""
+    """Build an in-memory Day-0 host entry from an ~/.ssh/config alias or user@host (never writes disk)."""
     clean_target = ssh_target(target, "host")
-    if "@" not in clean_target:
-        name = clean_target
-    else:
-        name = sanitize_id(clean_target.split("@", 1)[1], "host")
+    name = clean_target if "@" not in clean_target else sanitize_slug(clean_target.split("@", 1)[1], "host")
     return {
         "name": name,
         "ssh": clean_target,
         "port": None,
         "root": DEFAULT_REMOTE_ROOT,
+        "gpus": None,
         "note": "",
         "path": [],
         "env": {},
-        "gpu": None,
         "ssh_mux": DEFAULT_SSH_MUX,
-        "shell": DEFAULT_SHELL,
         "ephemeral": True,
     }
 
 
 def load_hosts_config_optional(path: Path) -> tuple[str | None, dict[str, dict]]:
-    """Load hosts.toml if present, returning (None, {}) when absent without mutating anything."""
     if not path.is_file():
         return None, {}
     return load_hosts_config(path)
@@ -229,12 +214,10 @@ def load_hosts_config_optional(path: Path) -> tuple[str | None, dict[str, dict]]
 def load_hosts_config(path: Path) -> tuple[str | None, dict[str, dict]]:
     if not path.is_file():
         raise ValueError(
-            f"Host config not found: {path}. Pass --host <ssh-target> for zero-config use, "
-            f"or run `remote-run host add --probe <ssh-target>`"
+            f"Host config not found: {path}. Pass --host <ssh-target> for Day-0 use, or run `remote-run init`"
         )
     with path.open("rb") as f:
         cfg = tomllib.load(f)
-    check_schema_version(cfg, str(path))
     check_keys(cfg, HOST_TOP_KEYS, str(path))
     hosts = cfg.get("hosts")
     if not isinstance(hosts, dict) or not hosts:
@@ -244,106 +227,92 @@ def load_hosts_config(path: Path) -> tuple[str | None, dict[str, dict]]:
     for hname, raw in hosts.items():
         identifier(hname, "host")
         check_keys(raw, HOST_ENTRY_KEYS, f"{path} [hosts.{hname}]")
-        if "ssh" not in raw:
-            raise ValueError(f"{path} [hosts.{hname}] requires 'ssh'")
-        ssh = ssh_target(raw["ssh"], f"hosts.{hname}.ssh")
+        ssh = ssh_target(raw.get("ssh", hname), f"hosts.{hname}.ssh")
         port = None
         if "port" in raw:
             port = raw["port"]
             if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
                 raise ValueError(f"hosts.{hname}.port must be an integer between 1 and 65535")
         root = remote_path(raw["root"], f"hosts.{hname}.root") if "root" in raw else DEFAULT_REMOTE_ROOT
+        gpus = validate_gpu_indices(raw["gpus"], f"hosts.{hname}.gpus") if "gpus" in raw else None
 
         raw_path = raw.get("path", [])
         if not isinstance(raw_path, list):
             raise ValueError(f"hosts.{hname}.path must be a list of paths")
         host_path = [validate_path_entry(x, f"hosts.{hname}.path", allow_relative=False) for x in raw_path]
 
-        gpu_cfg = None
-        if "gpu" in raw:
-            graw = raw["gpu"]
-            check_keys(graw, HOST_GPU_KEYS, f"{path} [hosts.{hname}.gpu]")
-            if "devices" not in graw:
-                raise ValueError(f"hosts.{hname}.gpu requires nonempty 'devices'")
-            devices = validate_gpu_indices(graw["devices"], f"hosts.{hname}.gpu.devices")
-            if not devices:
-                raise ValueError(f"hosts.{hname}.gpu.devices must be nonempty")
-            locks_dir = (
-                remote_path(graw["locks_dir"], f"hosts.{hname}.gpu.locks_dir")
-                if "locks_dir" in graw
-                else join_remote_path(root, "locks")
-            )
-            gpu_cfg = {"devices": devices, "locks_dir": locks_dir}
-
         host_env = check_env_map(
-            raw.get("env", {}), f"hosts.{hname}.env", reject_reserved=True, gpu_managed=gpu_cfg is not None,
+            raw.get("env", {}), f"hosts.{hname}.env", reject_reserved=True, gpu_managed=(gpus != []),
         )
         host_note = raw.get("note", "")
         if not isinstance(host_note, str) or any(ord(c) < 32 for c in host_note):
             raise ValueError(f"hosts.{hname}.note must be a single-line string without control chars")
-        ssh_mux = validate_host_ssh_mux(
-            raw.get("ssh_mux", DEFAULT_SSH_MUX), f"hosts.{hname}.ssh_mux",
-        )
-        host_shell = validate_host_shell(
-            raw.get("shell", DEFAULT_SHELL), f"hosts.{hname}.shell",
-        )
+        ssh_mux = validate_host_ssh_mux(raw.get("ssh_mux", DEFAULT_SSH_MUX), f"hosts.{hname}.ssh_mux")
         parsed[hname] = {
             "name": hname,
             "ssh": ssh,
             "port": port,
             "root": root,
+            "gpus": gpus,
             "note": host_note,
             "path": host_path,
             "env": host_env,
-            "gpu": gpu_cfg,
             "ssh_mux": ssh_mux,
-            "shell": host_shell,
         }
 
     default_host = cfg.get("default_host")
     if default_host is not None:
         identifier(default_host, "default_host")
         if default_host not in parsed:
-            raise ValueError(f"default_host {default_host!r} not found in hosts")
+            raise ValueError(f"default_host {default_host!r} not found in {path}")
     return default_host, parsed
 
 
 def render_hosts_toml(default_host: str | None, hosts: dict[str, dict]) -> str:
-    lines = [f"schema_version = {SCHEMA_VERSION}"]
+    lines: list[str] = []
     if default_host:
         lines.append(f"default_host = {toml_string(default_host)}")
-    lines.append("")
+        lines.append("")
     for hname, h in hosts.items():
         hk = toml_key(hname)
         lines.append(f"[hosts.{hk}]")
-        lines.append(f"ssh = {toml_string(h['ssh'])}")
+        if h.get("ssh") and h["ssh"] != hname:
+            lines.append(f"ssh = {toml_string(h['ssh'])}")
         if h.get("port"):
             lines.append(f"port = {int(h['port'])}")
         if h.get("root") and h["root"] != DEFAULT_REMOTE_ROOT:
             lines.append(f"root = {toml_string(h['root'])}")
+        if h.get("gpus") is not None:
+            lines.append(f"gpus = {toml_int_list(h['gpus'])}")
         if h.get("note"):
             lines.append(f"note = {toml_string(h['note'])}")
         if h.get("path"):
             lines.append(f"path = {toml_str_list(h['path'])}")
         if h.get("ssh_mux", DEFAULT_SSH_MUX) != DEFAULT_SSH_MUX:
             lines.append(f"ssh_mux = {toml_string(h['ssh_mux'])}")
-        if h.get("shell", DEFAULT_SHELL) != DEFAULT_SHELL:
-            lines.append(f"shell = {toml_string(h['shell'])}")
-        lines.append("")
         if h.get("env"):
+            lines.append("")
             lines.append(f"[hosts.{hk}.env]")
             for k, v in h["env"].items():
                 lines.append(f"{toml_key(k)} = {toml_string(v)}")
-            lines.append("")
-        if h.get("gpu"):
-            g = h["gpu"]
-            lines.append(f"[hosts.{hk}.gpu]")
-            lines.append(f"devices = {toml_int_list(g['devices'])}")
-            default_locks = join_remote_path(h["root"], "locks")
-            if g.get("locks_dir") and g["locks_dir"] != default_locks:
-                lines.append(f"locks_dir = {toml_string(g['locks_dir'])}")
-            lines.append("")
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def save_hosts_config(cfg_path: Path, default_host: str | None, hosts: dict[str, dict]) -> None:
+    """Atomically write hosts catalog under exclusive lock with private 0600 permissions."""
+    if not hosts:
+        if cfg_path.is_symlink():
+            raise ValueError(f"Refusing symlink host config path: {cfg_path}")
+        cfg_path.unlink(missing_ok=True)
+        return
+    check_directory_chain(cfg_path.parent, "Config directory", trusted=True)
+    cfg_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open_lock(cfg_path.parent / f".{cfg_path.name}.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cfg_path.is_symlink():
+            raise ValueError(f"Refusing symlink host config path: {cfg_path}")
+        write_private_text(cfg_path, render_hosts_toml(default_host, hosts))
 
 
 def select_host_from_catalog(
@@ -351,11 +320,10 @@ def select_host_from_catalog(
     hosts: dict[str, dict],
     *,
     cli_host: str | None = None,
-    checkout_host: str | None = None,
-    repo_host: str | None = None,
+    project_host: str | None = None,
     allow_ephemeral: bool = True,
 ) -> tuple[dict, str]:
-    """Deterministic host selection: CLI (catalog or Day-0 ephemeral SSH) -> checkout binding -> repo binding -> default_host -> sole host."""
+    """Precedence: CLI --host > .remote-run.local.toml host > global default_host > sole host."""
     if cli_host:
         if cli_host in hosts:
             return hosts[cli_host], "cli"
@@ -363,118 +331,203 @@ def select_host_from_catalog(
             return ephemeral_host_entry(cli_host), "ephemeral_ssh"
         name = identifier(cli_host, "host")
         raise ValueError(f"Unknown host {name!r} (from cli); configured: {', '.join(hosts)}")
-    for candidate, origin in (
-        (checkout_host, "checkout_binding"),
-        (repo_host, "repo_binding"),
-        (default_host, "default_host"),
-    ):
-        if candidate:
-            name = identifier(candidate, "host")
-            if name not in hosts:
-                raise ValueError(f"Unknown host {name!r} (from {origin}); configured: {', '.join(hosts)}")
-            return hosts[name], origin
+    if project_host:
+        if project_host in hosts:
+            return hosts[project_host], "project_local"
+        if allow_ephemeral:
+            return ephemeral_host_entry(project_host), "project_local_ssh"
+        raise ValueError(f"Unknown host {project_host!r} (from .remote-run.local.toml); configured: {', '.join(hosts)}")
+    if default_host:
+        name = identifier(default_host, "default_host")
+        if name not in hosts:
+            raise ValueError(f"Unknown default_host {name!r}; configured: {', '.join(hosts)}")
+        return hosts[name], "default_host"
     if len(hosts) == 1:
-        sole = next(iter(hosts.values()))
-        return sole, "sole_host"
+        return next(iter(hosts.values())), "sole_host"
     if not hosts:
         raise ValueError(
-            "No hosts configured and no --host given; pass --host <ssh-alias-or-user@host> for Day-0 use "
-            "or run `remote-run host add --probe <ssh-target>`"
+            "No hosts configured and no --host given; pass --host <ssh-alias> for Day-0 use or run `remote-run init`"
         )
     raise ValueError(
-        f"Multiple hosts configured ({', '.join(hosts)}) and no default_host or binding selected; "
-        "pass --host, set default_host in hosts.toml, or run `remote-run bind <host>`"
+        f"Multiple hosts configured ({', '.join(hosts)}) and no default_host; pass --host or set default_host"
     )
 
 
-# === Layer 2: Tracked Project Policy (<repo>/.remote-run.toml) ===
+# === Unified Project Config (.remote-run.toml + .remote-run.local.toml) ===
 
-def empty_project_config() -> dict:
-    return {
-        "present": False,
-        "file": None,
-        "project": "",
-        "path": [],
-        "env": {},
-        "workspace": {"shared": []},
-        "sync": {"exclude": [], "preserve": [], "max_untracked_mib": 256},
-        "pull": {"max_file_mib": 10, "exclude": []},
-    }
+def _parse_sync_table(sync_raw: object, label: str) -> dict:
+    check_keys(sync_raw, PROJECT_SYNC_KEYS, f"{label} [sync]")
+    assert isinstance(sync_raw, dict)
+    out: dict = {}
+    if "exclude" in sync_raw:
+        ex_raw = sync_raw["exclude"]
+        if not isinstance(ex_raw, list):
+            raise ValueError(f"{label} [sync].exclude must be a list of patterns")
+        out["exclude"] = [validate_pattern(p, f"{label} [sync].exclude") for p in ex_raw]
+    if "preserve" in sync_raw:
+        pr_raw = sync_raw["preserve"]
+        if not isinstance(pr_raw, list):
+            raise ValueError(f"{label} [sync].preserve must be a list of relative directories")
+        out["preserve"] = _check_no_overlaps(pr_raw, f"{label} [sync].preserve")
+    if "shared" in sync_raw:
+        sh_raw = sync_raw["shared"]
+        if not isinstance(sh_raw, list):
+            raise ValueError(f"{label} [sync].shared must be a list of relative directories")
+        out["shared"] = _check_no_overlaps(sh_raw, f"{label} [sync].shared")
+    if "max_untracked_mib" in sync_raw:
+        mu = sync_raw["max_untracked_mib"]
+        if isinstance(mu, bool) or not isinstance(mu, int) or mu < 0:
+            raise ValueError(f"{label} [sync].max_untracked_mib must be a non-negative integer")
+        out["max_untracked_mib"] = mu
+    if out.get("shared") and out.get("preserve"):
+        _check_no_overlaps(out["shared"] + out["preserve"], f"{label} [sync].shared and preserve")
+    return out
 
 
-def load_project_config(repo_root: Path) -> dict:
-    cfg_path = repo_root / ".remote-run.toml"
+def _load_project_toml(cfg_path: Path, *, local: bool) -> dict | None:
     if not cfg_path.is_file():
-        return empty_project_config()
+        return None
+    if cfg_path.is_symlink():
+        raise ValueError(f"Refusing symlink project config: {cfg_path}")
     with cfg_path.open("rb") as f:
         raw = tomllib.load(f)
     label = str(cfg_path)
-    check_schema_version(raw, label)
-    check_keys(raw, PROJECT_TOP_KEYS, label)
+    if not local:
+        personal_hit = sorted(set(raw) & {"host", "gpus", "venv", "workspace", "hosts"})
+        if personal_hit:
+            raise ValueError(
+                f"{label} is committable and cannot contain personal keys ({', '.join(personal_hit)}); "
+                "move them to .remote-run.local.toml"
+            )
+    check_keys(raw, PROJECT_LOCAL_KEYS if local else PROJECT_SHARED_KEYS, label)
 
-    raw_path = raw.get("path", [])
-    if not isinstance(raw_path, list):
-        raise ValueError(f"{label} path must be a list of workspace-relative directories")
-    proj_path = [rel_path(x, f"{label} path") for x in raw_path]
-    for p in proj_path:
-        if ":" in p:
-            raise ValueError(f"{label} path entry cannot contain ':': {p!r}")
+    def parse_layer(tbl: dict, sec: str, *, allow_project_sync: bool) -> dict:
+        layer: dict = {}
+        if allow_project_sync and "project" in tbl:
+            layer["project"] = identifier(tbl["project"], f"{sec}.project")
+        if local and allow_project_sync and "host" in tbl:
+            layer["host"] = ssh_target(tbl["host"], f"{sec}.host")
+        if local and "gpus" in tbl:
+            layer["gpu_spec"] = parse_gpu_spec(tbl["gpus"], f"{sec}.gpus")
+        if local and "venv" in tbl:
+            layer["venv"] = validate_path_entry(tbl["venv"], f"{sec}.venv", allow_relative=True)
+        if local and "workspace" in tbl:
+            layer["workspace"] = identifier(tbl["workspace"], f"{sec}.workspace")
+        if "path" in tbl:
+            rp = tbl["path"]
+            if not isinstance(rp, list):
+                raise ValueError(f"{sec}.path must be a list of directories")
+            if local:
+                layer["path"] = [validate_path_entry(x, f"{sec}.path", allow_relative=True) for x in rp]
+            else:
+                layer["path"] = [rel_path(x, f"{sec}.path") for x in rp]
+            for p in layer["path"]:
+                if ":" in p and not local:
+                    raise ValueError(f"{sec}.path entry cannot contain ':'")
+        if "env" in tbl:
+            layer["env"] = check_env_map(tbl["env"], f"{sec}.env", reject_reserved=True, gpu_managed=False)
+        if allow_project_sync and "sync" in tbl:
+            layer["sync"] = _parse_sync_table(tbl["sync"], sec)
+        return layer
 
-    proj_env = check_env_map(raw.get("env", {}), f"{label} [env]", reject_reserved=True, gpu_managed=False)
-
-    ws_raw = raw.get("workspace", {})
-    check_keys(ws_raw, PROJECT_WORKSPACE_KEYS, f"{label} [workspace]")
-    shared_raw = ws_raw.get("shared", [])
-    if not isinstance(shared_raw, list):
-        raise ValueError(f"{label} [workspace].shared must be a list of relative directory paths")
-    shared = _check_no_overlaps(shared_raw, f"{label} [workspace].shared")
-
-    sync_raw = raw.get("sync", {})
-    check_keys(sync_raw, PROJECT_SYNC_KEYS, f"{label} [sync]")
-    ex_raw = sync_raw.get("exclude", [])
-    if not isinstance(ex_raw, list):
-        raise ValueError(f"{label} [sync].exclude must be a list of patterns")
-    sync_exclude = [validate_pattern(p, f"{label} [sync].exclude") for p in ex_raw]
-
-    pres_raw = sync_raw.get("preserve", [])
-    if not isinstance(pres_raw, list):
-        raise ValueError(f"{label} [sync].preserve must be a list of relative directories")
-    preserve = _check_no_overlaps(pres_raw, f"{label} [sync].preserve")
-    _check_no_overlaps(shared + preserve, f"{label} [workspace].shared and [sync].preserve")
-
-    max_untracked = sync_raw.get("max_untracked_mib", 256)
-    if isinstance(max_untracked, bool) or not isinstance(max_untracked, int) or max_untracked < 0:
-        raise ValueError(f"{label} [sync].max_untracked_mib must be a non-negative integer")
-
-    pull_raw = raw.get("pull", {})
-    check_keys(pull_raw, PROJECT_PULL_KEYS, f"{label} [pull]")
-    max_file_mib = pull_raw.get("max_file_mib", 10)
-    if isinstance(max_file_mib, bool) or not isinstance(max_file_mib, int) or max_file_mib < 0:
-        raise ValueError(f"{label} [pull].max_file_mib must be a non-negative integer")
-    pull_ex_raw = pull_raw.get("exclude", [])
-    if not isinstance(pull_ex_raw, list):
-        raise ValueError(f"{label} [pull].exclude must be a list of patterns")
-    pull_exclude = [validate_pattern(p, f"{label} [pull].exclude") for p in pull_ex_raw]
-
-    return {
-        "present": True,
-        "file": str(cfg_path),
-        "project": identifier(raw["project"], "project") if "project" in raw else "",
-        "path": proj_path,
-        "env": proj_env,
-        "workspace": {"shared": shared},
-        "sync": {"exclude": sync_exclude, "preserve": preserve, "max_untracked_mib": max_untracked},
-        "pull": {"max_file_mib": max_file_mib, "exclude": pull_exclude},
-    }
+    parsed = parse_layer(raw, label, allow_project_sync=True)
+    parsed["file"] = label
+    if local and "hosts" in raw:
+        hosts_raw = raw["hosts"]
+        if not isinstance(hosts_raw, dict):
+            raise ValueError(f"{label} [hosts] must be a TOML table")
+        parsed_hosts: dict[str, dict] = {}
+        for hname, hraw in hosts_raw.items():
+            identifier(hname, f"{label} hosts key")
+            check_keys(hraw, PROJECT_HOST_OVERRIDE_KEYS, f"{label} [hosts.{hname}]")
+            parsed_hosts[hname] = parse_layer(hraw, f"{label} [hosts.{hname}]", allow_project_sync=False)
+        parsed["hosts"] = parsed_hosts
+    return parsed
 
 
-# === Repository / Worktree Identity & Layer 3 Private Bindings ===
+def _format_gpus_toml_line(raw_g: object) -> str:
+    if isinstance(raw_g, dict):
+        if raw_g.get("mode") == "explicit":
+            return f"gpus = {toml_int_list(raw_g['indices'])}"
+        return f"gpus = {toml_string(format_gpu_spec(raw_g))}"
+    if isinstance(raw_g, list):
+        return f"gpus = {toml_int_list(raw_g)}"
+    return f"gpus = {toml_string(str(raw_g))}"
 
-_SENSITIVE_DIR_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".pki"})
 
+def save_project_local_config(repo_root: Path, data: dict) -> Path:
+    """Write human-readable gitignored <repo>/.remote-run.local.toml atomically."""
+    cfg_path = repo_root / ".remote-run.local.toml"
+    if cfg_path.is_symlink():
+        raise ValueError(f"Refusing symlink config path: {cfg_path}")
+    lines: list[str] = []
+    if data.get("project"):
+        lines.append(f"project = {toml_string(str(data['project']))}")
+    if data.get("host"):
+        lines.append(f"host = {toml_string(str(data['host']))}")
+    raw_g = data.get("gpus") if data.get("gpus") is not None else data.get("gpu_spec")
+    if raw_g is not None:
+        lines.append(_format_gpus_toml_line(raw_g))
+    if data.get("venv"):
+        lines.append(f"venv = {toml_string(str(data['venv']))}")
+    if data.get("workspace"):
+        lines.append(f"workspace = {toml_string(str(data['workspace']))}")
+    if data.get("path"):
+        lines.append(f"path = {toml_str_list(list(data['path']))}")
+    if data.get("env"):
+        lines.append("")
+        lines.append("[env]")
+        for k, v in data["env"].items():
+            lines.append(f"{toml_key(k)} = {toml_string(v)}")
+    if data.get("sync"):
+        lines.append("")
+        lines.append("[sync]")
+        for sk in ("preserve", "exclude", "shared"):
+            if data["sync"].get(sk):
+                lines.append(f"{sk} = {toml_str_list(list(data['sync'][sk]))}")
+        if "max_untracked_mib" in data["sync"]:
+            lines.append(f"max_untracked_mib = {int(data['sync']['max_untracked_mib'])}")
+    for hname, htbl in (data.get("hosts") or {}).items():
+        hk = toml_key(hname)
+        lines.append("")
+        lines.append(f"[hosts.{hk}]")
+        raw_hg = htbl.get("gpus") if htbl.get("gpus") is not None else htbl.get("gpu_spec")
+        if raw_hg is not None:
+            lines.append(_format_gpus_toml_line(raw_hg))
+        if htbl.get("venv"):
+            lines.append(f"venv = {toml_string(str(htbl['venv']))}")
+        if htbl.get("workspace"):
+            lines.append(f"workspace = {toml_string(str(htbl['workspace']))}")
+        if htbl.get("path"):
+            lines.append(f"path = {toml_str_list(list(htbl['path']))}")
+        if htbl.get("env"):
+            lines.append(f"[hosts.{hk}.env]")
+            for k, v in htbl["env"].items():
+                lines.append(f"{toml_key(k)} = {toml_string(v)}")
+    write_private_text(cfg_path, "\n".join(lines).rstrip() + "\n")
+    return cfg_path
+
+
+def ensure_git_info_exclude(repo_root: Path, common_dir: Path | None, patterns: tuple[str, ...] = (".remote-run.local.toml", ".remote-run-pulls/")) -> bool:
+    """Ensure patterns exist in .git/info/exclude (shared across worktrees, zero .gitignore diff)."""
+    info_dir = (common_dir / "info") if common_dir is not None else (repo_root / ".git" / "info")
+    if not info_dir.parent.is_dir():
+        return False
+    info_dir.mkdir(parents=True, exist_ok=True)
+    excl = info_dir / "exclude"
+    existing_text = excl.read_text(encoding="utf-8", errors="replace") if excl.is_file() else ""
+    existing_lines = {ln.strip() for ln in existing_text.splitlines()}
+    missing = [p for p in patterns if p not in existing_lines]
+    if not missing:
+        return False
+    prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+    write_private_text(excl, existing_text + prefix + "\n".join(missing) + "\n")
+    return True
+
+
+# === Repository Context & Safety Guards ===
 
 def _is_sensitive_project_dir(target: Path) -> bool:
-    """Return True if target is or resides inside a credential or private config/state directory."""
     if any(part in _SENSITIVE_DIR_NAMES for part in target.parts):
         return True
     try:
@@ -496,19 +549,16 @@ def _is_sensitive_project_dir(target: Path) -> bool:
             continue
         try:
             rr_dir = (base / "remote-run").resolve()
+            rr_toml = (base / "remote-run.toml").resolve()
         except OSError:
             continue
-        if target.is_relative_to(rr_dir):
+        if target.is_relative_to(rr_dir) or target == rr_toml:
             return True
     return False
 
 
 def is_safe_project_dir(path: Path) -> bool:
-    """Return True if path is an auto-detectable project directory (git worktree or .remote-run.toml).
-
-    Excludes '/', ancestors of $HOME, git metadata/bare repos, and credential/config directories
-    such as ~/.ssh, ~/.aws, ~/.gnupg, and ~/.config/remote-run.
-    """
+    """Return True if path is a valid Git worktree or contains .remote-run[.local].toml."""
     try:
         target = path.resolve()
         if not target.is_dir():
@@ -530,7 +580,7 @@ def is_safe_project_dir(path: Path) -> bool:
         _, bare = git_query(["rev-parse", "--is-bare-repository"], cwd=target)
         if bare == "true":
             return False
-        return (target / ".remote-run.toml").is_file()
+        return (target / ".remote-run.toml").is_file() or (target / ".remote-run.local.toml").is_file()
     except OSError:
         return False
 
@@ -549,6 +599,7 @@ def resolve_repo_context(repo_dir: Path) -> dict:
     ok, rev_out = git_query(["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"], cwd=target)
     common_dir: Path | None = None
     git_dir: Path | None = None
+    main_root: Path | None = None
     is_linked_worktree = False
     rev_lines = rev_out.splitlines() if (ok and rev_out) else []
     if len(rev_lines) >= 3 and rev_lines[0]:
@@ -562,6 +613,8 @@ def resolve_repo_context(repo_dir: Path) -> dict:
         git_dir = (target / gp).resolve() if not gp.is_absolute() else gp.resolve()
         common_dir = (target / cp).resolve() if not cp.is_absolute() else cp.resolve()
         is_linked_worktree = git_dir != common_dir
+        if common_dir.name == ".git" and common_dir.parent.is_dir():
+            main_root = common_dir.parent.resolve()
     else:
         _, bare = git_query(["rev-parse", "--is-bare-repository"], cwd=target)
         if bare == "true":
@@ -572,213 +625,48 @@ def resolve_repo_context(repo_dir: Path) -> dict:
         raise ValueError(f"Refusing filesystem root or local home directory as project root: {root}")
 
     repo_key_source = common_dir if (in_git and common_dir is not None) else root
-    repo_key = sha256(os.fsencode(repo_key_source)).hexdigest()
-    checkout_key = sha256(os.fsencode(root)).hexdigest()
+    fingerprint = sha256(os.fsencode(repo_key_source)).hexdigest()[:16]
     return {
         "repo_root": root,
+        "main_root": main_root,
         "rel_subdir": "" if rel == "." else rel,
         "in_git": in_git,
         "git_dir": git_dir,
         "common_dir": common_dir,
         "is_linked_worktree": is_linked_worktree,
-        "repo_binding_key": repo_key,
-        "checkout_binding_key": checkout_key,
+        "repo_fingerprint": fingerprint,
     }
 
 
-def binding_path(scope: str, key: str) -> Path:
-    if scope not in ("repo", "checkout"):
-        raise ValueError(f"Binding scope must be 'repo' or 'checkout', got {scope!r}")
-    return bindings_dir() / f"{scope}-{key}.toml"
+def resolve_project_files(repo_ctx: dict) -> tuple[dict | None, dict | None, dict | None]:
+    """Load (.remote-run.toml, main .remote-run.local.toml if linked, checkout .remote-run.local.toml)."""
+    root: Path = repo_ctx["repo_root"]
+    main_root: Path | None = repo_ctx.get("main_root")
+    shared_cfg = _load_project_toml(root / ".remote-run.toml", local=False)
+    main_local: dict | None = None
+    if repo_ctx["is_linked_worktree"] and main_root is not None and main_root != root:
+        main_local = _load_project_toml(main_root / ".remote-run.local.toml", local=True)
+    local_cfg = _load_project_toml(root / ".remote-run.local.toml", local=True)
+    return shared_cfg, main_local, local_cfg
 
 
-def empty_binding(scope: str, path: Path | None = None) -> dict:
-    return {
-        "present": False,
-        "scope": scope,
-        "file": str(path) if path is not None else None,
-        "default_host": "",
-        "workspace": "",
-        "hosts": {},
-    }
+def derive_project_id(repo_ctx: dict, project_layers: list[tuple[str, dict]]) -> tuple[str, str]:
+    for origin, layer in reversed(project_layers):
+        if layer.get("project"):
+            return layer["project"], origin
+    main_root = repo_ctx.get("main_root")
+    base_name = main_root.name if main_root is not None else repo_ctx["repo_root"].name
+    fallback = "p-" + repo_ctx["repo_fingerprint"][:8]
+    return sanitize_slug(base_name, fallback=fallback), "repo_dir"
 
 
-def _parse_binding_slot(raw_slot: dict, label: str, *, require_host_ep_if_fields: bool = True) -> dict:
-    check_keys(raw_slot, BINDING_HOST_SLOT_KEYS, label)
-    host_ep = raw_slot.get("host_endpoint", "")
-    if not isinstance(host_ep, str) or any(ord(c) < 32 for c in host_ep):
-        raise ValueError(f"{label} host_endpoint must be a clean string")
-    gpus = validate_gpu_indices(raw_slot["gpus"], f"{label} gpus") if "gpus" in raw_slot else None
-    note = raw_slot.get("note", "")
-    if not isinstance(note, str) or any(ord(c) < 32 for c in note):
-        raise ValueError(f"{label} note must be a single-line string without control chars")
-    raw_path = raw_slot.get("path", [])
-    if not isinstance(raw_path, list):
-        raise ValueError(f"{label} path must be a list of paths")
-    bpath = [validate_path_entry(x, f"{label} path", allow_relative=True) for x in raw_path]
-    benv = check_env_map(raw_slot.get("env", {}), f"{label} [env]", reject_reserved=True, gpu_managed=False)
-    has_host_fields = any(k in raw_slot for k in ("gpus", "path", "env", "note"))
-    if require_host_ep_if_fields and has_host_fields and not host_ep:
-        raise ValueError(
-            f"{label} sets host-specific fields (gpus/path/env/note) and requires 'host_endpoint'"
-        )
-    return {
-        "host_endpoint": host_ep,
-        "gpus": gpus,
-        "note": note,
-        "path": bpath,
-        "env": benv,
-    }
-
-
-def load_binding(scope: str, key: str) -> dict:
-    path = binding_path(scope, key)
-    if not path.is_file():
-        return empty_binding(scope, path)
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
-    label = str(path)
-    check_schema_version(raw, label)
-
-    allowed_top = REPO_BINDING_TOP_KEYS if scope == "repo" else CHECKOUT_BINDING_TOP_KEYS
-    check_keys(raw, allowed_top, label)
-    default_host = identifier(raw["default_host"], f"{label} default_host") if "default_host" in raw else ""
-    workspace = identifier(raw["workspace"], f"{label} workspace") if "workspace" in raw else ""
-    hosts_raw = raw.get("hosts", {})
-    if not isinstance(hosts_raw, dict):
-        raise ValueError(f"{label} [hosts] must be a TOML table")
-    hosts_map = {}
-    for hname, raw_slot in hosts_raw.items():
-        identifier(hname, f"{label} hosts key")
-        hosts_map[hname] = _parse_binding_slot(raw_slot, f"{label} [hosts.{hname}]")
-    if default_host and hosts_map and default_host not in hosts_map:
-        # Allow default_host referencing a catalog host even if no slot yet, only validate identifier.
-        pass
-    return {
-        "present": True,
-        "scope": scope,
-        "file": str(path),
-        "default_host": default_host,
-        "workspace": workspace,
-        "hosts": hosts_map,
-    }
-
-
-def render_binding_toml(data: dict, scope: str) -> str:
-    lines = [f"schema_version = {SCHEMA_VERSION}"]
-    if data.get("default_host"):
-        lines.append(f"default_host = {toml_string(data['default_host'])}")
-    if scope == "checkout" and data.get("workspace"):
-        lines.append(f"workspace = {toml_string(data['workspace'])}")
-    hosts_map = data.get("hosts") or {}
-    if hosts_map:
-        lines.append("")
-    for hname, slot in hosts_map.items():
-        hk = toml_key(hname)
-        lines.append(f"[hosts.{hk}]")
-        if slot.get("host_endpoint"):
-            lines.append(f"host_endpoint = {toml_string(slot['host_endpoint'])}")
-        if slot.get("gpus") is not None:
-            lines.append(f"gpus = {toml_int_list(slot['gpus'])}")
-        if slot.get("note"):
-            lines.append(f"note = {toml_string(slot['note'])}")
-        if slot.get("path"):
-            lines.append(f"path = {toml_str_list(slot['path'])}")
-        if slot.get("env"):
-            lines.append("")
-            lines.append(f"[hosts.{hk}.env]")
-            for k, v in slot["env"].items():
-                lines.append(f"{toml_key(k)} = {toml_string(v)}")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
-
-
-def update_binding_atomic(scope: str, key: str, mutator) -> tuple[Path, dict]:
-    """Read, validate, mutate, and write a binding file atomically under an exclusive flock."""
-    path = binding_path(scope, key)
-    bdir = path.parent
-    check_directory_chain(bdir, "Bindings directory", trusted=True)
-    bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open_lock(bdir / f".{path.name}.lock") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.is_symlink():
-            raise ValueError(f"Refusing to update symlink binding file: {path}")
-        existing = load_binding(scope, key)
-        updated = mutator(existing)
-        write_private_text(path, render_binding_toml(updated, scope))
-    return path, updated
-
-
-def delete_binding(scope: str, key: str, *, host: str = "") -> tuple[Path, bool, bool]:
-    """Remove an entire binding file (when host=='') or only one [hosts.<host>] slot.
-
-    Returns (path, existed_or_removed, file_deleted).
-    """
-    path = binding_path(scope, key)
-    if not path.parent.is_dir():
-        return path, False, False
-    check_directory_chain(path.parent, "Bindings directory", trusted=True)
-    with open_lock(path.parent / f".{path.name}.lock") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.is_symlink():
-            raise ValueError(f"Refusing to unlink symlink binding file: {path}")
-        if not host:
-            existed = path.is_file()
-            path.unlink(missing_ok=True)
-            return path, existed, existed
-        target = identifier(host, "host")
-        if not path.is_file():
-            return path, False, False
-        existing = load_binding(scope, key)
-        hosts_map = dict(existing["hosts"])
-        removed = target in hosts_map
-        hosts_map.pop(target, None)
-        default_host = "" if existing["default_host"] == target else existing["default_host"]
-        if existing["default_host"] == target:
-            removed = True
-        if not removed:
-            return path, False, False
-        workspace = existing["workspace"] if scope == "checkout" else ""
-        if not hosts_map and not default_host and not workspace:
-            path.unlink(missing_ok=True)
-            return path, True, True
-        updated = {
-            "default_host": default_host,
-            "workspace": workspace,
-            "hosts": hosts_map,
-        }
-        write_private_text(path, render_binding_toml(updated, scope))
-        return path, True, False
-
-
-# === Workspace & Complete Layered Resolution ===
-
-def derive_project_identity(repo_ctx: dict, proj_cfg: dict) -> tuple[str, str, str]:
-    """Return (project_id, project_origin, project_label) from repo context and project config."""
-    if proj_cfg["project"]:
-        return proj_cfg["project"], "project_config", proj_cfg["project"]
-    repo_root: Path = repo_ctx["repo_root"]
-    in_git: bool = repo_ctx["in_git"]
-    common_dir: Path | None = repo_ctx["common_dir"]
-    src = common_dir if (in_git and common_dir is not None) else repo_root
-    project_id = "p-" + sha256(os.fsencode(src)).hexdigest()[:24]
-    raw_label = (
-        common_dir.parent.name
-        if (in_git and common_dir is not None and common_dir.name == ".git" and common_dir.parent.name)
-        else repo_root.name
-    )
-    project_label = sanitize_id(raw_label, fallback=project_id)
-    return project_id, "derived", project_label
-
-
-def resolve_workspace_info(
+def _resolve_workspace_info(
     repo_ctx: dict,
-    proj_cfg: dict,
     host: dict,
+    project_layers: list[tuple[str, dict]],
     *,
     workspace_override: str = "",
-    checkout_workspace: str = "",
-    inspect_dirty: bool = True,
+    inspect_dirty: bool = False,
     inspect_git_refs: bool = True,
 ) -> dict:
     repo_root: Path = repo_ctx["repo_root"]
@@ -810,28 +698,38 @@ def resolve_workspace_info(
         else:
             git_branch = "unborn"
 
-    project_id, project_origin, project_label = derive_project_identity(repo_ctx, proj_cfg)
+    project_id, project_origin = derive_project_id(repo_ctx, project_layers)
 
+    workspace_id = "default"
+    ws_origin = "default"
     if workspace_override:
         workspace_id = identifier(workspace_override, "workspace")
         ws_origin = "cli"
-    elif checkout_workspace:
-        workspace_id = identifier(checkout_workspace, "workspace")
-        ws_origin = "checkout_binding"
-    elif in_git and is_linked and git_dir is not None and common_dir is not None:
-        rel_meta = git_dir.relative_to(common_dir).as_posix()
-        workspace_id = "wt-" + sha256(os.fsencode(rel_meta)).hexdigest()[:24]
-        ws_origin = "derived_worktree"
     else:
-        workspace_id = "default"
-        ws_origin = "default"
+        for origin, layer in reversed(project_layers):
+            if layer.get("workspace"):
+                workspace_id, ws_origin = layer["workspace"], origin
+                break
+        else:
+            if in_git and is_linked and git_dir is not None and common_dir is not None:
+                if not git_branch:
+                    ok_br, br_out = git_query(["symbolic-ref", "--short", "HEAD"], cwd=repo_root)
+                    git_branch = br_out if (ok_br and br_out) else ""
+                wt_hash = sha256(os.fsencode(git_dir)).hexdigest()[:6]
+                if git_branch and not git_branch.startswith("detached-") and git_branch != "unborn":
+                    branch_slug = sanitize_slug(git_branch, fallback="branch")[:48]
+                    workspace_id = f"wt-{branch_slug}-{wt_hash}"
+                else:
+                    workspace_id = f"wt-{wt_hash}"
+                ws_origin = "worktree_branch"
 
     workdir = join_remote_path(host["root"], "projects", project_id, "workspaces", workspace_id)
     shared_dir = join_remote_path(host["root"], "projects", project_id, "shared")
     return {
         "project_id": project_id,
         "project_origin": project_origin,
-        "project_label": project_label,
+        "project_label": project_id,
+        "repo_fingerprint": repo_ctx["repo_fingerprint"],
         "workspace_id": workspace_id,
         "workspace_origin": ws_origin,
         "managed": True,
@@ -847,233 +745,27 @@ def resolve_workspace_info(
     }
 
 
-def _select_matching_slots(
-    repo_bind: dict,
-    checkout_bind: dict,
-    host: dict,
-) -> tuple[dict | None, bool, dict | None, bool, list[dict]]:
-    target_ep = host_endpoint_id(host)
-    skipped_bindings: list[dict] = []
-
-    def match_one(binding: dict) -> tuple[dict | None, bool, dict | None]:
-        if not binding["present"]:
-            return None, False, None
-        bhosts = binding.get("hosts") or {}
-        if not bhosts:
-            return None, False, None
-        hname = host["name"]
-        if hname in bhosts:
-            slot, reason = match_binding_slot(bhosts[hname], hname, target_ep)
-            if slot is None:
-                return None, False, {
-                    "scope": binding["scope"],
-                    "file": binding["file"],
-                    "bound_host": hname,
-                    "reason": reason,
-                }
-            return slot, True, None
-        return None, False, {
-            "scope": binding["scope"],
-            "file": binding["file"],
-            "bound_hosts": sorted(bhosts),
-            "reason": f"selected host {hname!r} has no {binding['scope']} binding slot (bound: {', '.join(sorted(bhosts))})",
-        }
-
-    repo_slot, repo_active, repo_skip = match_one(repo_bind)
-    if repo_skip is not None:
-        skipped_bindings.append(repo_skip)
-    checkout_slot, checkout_active, checkout_skip = match_one(checkout_bind)
-    if checkout_skip is not None:
-        skipped_bindings.append(checkout_skip)
-    return repo_slot, repo_active, checkout_slot, checkout_active, skipped_bindings
-
-
-def _merge_path_and_env_layers(
-    *,
-    norm_cli_paths: list[str],
-    checkout_slot: dict | None,
-    repo_slot: dict | None,
-    proj_cfg: dict,
-    host: dict,
-    norm_cli_env: dict[str, str],
-) -> tuple[list[dict], dict[str, str], dict[str, str], str, str]:
-    # PATH layers ordered highest -> lowest priority:
-    # invocation -> checkout_binding -> repo_binding -> project -> host -> (ssh_base on worker)
-    path_layers: list[dict] = []
-    for entry in norm_cli_paths:
-        path_layers.append({"source": "invocation", "entry": entry, "allow_pending": False})
-    if checkout_slot is not None:
-        for entry in checkout_slot["path"]:
-            path_layers.append({"source": "checkout_binding", "entry": entry, "allow_pending": not (entry.startswith("/") or entry.startswith("~"))})
-    if repo_slot is not None:
-        for entry in repo_slot["path"]:
-            path_layers.append({"source": "repo_binding", "entry": entry, "allow_pending": not (entry.startswith("/") or entry.startswith("~"))})
-    for entry in proj_cfg["path"]:
-        path_layers.append({"source": "project", "entry": entry, "allow_pending": True})
-    for entry in host["path"]:
-        path_layers.append({"source": "host", "entry": entry, "allow_pending": False})
-
-    # Config env merge (lowest -> highest): host -> project -> repo_binding -> checkout_binding
-    config_env: dict[str, str] = {}
-    env_origins: dict[str, str] = {}
-    for layer_name, mapping in (
-        ("host", host["env"]),
-        ("project", proj_cfg["env"]),
-        ("repo_binding", repo_slot["env"] if repo_slot is not None else {}),
-        ("checkout_binding", checkout_slot["env"] if checkout_slot is not None else {}),
-    ):
-        for k, v in mapping.items():
-            config_env[k] = v
-            env_origins[k] = layer_name
-    for k in norm_cli_env:
-        env_origins[k] = "invocation"
-
-    # Note (checkout_binding > repo_binding)
-    note = ""
-    note_origin = ""
-    if checkout_slot is not None and checkout_slot["note"]:
-        note, note_origin = checkout_slot["note"], "checkout_binding"
-    elif repo_slot is not None and repo_slot["note"]:
-        note, note_origin = repo_slot["note"], "repo_binding"
-    return path_layers, config_env, env_origins, note, note_origin
-
-
-def _select_gpus(
-    *,
-    cli_no_gpu: bool,
-    cli_gpus: list[int] | None,
-    checkout_slot: dict | None,
-    repo_slot: dict | None,
-    host: dict,
-) -> tuple[list[int], str]:
-    if cli_no_gpu:
-        gpus, gpus_origin = [], "cli_no_gpu"
-    elif cli_gpus is not None:
-        gpus, gpus_origin = validate_gpu_indices(cli_gpus, "gpus"), "cli"
-    elif checkout_slot is not None and checkout_slot["gpus"] is not None:
-        gpus, gpus_origin = list(checkout_slot["gpus"]), "checkout_binding"
-    elif repo_slot is not None and repo_slot["gpus"] is not None:
-        gpus, gpus_origin = list(repo_slot["gpus"]), "repo_binding"
-    else:
-        gpus, gpus_origin = [], "default_cpu"
-    gpu_managed = host["gpu"] is not None
-    if gpus and not gpu_managed:
-        if host.get("ephemeral"):
-            raise ValueError(
-                f"Host {host['name']!r} is an ad-hoc SSH target without declared [gpu].devices; "
-                f"run `remote-run host add --probe {host['ssh']}` to enable GPU locking, or omit --gpus"
-            )
-        raise ValueError(f"Host {host['name']!r} has no [gpu] configured; cannot request GPUs {gpus}")
-    if gpus and gpu_managed:
-        declared = host["gpu"]["devices"]
-        for idx in gpus:
-            if idx not in declared:
-                raise ValueError(
-                    f"Requested GPU {idx} (from {gpus_origin}) is not in hosts.{host['name']}.gpu.devices {declared}"
-                )
-    return gpus, gpus_origin
-
-
-def _build_bound_hosts_summary(
-    *,
-    hosts: dict[str, dict],
-    repo_bind: dict,
-    checkout_bind: dict,
-    repo_ctx: dict | None,
-    selected_host: dict,
-) -> dict[str, dict]:
-    bound_hosts: dict[str, dict] = {}
-    if repo_ctx is None:
-        return bound_hosts
-    all_bound = sorted(set(repo_bind["hosts"]) | set(checkout_bind["hosts"]))
-    effective_default = checkout_bind["default_host"] or repo_bind["default_host"]
-    for hname in all_bound:
-        in_catalog = hname in hosts
-        cat_host = hosts.get(hname)
-        cat_ep = host_endpoint_id(cat_host) if cat_host is not None else ""
-        r_slot = repo_bind["hosts"].get(hname)
-        c_slot = checkout_bind["hosts"].get(hname)
-        scopes: list[str] = []
-        active_scopes: list[str] = []
-        ep_ok = in_catalog
-        eff_gpus = None
-        eff_note = ""
-        eff_paths: list[str] = []
-        eff_env_keys: set[str] = set()
-        if r_slot is not None:
-            scopes.append("repo")
-            if slot_endpoint_ok(r_slot, cat_ep, in_catalog=in_catalog):
-                active_scopes.append("repo")
-                eff_gpus = list(r_slot["gpus"]) if r_slot["gpus"] is not None else None
-                eff_note = r_slot["note"]
-                eff_paths = list(r_slot["path"])
-                eff_env_keys.update(r_slot["env"])
-            else:
-                ep_ok = False
-        if c_slot is not None:
-            scopes.append("checkout")
-            if slot_endpoint_ok(c_slot, cat_ep, in_catalog=in_catalog):
-                active_scopes.append("checkout")
-                if c_slot["gpus"] is not None:
-                    eff_gpus = list(c_slot["gpus"])
-                if c_slot["note"]:
-                    eff_note = c_slot["note"]
-                eff_paths = [*c_slot["path"], *eff_paths]
-                eff_env_keys.update(c_slot["env"])
-            else:
-                ep_ok = False
-        bound_hosts[hname] = {
-            "scopes": scopes,
-            "active_scopes": active_scopes,
-            "active": bool(active_scopes),
-            "in_catalog": in_catalog,
-            "endpoint_ok": ep_ok,
-            "is_default": hname == effective_default,
-            "is_selected": hname == selected_host["name"],
-            "host_note": cat_host["note"] if cat_host is not None else "",
-            "gpu_devices": cat_host["gpu"]["devices"] if (cat_host is not None and cat_host["gpu"]) else [],
-            "gpus": eff_gpus,
-            "note": eff_note,
-            "path": eff_paths,
-            "env_keys": sorted(eff_env_keys),
-        }
-    return bound_hosts
-
-
-def _reject_gpu_managed_cuda_env(mapping: dict[str, str], label: str) -> None:
-    if "CUDA_VISIBLE_DEVICES" in mapping:
-        raise ValueError(
-            f"{label} cannot set CUDA_VISIBLE_DEVICES on a GPU-managed host; use --gpus / --no-gpu"
-        )
-
-
-def _load_effective_layers(
-    config_path: Path,
-    repo_dir: Path | None,
-    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None,
-    _preloaded_repo: tuple[dict, dict, dict, dict] | None,
-    *,
-    optional_catalog: bool = False,
-) -> tuple[str | None, dict[str, dict], dict | None, dict, dict, dict]:
-    if _preloaded_catalog is not None:
-        default_host, hosts = _preloaded_catalog
-    elif optional_catalog:
-        default_host, hosts = load_hosts_config_optional(config_path)
-    else:
-        default_host, hosts = load_hosts_config(config_path)
-    if _preloaded_repo is not None:
-        repo_ctx, proj_cfg, repo_bind, checkout_bind = _preloaded_repo
-    elif repo_dir is not None:
-        repo_ctx = resolve_repo_context(repo_dir)
-        proj_cfg = load_project_config(repo_ctx["repo_root"])
-        repo_bind = load_binding("repo", repo_ctx["repo_binding_key"])
-        checkout_bind = load_binding("checkout", repo_ctx["checkout_binding_key"])
-    else:
-        repo_ctx = None
-        proj_cfg = empty_project_config()
-        repo_bind = empty_binding("repo")
-        checkout_bind = empty_binding("checkout")
-    return default_host, hosts, repo_ctx, proj_cfg, repo_bind, checkout_bind
+def _collect_project_layers(
+    shared_cfg: dict | None,
+    main_local: dict | None,
+    local_cfg: dict | None,
+    host_name: str,
+) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Order project layers lowest -> highest so later layers cleanly override earlier ones."""
+    layers: list[tuple[str, dict]] = []
+    files: list[str] = []
+    if shared_cfg is not None:
+        files.append(shared_cfg["file"])
+        layers.append(("project_toml", shared_cfg))
+    for origin_prefix, cfg in (("main_local", main_local), ("project_local", local_cfg)):
+        if cfg is None:
+            continue
+        files.append(cfg["file"])
+        layers.append((origin_prefix, cfg))
+        host_tbl = (cfg.get("hosts") or {}).get(host_name)
+        if host_tbl:
+            layers.append((f"{origin_prefix}.hosts.{host_name}", host_tbl))
+    return layers, files
 
 
 def resolve_effective_config(
@@ -1082,45 +774,39 @@ def resolve_effective_config(
     repo_dir: Path | None = None,
     cli_host: str | None = None,
     workspace_override: str = "",
-    cli_gpus: list[int] | None = None,
-    cli_no_gpu: bool = False,
+    cli_gpu_spec: dict | None = None,
+    cli_venv: str = "",
     cli_paths: list[str] = (),
-    cli_env: dict[str, str] = None,
+    cli_env: dict[str, str] | None = None,
     max_untracked_mib: int | None = None,
     inspect_dirty: bool = False,
     inspect_git_refs: bool = True,
     allow_ephemeral: bool = True,
-    _preloaded_catalog: tuple[str | None, dict[str, dict]] | None = None,
-    _preloaded_repo: tuple[dict, dict, dict, dict] | None = None,
 ) -> dict:
-    """Resolve and merge all 4 hierarchy levels with complete per-field provenance."""
-    if cli_no_gpu and cli_gpus is not None:
-        raise ValueError("Cannot combine --no-gpu with --gpus")
-    default_host, hosts, repo_ctx, proj_cfg, repo_bind, checkout_bind = _load_effective_layers(
-        config_path, repo_dir, _preloaded_catalog, _preloaded_repo,
-        optional_catalog=bool(allow_ephemeral and cli_host),
+    """Resolve 2-file config with single precedence rule: CLI > Project > Host."""
+    default_host, hosts = load_hosts_config_optional(config_path)
+    repo_ctx = resolve_repo_context(repo_dir) if repo_dir is not None else None
+    shared_cfg, main_local, local_cfg = (
+        resolve_project_files(repo_ctx) if repo_ctx is not None else (None, None, None)
     )
-
+    project_host = (local_cfg or {}).get("host") or (main_local or {}).get("host") or None
     host, host_origin = select_host_from_catalog(
-        default_host, hosts,
+        default_host,
+        hosts,
         cli_host=cli_host,
-        checkout_host=checkout_bind["default_host"] or None,
-        repo_host=repo_bind["default_host"] or None,
+        project_host=project_host,
         allow_ephemeral=allow_ephemeral,
     )
-    gpu_managed = host["gpu"] is not None
 
-    # Bindings only contribute host-bound fields when targeting a slot for the SAME host alias AND endpoint identity!
-    repo_slot, repo_bind_active, checkout_slot, checkout_bind_active, skipped_bindings = _select_matching_slots(
-        repo_bind, checkout_bind, host,
-    )
+    project_layers, project_files = _collect_project_layers(shared_cfg, main_local, local_cfg, host["name"])
+    files_loaded = ([str(config_path)] if config_path.is_file() else []) + project_files
 
-    # Workspace resolution: checkout binding's workspace is checkout-scoped (portable across hosts).
     ws_info = (
-        resolve_workspace_info(
-            repo_ctx, proj_cfg, host,
+        _resolve_workspace_info(
+            repo_ctx,
+            host,
+            project_layers,
             workspace_override=workspace_override,
-            checkout_workspace=checkout_bind["workspace"] if checkout_bind["present"] else "",
             inspect_dirty=inspect_dirty,
             inspect_git_refs=inspect_git_refs,
         )
@@ -1128,95 +814,138 @@ def resolve_effective_config(
         else None
     )
 
-    # Validate invocation PATH & env.
+    # GPU selection: CLI > Project > default none
+    gpu_spec = {"mode": "none", "indices": [], "count": 0}
+    gpu_origin = "default_cpu"
+    if cli_gpu_spec is not None:
+        gpu_spec, gpu_origin = dict(cli_gpu_spec), "cli"
+    else:
+        for origin, layer in reversed(project_layers):
+            if "gpu_spec" in layer:
+                gpu_spec, gpu_origin = dict(layer["gpu_spec"]), origin
+                break
+    declared_gpus = host.get("gpus")
+    if declared_gpus is not None:
+        if gpu_spec["mode"] == "explicit":
+            for idx in gpu_spec["indices"]:
+                if idx not in declared_gpus:
+                    raise ValueError(
+                        f"Requested GPU {idx} (from {gpu_origin}) is not in hosts.{host['name']}.gpus {declared_gpus}"
+                    )
+        elif gpu_spec["mode"] == "auto":
+            if not declared_gpus:
+                raise ValueError(f"Host {host['name']!r} is configured as CPU-only (gpus = [])")
+            if gpu_spec["count"] > len(declared_gpus):
+                raise ValueError(
+                    f"Requested {gpu_spec['count']} GPUs on {host['name']!r}, but only {len(declared_gpus)} declared"
+                )
+
+    gpu_managed = declared_gpus != [] or gpu_spec["mode"] in ("explicit", "auto")
+
+    # Venv selection: CLI > Project
+    venv = ""
+    venv_origin = ""
+    if cli_venv:
+        venv = validate_path_entry(cli_venv, "invocation.venv", allow_relative=repo_ctx is not None)
+        venv_origin = "cli"
+    else:
+        for origin, layer in reversed(project_layers):
+            if layer.get("venv"):
+                venv, venv_origin = layer["venv"], origin
+                break
+
+    # PATH layers highest -> lowest: CLI > project layers (top to bottom) > host (venv prepended on worker)
     norm_cli_paths = [
         validate_path_entry(p, "invocation.path", allow_relative=repo_ctx is not None)
         for p in cli_paths
     ]
+    path_layers: list[dict] = [{"source": "invocation", "entry": p, "allow_pending": False} for p in norm_cli_paths]
+    for origin, layer in reversed(project_layers):
+        allow_rel = origin == "project_toml"
+        for entry in layer.get("path") or ():
+            path_layers.append({
+                "source": origin,
+                "entry": entry,
+                "allow_pending": allow_rel or not (entry.startswith("/") or entry.startswith("~")),
+            })
+    for entry in host["path"]:
+        path_layers.append({"source": "host", "entry": entry, "allow_pending": False})
+
+    # Env merge lowest -> highest: host < project layers < CLI
     norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=gpu_managed)
+    config_env: dict[str, str] = {}
+    env_origins: dict[str, str] = {}
+    for k, v in host["env"].items():
+        if gpu_managed and k == "CUDA_VISIBLE_DEVICES":
+            raise ValueError(f"hosts.{host['name']}.env cannot set CUDA_VISIBLE_DEVICES on a GPU-managed host; use --gpu")
+        config_env[k] = v
+        env_origins[k] = "host"
+    for origin, layer in project_layers:
+        env_map = layer.get("env") or {}
+        if gpu_managed and "CUDA_VISIBLE_DEVICES" in env_map:
+            raise ValueError(f"{origin}.env cannot set CUDA_VISIBLE_DEVICES on a GPU-managed run; use --gpu")
+        for k, v in env_map.items():
+            config_env[k] = v
+            env_origins[k] = origin
+    for k in norm_cli_env:
+        env_origins[k] = "invocation"
 
-    # Project/binding envs were fully validated on load; only enforce the GPU-managed host constraint here.
-    if gpu_managed:
-        _reject_gpu_managed_cuda_env(proj_cfg["env"], ".remote-run.toml [env]")
-        if repo_slot is not None:
-            _reject_gpu_managed_cuda_env(repo_slot["env"], "repo binding [env]")
-        if checkout_slot is not None:
-            _reject_gpu_managed_cuda_env(checkout_slot["env"], "checkout binding [env]")
-
-    path_layers, config_env, env_origins, note, note_origin = _merge_path_and_env_layers(
-        norm_cli_paths=norm_cli_paths,
-        checkout_slot=checkout_slot,
-        repo_slot=repo_slot,
-        proj_cfg=proj_cfg,
-        host=host,
-        norm_cli_env=norm_cli_env,
-    )
-    gpus, gpus_origin = _select_gpus(
-        cli_no_gpu=cli_no_gpu,
-        cli_gpus=cli_gpus,
-        checkout_slot=checkout_slot,
-        repo_slot=repo_slot,
-        host=host,
-    )
-
-    eff_max_untracked = (
-        max_untracked_mib if max_untracked_mib is not None else proj_cfg["sync"]["max_untracked_mib"]
-    )
+    # Sync policy merge (lowest -> highest across project layers)
+    sync_exclude: list[str] = []
+    sync_preserve: list[str] = []
+    sync_shared: list[str] = []
+    sync_max_untracked = 256
+    for _, layer in project_layers:
+        sync_tbl = layer.get("sync") or {}
+        if "exclude" in sync_tbl:
+            for pat in sync_tbl["exclude"]:
+                if pat not in sync_exclude:
+                    sync_exclude.append(pat)
+        if "preserve" in sync_tbl:
+            sync_preserve = list(sync_tbl["preserve"])
+        if "shared" in sync_tbl:
+            sync_shared = list(sync_tbl["shared"])
+        if "max_untracked_mib" in sync_tbl:
+            sync_max_untracked = sync_tbl["max_untracked_mib"]
+    if sync_shared and sync_preserve:
+        _check_no_overlaps(sync_shared + sync_preserve, "merged [sync].shared and [sync].preserve")
+    eff_max_untracked = max_untracked_mib if max_untracked_mib is not None else sync_max_untracked
     if isinstance(eff_max_untracked, bool) or not isinstance(eff_max_untracked, int) or eff_max_untracked < 0:
         raise ValueError("max_untracked_mib must be a non-negative integer")
 
-    sync_policy = {
-        "exclude": list(proj_cfg["sync"]["exclude"]),
-        "preserve": list(proj_cfg["sync"]["preserve"]),
-        "shared": list(proj_cfg["workspace"]["shared"]),
-        "max_untracked_mib": eff_max_untracked,
-    }
-    pull_policy = {
-        "max_file_mib": proj_cfg["pull"]["max_file_mib"],
-        "exclude": list(proj_cfg["pull"]["exclude"]),
-    }
-    bound_hosts = _build_bound_hosts_summary(
-        hosts=hosts,
-        repo_bind=repo_bind,
-        checkout_bind=checkout_bind,
-        repo_ctx=repo_ctx,
-        selected_host=host,
-    )
-
     return {
         "config_path": str(config_path),
+        "config_present": config_path.is_file(),
+        "files_loaded": files_loaded,
         "host": host,
         "host_origin": host_origin,
         "repo_ctx": repo_ctx,
-        "project_config": proj_cfg,
-        "bindings": {
-            "repo": {**repo_bind, "active": repo_bind_active},
-            "checkout": {**checkout_bind, "active": checkout_bind_active},
-            "skipped": skipped_bindings,
-            "bound_hosts": bound_hosts,
-        },
         "workspace": ws_info,
+        "gpu_spec": gpu_spec,
+        "gpu_origin": gpu_origin,
+        "venv": venv,
+        "venv_origin": venv_origin,
         "path_layers": path_layers,
         "config_env": config_env,
         "invocation_env": norm_cli_env,
         "env_origins": env_origins,
-        "note": note,
-        "note_origin": note_origin,
-        "gpus": gpus,
-        "gpus_origin": gpus_origin,
-        "sync_policy": sync_policy,
-        "pull_policy": pull_policy,
+        "sync_policy": {
+            "exclude": sync_exclude,
+            "preserve": sync_preserve,
+            "shared": sync_shared,
+            "max_untracked_mib": eff_max_untracked,
+        },
     }
 
 
 def redact_config_view(resolved: dict) -> dict:
     """Public redacted representation returned by `remote-run config`."""
     host = resolved["host"]
-    repo_bind = resolved["bindings"]["repo"]
-    co_bind = resolved["bindings"]["checkout"]
+    ws = resolved["workspace"]
     return {
-        "schema_version": SCHEMA_VERSION,
         "config_path": resolved["config_path"],
+        "config_present": resolved["config_present"],
+        "files_loaded": resolved["files_loaded"],
         "repo_root": str(resolved["repo_ctx"]["repo_root"]) if resolved["repo_ctx"] else None,
         "host": {
             "name": host["name"],
@@ -1224,44 +953,25 @@ def redact_config_view(resolved: dict) -> dict:
             "ssh": host["ssh"],
             "port": host["port"],
             "root": host["root"],
-            "note": host.get("note", ""),
             "ssh_mux": host.get("ssh_mux", DEFAULT_SSH_MUX),
-            "shell": host.get("shell", DEFAULT_SHELL),
-            "gpu_devices": host["gpu"]["devices"] if host["gpu"] else [],
+            "gpus": host.get("gpus"),
+            "note": host.get("note", ""),
+            "ephemeral": bool(host.get("ephemeral")),
         },
-        "workspace": resolved["workspace"],
-        "files_loaded": {
-            "hosts": resolved["config_path"],
-            "project": resolved["project_config"]["file"],
-            "repo_binding": {
-                "file": repo_bind["file"],
-                "present": repo_bind["present"],
-                "active": repo_bind["active"],
-                "default_host": repo_bind.get("default_host", ""),
-            },
-            "checkout_binding": {
-                "file": co_bind["file"],
-                "present": co_bind["present"],
-                "active": co_bind["active"],
-                "default_host": co_bind.get("default_host", ""),
-            },
-            "skipped_bindings": resolved["bindings"]["skipped"],
-        },
-        "bound_hosts": resolved["bindings"]["bound_hosts"],
-        "environment": {
-            "note": resolved["note"],
-            "note_origin": resolved["note_origin"],
-            "path_layers": [
-                *resolved["path_layers"],
-                {"source": "ssh_base", "entry": "<remote noninteractive SSH PATH>", "allow_pending": False},
-            ],
-            "env_keys": {k: {"origin": origin, "value": "<redacted>"} for k, origin in sorted(resolved["env_origins"].items())},
-        },
-        "resources": {
-            "gpu_managed": host["gpu"] is not None,
-            "gpus": resolved["gpus"],
-            "gpus_origin": resolved["gpus_origin"],
-        },
+        "workspace": ws,
+        "gpus": format_gpu_spec(resolved["gpu_spec"]),
+        "gpu_spec": resolved["gpu_spec"],
+        "gpu_origin": resolved["gpu_origin"],
+        "venv": resolved["venv"] or None,
+        "venv_origin": resolved["venv_origin"] or None,
+        "path_layers": [
+            *(
+                [{"source": f"{resolved['venv_origin']}.venv", "entry": f"{resolved['venv'].rstrip('/')}/bin"}]
+                if resolved["venv"] else []
+            ),
+            *[{"source": item["source"], "entry": item["entry"]} for item in resolved["path_layers"]],
+            {"source": "ssh_base", "entry": "<remote noninteractive SSH PATH>"},
+        ],
+        "env_keys": {k: {"origin": o, "value": "<redacted>"} for k, o in sorted(resolved["env_origins"].items())},
         "sync": resolved["sync_policy"],
-        "pull": resolved["pull_policy"],
     }

@@ -1,9 +1,8 @@
-"""Optional NVIDIA GPU inventory, UUID lock allocation, and read-only lock probes."""
+"""GPU discovery (nvidia-smi + WSL2 fallback), lock attribution, and auto/explicit allocation."""
 from __future__ import annotations
 
 from contextlib import suppress
-from datetime import datetime, timezone
-import errno
+import csv
 import fcntl
 import os
 from pathlib import Path
@@ -12,223 +11,293 @@ import shutil
 import stat
 import subprocess
 
-from remote_run_local.core import run_cmd
-def _parse_gpu_metric_int(raw: str) -> int | None:
+from remote_run_local.core import (
+    parse_gpu_spec,
+    validate_gpu_indices,
+)
+
+WSL_NVIDIA_SMI_DIR = "/usr/lib/wsl/lib"
+_LOCK_KEY_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def is_wsl2() -> bool:
+    try:
+        rel = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8", errors="ignore").lower()
+        return "microsoft" in rel or "wsl" in rel
+    except OSError:
+        return False
+
+
+def find_nvidia_smi(trusted_path: str) -> tuple[str | None, bool]:
+    """Locate nvidia-smi on trusted_path or WSL2 fallback; returns (binary_path, used_wsl_fallback)."""
+    found = shutil.which("nvidia-smi", path=trusted_path)
+    if found:
+        return found, False
+    if is_wsl2():
+        wsl_bin = Path(WSL_NVIDIA_SMI_DIR) / "nvidia-smi"
+        try:
+            if wsl_bin.is_file() and os.access(wsl_bin, os.X_OK):
+                return str(wsl_bin), True
+        except OSError:
+            pass
+    return None, False
+
+
+def _parse_int_metric(raw: str) -> int | None:
     text = raw.strip()
-    if not text or "n/a" in text.lower() or "not supported" in text.lower():
+    if not text or text.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "UNKNOWN"):
         return None
-    m = re.search(r"([0-9]+)", text)
-    return int(m.group(1)) if m else None
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+def gpu_lock_key(gpu: dict) -> str:
+    uuid = gpu.get("uuid")
+    if isinstance(uuid, str) and uuid:
+        return "gpu-" + _LOCK_KEY_SAFE_RE.sub("_", uuid).strip("._-")
+    return f"gpu-idx-{gpu['index']}"
 
 
 def query_nvidia_gpus(trusted_path: str, *, include_metrics: bool = False) -> list[dict]:
-    smi = shutil.which("nvidia-smi", path=trusted_path)
+    smi, _ = find_nvidia_smi(trusted_path)
     if not smi:
-        raise ValueError("Host has [gpu] configured but 'nvidia-smi' was not found in trusted host PATH")
-    fields = "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu" if include_metrics else "index,uuid,name,memory.total"
-    try:
-        raw = run_cmd([smi, f"--query-gpu={fields}", "--format=csv,noheader"], timeout=10)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("nvidia-smi timed out after 10s") from exc
-    except (RuntimeError, OSError) as exc:
-        if not include_metrics:
-            raise
-        low = str(exc).lower()
-        if any(tok in low for tok in (
-            "failed to initialize nvml",
-            "driver/library version mismatch",
-            "couldn't communicate with the nvidia driver",
-            "nvidia-smi has failed",
-        )):
-            raise
-        try:
-            raw = run_cmd([smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"], timeout=10)
-        except subprocess.TimeoutExpired as exc2:
-            raise RuntimeError("nvidia-smi timed out after 10s") from exc2
+        return []
+    fields = (
+        "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu"
+        if include_metrics
+        else "index,uuid,name,memory.total"
+    )
+    proc = subprocess.run(
+        [smi, f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"nvidia-smi failed: {msg}")
     gpus: list[dict] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
+    for row in csv.reader(proc.stdout.splitlines()):
+        if not row or not any(cell.strip() for cell in row):
             continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and parts[0].isdigit() and parts[1]:
-            entry: dict = {
-                "index": int(parts[0]),
-                "uuid": parts[1],
-                "name": parts[2],
-                "memory_mib": _parse_gpu_metric_int(parts[3]),
-            }
-            if include_metrics:
-                entry["memory_used_mib"] = _parse_gpu_metric_int(parts[4]) if len(parts) > 4 else None
-                entry["memory_free_mib"] = _parse_gpu_metric_int(parts[5]) if len(parts) > 5 else None
-                entry["utilization_gpu_pct"] = _parse_gpu_metric_int(parts[6]) if len(parts) > 6 else None
-            gpus.append(entry)
-        else:
-            raise ValueError(f"Unexpected nvidia-smi output line: {line!r}")
+        if len(row) < 4:
+            continue
+        idx = _parse_int_metric(row[0])
+        uuid = row[1].strip()
+        name = row[2].strip()
+        mem_total = _parse_int_metric(row[3])
+        if idx is None or idx < 0 or not uuid:
+            continue
+        item: dict = {
+            "index": idx,
+            "uuid": uuid,
+            "name": name,
+            "memory_mib": mem_total,
+        }
+        if include_metrics and len(row) >= 7:
+            item["memory_used_mib"] = _parse_int_metric(row[4])
+            item["memory_free_mib"] = _parse_int_metric(row[5])
+            item["utilization_gpu_pct"] = _parse_int_metric(row[6])
+        gpus.append(item)
+    gpus.sort(key=lambda g: g["index"])
     return gpus
 
 
-def resolve_gpu_allocation(
-    requested_indices: list[int],
-    configured_devices: list[int],
-    trusted_path: str,
-) -> tuple[list[int], list[str], list[str]]:
-    """Validate requested indices against host inventory and return (indices, uuids_in_order, sorted_lock_keys)."""
-    if not requested_indices:
-        return [], [], []
-    if not configured_devices:
-        raise ValueError("Host does not declare [gpu].devices; cannot allocate GPUs")
-    for idx in requested_indices:
-        if idx not in configured_devices:
-            raise ValueError(
-                f"Requested GPU index {idx} is not in host [gpu].devices {configured_devices}"
-            )
-    inventory = {g["index"]: g for g in query_nvidia_gpus(trusted_path)}
-    uuids_in_order: list[str] = []
-    for idx in requested_indices:
-        if idx not in inventory:
-            raise ValueError(
-                f"Configured GPU index {idx} not reported by nvidia-smi (available: {sorted(inventory)})"
-            )
-        uuids_in_order.append(inventory[idx]["uuid"])
-    lock_keys = sorted(
-        f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', u)}" for u in set(uuids_in_order)
-    )
-    return list(requested_indices), uuids_in_order, lock_keys
-
-
-def _probe_gpu_lock_held(locks_dir: Path | None, lock_key: str) -> bool:
-    """Strictly read-only non-blocking probe whether an existing exclusive GPU flock is held."""
-    if locks_dir is None:
-        return False
+def _probe_single_lock_file(lock_path: Path) -> bool:
+    """Strictly read-only non-blocking flock probe; never creates missing dirs or lock files."""
     try:
-        if locks_dir.is_symlink() or not locks_dir.is_dir():
-            return False
-        lock_path = locks_dir / f"{lock_key}.lock"
-        if lock_path.is_symlink() or not lock_path.exists():
-            return False
-        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = lock_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return True
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return False
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                return True
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
             return False
         else:
             with suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             return False
-    except OSError:
-        return False
     finally:
         with suppress(OSError):
             os.close(fd)
 
 
-def _any_gpu_lock_held(locks_dir: Path | None) -> bool:
-    """Return True if any GPU lock file in locks_dir currently has an active holder."""
-    if locks_dir is None:
-        return False
-    try:
-        if locks_dir.is_symlink() or not locks_dir.is_dir():
-            return False
-        for lock_path in sorted(locks_dir.glob("gpu-*.lock")):
-            if not lock_path.is_symlink() and _probe_gpu_lock_held(locks_dir, lock_path.stem):
-                return True
-    except OSError:
-        return False
-    return False
-
-
-def gpu_lock_key(uuid_str: str) -> str:
-    return f"gpu-{re.sub(r'[^A-Za-z0-9_.-]+', '_', uuid_str)}"
-
-
 def probe_gpu_locks(
+    gpus: list[dict],
     locks_dir: Path | None,
-    observed: list[dict],
     *,
     by_lock: dict[str, list[str]] | None = None,
     starting_by_lock: dict[str, list[str]] | None = None,
-) -> list[dict]:
-    """Annotate observed GPU inventory with run-lock holders and external flock state (read-only)."""
-    by_lock = by_lock or {}
-    starting_by_lock = starting_by_lock or {}
-    for gpu in observed:
-        lock_key = gpu_lock_key(gpu["uuid"])
-        gpu["locked_by_runs"] = by_lock.get(lock_key, [])
-        starting = starting_by_lock.get(lock_key, [])
-        if starting:
-            gpu["starting_runs"] = starting
-        flock_held = _probe_gpu_lock_held(locks_dir, lock_key)
-        if flock_held and not gpu["locked_by_runs"] and not starting:
-            gpu["locked_externally"] = True
-        gpu["lock_free"] = not gpu["locked_by_runs"] and not starting and not flock_held
-    return observed
+) -> dict[str, dict]:
+    """Return lock status keyed by lock_key (read-only)."""
+    by_lk = by_lock or {}
+    starting_lk = starting_by_lock or {}
+    dir_ok = False
+    if locks_dir is not None:
+        try:
+            st_d = locks_dir.lstat()
+            dir_ok = stat.S_ISDIR(st_d.st_mode)
+        except OSError:
+            dir_ok = False
+
+    status: dict[str, dict] = {}
+    for g in gpus:
+        lk = gpu_lock_key(g)
+        holders = list(by_lk.get(lk, ()))
+        starting = [r for r in starting_lk.get(lk, ()) if r not in holders]
+        all_holders = holders + starting
+        flocked = _probe_single_lock_file(locks_dir / f"{lk}.lock") if dir_ok and locks_dir is not None else False
+        locked_externally = bool(flocked and not holders)
+        lock_free = not flocked and not all_holders
+        status[lk] = {
+            "lock_key": lk,
+            "lock_free": lock_free,
+            "locked_by_runs": all_holders,
+            "locked_externally": locked_externally,
+        }
+    return status
 
 
-def gpu_lock_holders(
-    indices: list[int],
-    uuids: list[str],
-    by_lock: dict[str, list[str]],
-    starting_by_lock: dict[str, list[str]],
-    locks_dir: Path | None,
-) -> tuple[list[int], list[str], bool]:
-    """Return (busy_gpu_indices, holder_run_ids, locked_externally) for requested GPU UUIDs."""
-    busy_gpus: list[int] = []
-    holder_ids: list[str] = []
-    locked_ext = False
-    for idx, uuid_str in zip(indices, uuids):
-        lock_key = gpu_lock_key(uuid_str)
-        holders = list(by_lock.get(lock_key, []))
-        for starting_run in starting_by_lock.get(lock_key, []):
-            if starting_run not in holders:
-                holders.append(starting_run)
-        external = _probe_gpu_lock_held(locks_dir, lock_key)
-        if holders or external:
-            busy_gpus.append(idx)
-            for run_id in holders:
-                if run_id not in holder_ids:
-                    holder_ids.append(run_id)
-            if external and not holders:
-                locked_ext = True
-    return busy_gpus, holder_ids, locked_ext
+def resolve_gpu_allocation(
+    gpu_spec: dict | list | None,
+    allowed_devices: list[int] | None,
+    trusted_path: str,
+    *,
+    locks_dir: Path | None = None,
+    by_lock: dict[str, list[str]] | None = None,
+    starting_by_lock: dict[str, list[str]] | None = None,
+) -> tuple[list[int], list[str], list[str], dict | None]:
+    """Resolve explicit or auto GPU allocation against allowed host GPUs and live locks.
 
+    Returns (indices, uuids, lock_keys, busy_info_or_none).
+    When mode == 'none', returns ([], [], [], None).
+    When busy_info is non-None, selected (indices, uuids, lock_keys) provide the
+    deterministic queue target ordering if caller chooses to enqueue.
+    """
+    spec = parse_gpu_spec(gpu_spec, "gpus")
+    mode = spec["mode"]
+    if mode == "none":
+        return [], [], [], None
 
-def blocker_details(root: Path, holder_ids: list[str], now_dt: datetime | None = None) -> list[dict]:
-    """Build allowlisted blocker summary rows for GPU lock holder run IDs."""
-    if not holder_ids:
-        return []
-    from remote_run_local.worker.runs import _blocker_summary_row
+    gpus = query_nvidia_gpus(trusted_path, include_metrics=True)
+    if not gpus:
+        raise ValueError("No NVIDIA GPUs detected on host via nvidia-smi")
+    by_index = {g["index"]: g for g in gpus}
 
-    current = now_dt if now_dt is not None else datetime.now(timezone.utc)
-    return [row for rid in holder_ids if (row := _blocker_summary_row(root, rid, current)) is not None]
+    allowed_set: set[int] | None = None
+    if allowed_devices is not None:
+        clean_allowed = validate_gpu_indices(allowed_devices, "host.gpus")
+        if not clean_allowed:
+            raise ValueError("Host configuration disables all GPUs (gpus = [])")
+        for idx in clean_allowed:
+            if idx not in by_index:
+                raise ValueError(f"Configured GPU index {idx} was not found on host")
+        allowed_set = set(clean_allowed)
 
+    candidate_pool = [g for g in gpus if allowed_set is None or g["index"] in allowed_set]
+    lock_map = probe_gpu_locks(
+        candidate_pool, locks_dir, by_lock=by_lock, starting_by_lock=starting_by_lock,
+    )
+    for g in candidate_pool:
+        lk = gpu_lock_key(g)
+        g["_lock"] = lock_map[lk]
 
-def busy_gpu_response(
-    root: Path,
-    indices: list[int],
-    uuids: list[str],
-    by_lock: dict[str, list[str]],
-    starting_by_lock: dict[str, list[str]],
-    locks_dir: Path | None,
-) -> dict | None:
-    """Shared GPU-busy response for check_gpu_locks/doctor and runtime admission."""
-    busy_gpus, holder_ids, locked_ext = gpu_lock_holders(indices, uuids, by_lock, starting_by_lock, locks_dir)
-    if not busy_gpus:
-        return None
-    details = blocker_details(root, holder_ids)
-    out: dict = {"busy": True, "reason": "gpu_busy", "busy_gpus": busy_gpus}
-    if holder_ids:
-        out["blocked_by_runs"] = holder_ids
-    if details:
-        out["blocked_by_details"] = details
-    if locked_ext:
-        out["locked_externally"] = True
-    return out
+    free_pool = [g for g in candidate_pool if g["_lock"]["lock_free"]]
+    free_indices = [g["index"] for g in free_pool]
+
+    if mode == "explicit":
+        req_indices = list(spec["indices"])
+        selected_gpus: list[dict] = []
+        for idx in req_indices:
+            if allowed_set is not None and idx not in allowed_set:
+                raise ValueError(
+                    f"Requested GPU {idx} is not allowed by host configuration (allowed: {sorted(allowed_set)})"
+                )
+            if idx not in by_index:
+                raise ValueError(f"Requested GPU {idx} does not exist on host (available: {sorted(by_index)})")
+            selected_gpus.append(by_index[idx])
+        blockers: list[str] = []
+        busy_flag = False
+        for g in selected_gpus:
+            info = g["_lock"]
+            if not info["lock_free"]:
+                busy_flag = True
+                for rid in info["locked_by_runs"]:
+                    if rid not in blockers:
+                        blockers.append(rid)
+        busy_info = (
+            {
+                "busy": True,
+                "reason": "gpu_busy",
+                "requested_gpus": req_indices,
+                "free_gpus": free_indices,
+                "blocked_by_runs": blockers,
+            }
+            if busy_flag
+            else None
+        )
+        return (
+            [g["index"] for g in selected_gpus],
+            [g["uuid"] for g in selected_gpus],
+            [gpu_lock_key(g) for g in selected_gpus],
+            busy_info,
+        )
+
+    # mode == "auto"
+    count = int(spec["count"])
+    if count > len(candidate_pool):
+        raise ValueError(
+            f"Requested {count} GPU(s) (--gpu auto:{count}), but only {len(candidate_pool)} eligible GPU(s) exist on host"
+        )
+
+    def _auto_sort_key(g: dict) -> tuple[int, int, int]:
+        free_mib = g.get("memory_free_mib")
+        util_pct = g.get("utilization_gpu_pct")
+        return (
+            -(free_mib if isinstance(free_mib, int) else -1),
+            util_pct if isinstance(util_pct, int) else 101,
+            g["index"],
+        )
+
+    free_sorted = sorted(free_pool, key=_auto_sort_key)
+    if len(free_sorted) >= count:
+        picked = sorted(free_sorted[:count], key=lambda g: g["index"])
+        return (
+            [g["index"] for g in picked],
+            [g["uuid"] for g in picked],
+            [gpu_lock_key(g) for g in picked],
+            None,
+        )
+
+    busy_pool = [g for g in candidate_pool if not g["_lock"]["lock_free"]]
+    busy_sorted = sorted(busy_pool, key=lambda g: (len(g["_lock"]["locked_by_runs"]), _auto_sort_key(g)))
+    queued_pick = sorted((free_sorted + busy_sorted)[:count], key=lambda g: g["index"])
+    blockers: list[str] = []
+    for g in queued_pick:
+        for rid in g["_lock"]["locked_by_runs"]:
+            if rid not in blockers:
+                blockers.append(rid)
+    busy_info = {
+        "busy": True,
+        "reason": "gpu_busy",
+        "requested_count": count,
+        "free_gpus": free_indices,
+        "blocked_by_runs": blockers,
+    }
+    return (
+        [g["index"] for g in queued_pick],
+        [g["uuid"] for g in queued_pick],
+        [gpu_lock_key(g) for g in queued_pick],
+        busy_info,
+    )

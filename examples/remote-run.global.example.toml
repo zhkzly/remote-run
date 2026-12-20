@@ -1,0 +1,23 @@
+# Global host catalog (~/.config/remote-run.toml, mode 0600)
+# Copy to ~/.config/remote-run.toml or generate with `remote-run init`.
+
+default_host = "gpu1"
+
+[hosts.gpu1]
+# `ssh` is optional and defaults to the host alias key ("gpu1") in ~/.ssh/config.
+ssh = "gpu1"
+# Optional remote state directory (default: ~/.local/share/remote-run-v3).
+root = "~/.local/share/remote-run-v3"
+# Omit `gpus` to auto-discover all visible NVIDIA GPUs at runtime,
+# set an allowlist like [0, 1], or [] to mark CPU-only.
+gpus = [0, 1]
+# Optional PATH additions and non-secret remote environment variables.
+path = ["~/.local/bin"]
+ssh_mux = "managed"
+
+[hosts.gpu1.env]
+PYTHONUNBUFFERED = "1"
+
+[hosts.cpu-box]
+ssh = "dev@cpu.example.invalid"
+gpus = []
