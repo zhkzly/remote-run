@@ -39,6 +39,53 @@ PYTHONUNBUFFERED = "1"
 
 See [examples/](../examples/).
 
+## Common Workflows
+
+### 1. Detached Multi-GPU Training (`--gpu auto:2`)
+
+```bash
+remote-run run -d --gpu auto:2 --label ddp-exp -- torchrun --nproc_per_node=2 train.py
+remote-run ps
+remote-run logs -f ddp-exp
+remote-run pull outputs/best.pt
+```
+
+### 2. Parallel Git Worktrees (Zero Collision)
+
+Each linked Git worktree automatically inherits the main checkout's `.remote-run.local.toml` and maps to its own isolated remote workspace (`wt-<branch>-<hash>`), while sharing large datasets under `shared/`:
+
+```bash
+git worktree add ../exp-ablation feat/ablation
+cd ../exp-ablation
+remote-run run -d --gpu auto --label ablation -- python train.py --lr 3e-4
+```
+
+### 3. Passing Secrets Safely Without Leaving Your Laptop
+
+Export tokens locally and pass `-e VARNAME` without `=VALUE` so values never enter argv, shell history, or TOML files:
+
+```bash
+export HF_TOKEN=... WANDB_API_KEY=...
+remote-run run -d --gpu auto -e HF_TOKEN -e WANDB_API_KEY -- python train.py
+```
+
+### 4. Loopback TensorBoard / Jupyter Forwarding
+
+```bash
+remote-run tunnel 6006            # forwards 127.0.0.1:6006 -> remote 127.0.0.1:6006
+remote-run tunnel 8889:8888       # custom local:remote loopback port mapping
+```
+
+### 5. AI Coding Agent Loop (Claude Code / Codex / OpenCode)
+
+```bash
+remote-run skill install          # installs single 2.1 KB SKILL.md
+# In non-TTY agent shells, stdout is automatically a strict JSON envelope:
+remote-run status --json
+remote-run run -d --gpu auto --label eval -- pytest tests/
+remote-run logs --wait eval
+```
+
 ## Commands
 
 | Command | Purpose |

@@ -22,3 +22,17 @@ v3.0.0 is a clean-break simplification designed around everyday human ergonomics
 2. Remove `schema_version`, `[hosts.*.gpu]`, `locks_dir`, and `shell` keys if copying host definitions by hand — in v3, use flat `gpus = [0, 1]` (or omit `gpus` to auto-discover all host GPUs).
 3. Inside each project repo, move machine-local overrides from old `bindings/*.toml` into `.remote-run.local.toml` (auto-ignored by `.git/info/exclude`), or simply run `remote-run init --host <alias> --venv .venv`.
 4. Note the updated subcommands: `remote-run ps`, `remote-run clean`, `remote-run run -- ...` (singular `--gpu`), and native `remote-run ssh` / `remote-run tunnel`.
+
+## Quick Upgrade
+
+```bash
+# Installed via uv
+uv tool upgrade remote-run
+
+# Or source symlink install
+git -C /path/to/remote-run pull --ff-only
+
+# Refresh host/project config and agent skill
+remote-run init
+remote-run skill install
+```

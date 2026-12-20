@@ -2,6 +2,24 @@
 
 `remote-run` keeps local files, Git repositories, and secrets strictly on the user workstation while shipping an inline, dependency-free Python 3.8+ worker bundle per RPC over OpenSSH.
 
+## Execution Flow
+
+```mermaid
+sequenceDiagram
+    participant CLI as Local CLI
+    participant SSH as Remote Worker (python3 -I -B)
+    participant RS as rsync
+    participant TMUX as tmux + flock GPU lock
+
+    CLI->>SSH: Send RPC + ephemeral Py3.8+ bundle (stdin)
+    SSH-->>CLI: Workspace prep, repo fingerprint & rsync info
+    CLI->>RS: Manifest incremental sync (excludes secrets)
+    CLI->>SSH: Submit job under submit.lock (--gpu auto[:N])
+    SSH->>TMUX: Launch detached job & acquire sorted GPU flock
+    CLI->>SSH: logs -f / wait / pull outputs (O_NOFOLLOW)
+    SSH-->>CLI: Stream logs, status JSON envelope, or files
+```
+
 ## Package Layout
 
 ```text
