@@ -113,10 +113,13 @@ def _fmt_vram(g: dict) -> str:
 
 
 def _render_status(data: dict, *, color: bool) -> str:
+    cfg_err = data.get("config_error")
+    err_line = f"{_c('config error:', '31;1', color=color)} {cfg_err}" if cfg_err else ""
     hosts = data.get("hosts") or []
     if not hosts:
-        return "No SSH hosts registered. Run `remote-run init` to configure one, or pass `--host user@host`."
-    blocks: list[str] = []
+        msg = "No SSH hosts registered. Run `remote-run init` to configure one, or pass `--host user@host`."
+        return f"{err_line}\n{msg}" if err_line else msg
+    blocks: list[str] = [err_line] if err_line else []
     for h in hosts:
         name = h.get("host", "?")
         default_tag = " *" if h.get("is_default") else ""

@@ -16,7 +16,7 @@ remote-run config
 
 ### 1. Global Host Catalog: `~/.config/remote-run.toml`
 
-Optional `ssh` field defaults to the `[hosts.<name>]` key name in `~/.ssh/config`. Optional `gpus` omits allowlist filtering so `--gpu auto` discovers all visible NVIDIA GPUs dynamically (`gpus = []` marks a CPU-only host). Optional `ssh_mux` selects SSH ControlMaster mode: `"managed"` (default), `"config"` (defer to `~/.ssh/config`), or `"off"`.
+Optional `ssh` field defaults to the `[hosts.<name>]` key name in `~/.ssh/config`. Optional `gpus` omits allowlist filtering so `--gpu auto` discovers all visible NVIDIA GPUs dynamically (`gpus = []` marks a CPU-only host). Optional `ssh_mux` selects SSH ControlMaster mode: `"managed"` (default; `ControlMaster=auto` + `ControlPersist=60` under `~/.cache/remote-run/ssh/` — raw `ssh` does not share this mux, so prefer `remote-run ssh HOST -- <cmd>`), `"config"` (defer to `~/.ssh/config`), or `"off"`. Legacy v2 `~/.config/remote-run/hosts.toml` and `schema_version` keys are ignored/rejected in v3.
 
 ```toml
 default_host = "gpu1"
@@ -35,7 +35,7 @@ PYTHONUNBUFFERED = "1"
 ### 2. Project Config: `.remote-run.toml` & `.remote-run.local.toml`
 
 - `.remote-run.toml`: team-shared settings (`project`, relative `path`, `[env]`, `[sync]`). Safe to commit (personal keys like `host`/`gpus`/`venv`/`workspace` are rejected).
-- `.remote-run.local.toml`: developer-local overrides (`host`, `gpus`, `venv`, `workspace`, `path`, `[env]`, `[sync]`, automatically added to `.git/info/exclude`). Also supports `[hosts.<name>]` per-host subtables (`gpus`, `venv`, `workspace`, `path`, `[hosts.<name>.env]`).
+- `.remote-run.local.toml`: developer-local overrides (`host`, `gpus`, `venv`, `workspace`, `path`, `[env]`, `[sync]`, automatically added to `.git/info/exclude` when created via `remote-run init`; manual creation does not edit `.git/info/exclude`). Also supports `[hosts.<name>]` per-host subtables (`gpus`, `venv`, `workspace`, `path`, `[hosts.<name>.env]`).
 
 See [examples/](../examples/).
 

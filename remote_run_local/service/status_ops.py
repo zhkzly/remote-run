@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from pathlib import Path
 
 from remote_run_local.config import (
     is_safe_project_dir,
     load_hosts_config_optional,
     resolve_effective_config,
+    resolve_project_files,
+    resolve_repo_context,
     select_host_from_catalog,
 )
 from remote_run_local.transport import (
@@ -65,9 +66,22 @@ def _probe_host_rpc(
         }
 
 
-def _project_pinned_host(config_path: Path, repo_dir: Path | None) -> tuple[str | None, dict | None]:
+def _project_pinned_host(
+    config_path: Path,
+    repo_dir: Path | None,
+    default_host: str | None,
+    hosts: dict[str, dict],
+) -> tuple[str | None, dict | None, str]:
     if repo_dir is None or not is_safe_project_dir(repo_dir):
-        return None, None
+        return None, None, ""
+    try:
+        repo_ctx = resolve_repo_context(repo_dir)
+        _shared, main_local, local_cfg = resolve_project_files(repo_ctx)
+    except ValueError as exc:
+        return None, None, str(exc)
+    project_host = (local_cfg or {}).get("host") or (main_local or {}).get("host") or None
+    if not project_host and not default_host and len(hosts) != 1:
+        return None, None, ""
     try:
         resolved = resolve_effective_config(
             config_path,
@@ -76,9 +90,9 @@ def _project_pinned_host(config_path: Path, repo_dir: Path | None) -> tuple[str 
             inspect_git_refs=False,
             allow_ephemeral=False,
         )
-    except ValueError:
-        return None, None
-    return resolved["host_origin"], resolved
+    except ValueError as exc:
+        return None, None, str(exc)
+    return resolved["host_origin"], resolved, ""
 
 
 def op_status(
@@ -92,12 +106,16 @@ def op_status(
     default_host, hosts = load_hosts_config_optional(config_path)
 
     if cli_host:
+        config_error = ""
         if repo_dir is not None and is_safe_project_dir(repo_dir):
-            with suppress(ValueError):
+            try:
                 res = resolve_effective_config(
                     config_path, repo_dir=repo_dir, cli_host=cli_host,
                     inspect_dirty=False, inspect_git_refs=False, allow_ephemeral=True,
                 )
+            except ValueError as exc:
+                config_error = str(exc)
+            else:
                 row = _probe_host_rpc(
                     res["host"],
                     workspace=res["workspace"],
@@ -111,20 +129,33 @@ def op_status(
                 }
         selected, _ = select_host_from_catalog(default_host, hosts, cli_host=cli_host, allow_ephemeral=True)
         row = _probe_host_rpc(selected, path_layers=selected.get("path", ()))
-        return {
-            "status": row["status"],
+        out = {
+            "status": "degraded" if (config_error and row["status"] == "ready") else row["status"],
             "default_host": default_host or "",
             "hosts": [row],
         }
+        if config_error:
+            out["config_error"] = config_error
+        return out
 
     if not hosts:
-        return {
-            "status": "ok",
+        config_error = ""
+        if repo_dir is not None and is_safe_project_dir(repo_dir):
+            try:
+                repo_ctx = resolve_repo_context(repo_dir)
+                resolve_project_files(repo_ctx)
+            except ValueError as exc:
+                config_error = str(exc)
+        out = {
+            "status": "degraded" if config_error else "ok",
             "default_host": "",
             "hosts": [],
         }
+        if config_error:
+            out["config_error"] = config_error
+        return out
 
-    origin, proj_resolved = _project_pinned_host(config_path, repo_dir)
+    origin, proj_resolved, config_error = _project_pinned_host(config_path, repo_dir, default_host, hosts)
     if not all_hosts and proj_resolved is not None and (origin in ("project_local", "project_toml") or len(hosts) == 1):
         row = _probe_host_rpc(
             proj_resolved["host"],
@@ -160,9 +191,12 @@ def op_status(
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(ordered_names)))) as pool:
         rows = list(pool.map(_run_probe, ordered_names))
 
-    overall = "ready" if all(r.get("status") == "ready" for r in rows) else "degraded"
-    return {
+    overall = "ready" if (not config_error and all(r.get("status") == "ready" for r in rows)) else "degraded"
+    out = {
         "status": overall,
         "default_host": default_host or "",
         "hosts": rows,
     }
+    if config_error:
+        out["config_error"] = config_error
+    return out

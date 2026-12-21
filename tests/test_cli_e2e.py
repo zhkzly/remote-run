@@ -237,6 +237,28 @@ class CliE2ETests(unittest.TestCase):
             self.assertEqual(p_st.returncode, 1)
             self.assertEqual(d_st["status"], "unreachable")
 
+            # Broken project .remote-run.toml surfaces config_error in status (JSON & human)
+            bad_proj = base / "bad_v2_repo"
+            init_git_repo(bad_proj)
+            (bad_proj / ".remote-run.toml").write_text('schema_version = 2\nproject = "bad"\n', encoding="utf-8")
+            p_st_cli, d_st_cli = _run_cli(["status", "--host", "deadbox"], cwd=bad_proj, env=env)
+            self.assertEqual(p_st_cli.returncode, 1)
+            self.assertEqual(d_st_cli["status"], "degraded")
+            self.assertIn("schema_version", d_st_cli["data"]["config_error"])
+            self.assertEqual(d_st_cli["data"]["hosts"][0]["status"], "ready")
+
+            p_st_bad, d_st_bad = _run_cli(["status"], cwd=bad_proj, env=env)
+            self.assertEqual(p_st_bad.returncode, 1)
+            self.assertEqual(d_st_bad["status"], "degraded")
+            self.assertIn("schema_version", d_st_bad["data"]["config_error"])
+            self.assertEqual(d_st_bad["data"]["hosts"][0]["status"], "ready")
+
+            env_tty = {**env, "REMOTE_RUN_FORMAT": "human"}
+            p_st_hum, _ = _run_cli(["status"], cwd=bad_proj, env=env_tty, check_json=False)
+            self.assertEqual(p_st_hum.returncode, 1)
+            self.assertIn("config error:", p_st_hum.stdout)
+            self.assertIn("schema_version", p_st_hum.stdout)
+
             p_bad, d_bad = _run_cli(["run", "--bogus-flag"], cwd=repo, env=env)
             self.assertEqual(p_bad.returncode, 2)
             self.assertFalse(d_bad["ok"])

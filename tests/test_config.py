@@ -152,6 +152,23 @@ class ConfigTests(unittest.TestCase):
                     cfg_path, repo_dir=main_repo, cli_env={"CUDA_VISIBLE_DEVICES": "0"}, inspect_dirty=False,
                 )
 
+            # --gpu none + -e CUDA_VISIBLE_DEVICES="" gives a targeted message
+            with self.assertRaisesRegex(ValueError, r"--gpu none.*CUDA_VISIBLE_DEVICES"):
+                config.resolve_effective_config(
+                    cfg_path,
+                    repo_dir=main_repo,
+                    cli_gpu_spec=core.parse_gpu_spec("none"),
+                    cli_env={"CUDA_VISIBLE_DEVICES": ""},
+                    inspect_dirty=False,
+                )
+
+            # Legacy v2 schema_version key gives a migration hint
+            v2_repo = base / "v2-proj"
+            init_git_repo(v2_repo)
+            (v2_repo / ".remote-run.toml").write_text('schema_version = 2\nproject = "old"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"schema_version.*v2"):
+                config.resolve_effective_config(cfg_path, repo_dir=v2_repo, inspect_dirty=False)
+
             changed = config.ensure_git_info_exclude(wt, ctx["common_dir"])
             self.assertTrue(changed)
             self.assertFalse(config.ensure_git_info_exclude(wt, ctx["common_dir"]))

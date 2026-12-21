@@ -76,8 +76,9 @@ def check_keys(mapping: object, allowed: set[str], section: str) -> None:
         raise ValueError(f"{section} must be a TOML table")
     unknown = set(mapping) - allowed
     if unknown:
+        hint = " (schema_version is a v2 key; remove it for v3)" if "schema_version" in unknown else ""
         raise ValueError(
-            f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}; allowed: {', '.join(sorted(allowed))}"
+            f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}; allowed: {', '.join(sorted(allowed))}{hint}"
         )
 
 
@@ -872,6 +873,11 @@ def resolve_effective_config(
         path_layers.append({"source": "host", "entry": entry, "allow_pending": False})
 
     # Env merge lowest -> highest: host < project layers < CLI
+    if gpu_managed and gpu_spec["mode"] == "none" and isinstance(cli_env, dict) and "CUDA_VISIBLE_DEVICES" in cli_env:
+        raise ValueError(
+            'invocation.env cannot set CUDA_VISIBLE_DEVICES; --gpu none already isolates '
+            'CUDA_VISIBLE_DEVICES="" on this GPU host (remove -e CUDA_VISIBLE_DEVICES)'
+        )
     norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=gpu_managed)
     config_env: dict[str, str] = {}
     env_origins: dict[str, str] = {}
