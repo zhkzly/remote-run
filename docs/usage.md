@@ -99,7 +99,7 @@ remote-run logs --wait eval
 | `remote-run sync [-n]` | Explicit workspace sync (manifest hash, ghost pruning, active-run guard) |
 | `remote-run push <src> [<dest>] [--to-workspace]` | Push dataset/weights into `shared/` or workspace via rsync |
 | `remote-run pull <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe) |
-| `remote-run ssh [HOST] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` (`--timeout SEC`, `0` = unlimited, default `60`) |
+| `remote-run ssh [HOST] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` (`--timeout SEC`, `0` = unlimited, default `60`; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
 | `remote-run tunnel [HOST] <PORT\|L:R>...` | Foreground `127.0.0.1`-only SSH port forwarding |
 | `remote-run config` | Inspect effective redacted config and precedence sources |
 | `remote-run clean [--days N] [--apply]` | Dry-run or prune terminal runs older than N days |

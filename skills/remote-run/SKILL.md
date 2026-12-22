@@ -22,7 +22,7 @@ Zero-remote-install SSH compute offload (`CLI > Project > Host`). Keeps code, Gi
 - `remote-run logs [last|run_id|label] [-f|--wait|--wait-sec N|--tail N]`
 - `remote-run cancel [TARGET] [--grace SEC]`
 - `remote-run sync [-n]`, `remote-run push <src> [<dest>] [--to-workspace]`
-- `remote-run pull <rel>... | shared:<rel>... | --run [TARGET]`
+- `remote-run pull [--force] <rel>... | shared:<rel>... | --run [TARGET]`
 - `remote-run ssh [HOST] [-- <cmd...>]` (prefer batching remote probes in one call to reuse managed mux, cwd, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
 - `remote-run config`, `remote-run clean [--days N] [--apply]`, `remote-run host ls|rm <H>`
 

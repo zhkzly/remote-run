@@ -163,6 +163,24 @@ class CliE2ETests(unittest.TestCase):
             self.assertEqual(p_ssh_raw.returncode, 0)
             self.assertEqual(p_ssh_raw.stdout.strip(), "RAW_OK")
 
+            # Single-arg OpenSSH-style shell string runs in bash; multi-arg stays argv-safe
+            p_ssh_sh, d_ssh_sh = _run_cli(
+                ["ssh", "gpu1", "-e", "MY_LOCAL_TOKEN", "--json", "--", "printf '%s' \"$MY_LOCAL_TOKEN\" | tr a-z A-Z; printf ':OK'"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_ssh_sh.returncode, 0, p_ssh_sh.stdout + p_ssh_sh.stderr)
+            self.assertEqual(d_ssh_sh["data"]["stdout"], "SUPER_SECRET_TOKEN_VALUE:OK")
+
+            p_ssh_argv, d_ssh_argv = _run_cli(
+                ["ssh", "gpu1", "--json", "--", "printf", "%s", "safe;echo INJECTED"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_ssh_argv.returncode, 0, p_ssh_argv.stdout + p_ssh_argv.stderr)
+            self.assertEqual(d_ssh_argv["data"]["stdout"], "safe;echo INJECTED")
+
+            p_ssh_empty, _ = _run_cli(["ssh", "gpu1", "--", "   "], cwd=repo, env=env)
+            self.assertEqual(p_ssh_empty.returncode, 2)
+
             # Secret token value must NEVER appear anywhere in SSH argv log
             self.assertNotIn("super_secret_token_value", ssh_log.read_text())
 

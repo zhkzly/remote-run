@@ -7,6 +7,7 @@ from contextlib import suppress
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -30,6 +31,8 @@ from remote_run_local.service.state import (
     is_transient_transport_error,
     resolve_run_target,
 )
+
+_SSH_SHELL_SNIPPET_RE = re.compile(r"[\s|&;<>()$`'\"*?~={}\[\]\n]")
 
 
 def _select_host_and_resolved(
@@ -503,6 +506,8 @@ def op_ssh(
     eff_venv = (resolved.get("venv") if resolved else "") or venv
     cd_target = "" if no_cd else (remote_dir or (ws["workdir"] if ws else ""))
     interactive = not bool(cmd)
+    if len(cmd) == 1 and not cmd[0].strip():
+        raise ValueError("Remote ssh command cannot be empty")
     if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("Interactive `remote-run ssh` requires a TTY; pass `-- <command>` to execute non-interactively")
 
@@ -552,7 +557,11 @@ def op_ssh(
                 "interactive": True,
             }
 
-        exec_tail = "exec " + shlex.join(list(cmd))
+        cmd_list = list(cmd)
+        if len(cmd_list) == 1 and _SSH_SHELL_SNIPPET_RE.search(cmd_list[0]):
+            exec_tail = "exec " + shlex.join(["bash", "--noprofile", "--norc", "-c", cmd_list[0]])
+        else:
+            exec_tail = "exec " + shlex.join(cmd_list)
         full_script = f"{prefix_cmd}; {exec_tail}" if prefix_cmd else exec_tail
         remote_cmd = shlex.join(["bash", "--noprofile", "--norc", "-c", full_script])
         t_lim = float(timeout_sec) if timeout_sec > 0 else None
