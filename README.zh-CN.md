@@ -10,7 +10,7 @@
 ![Remote Python 3.8+](https://img.shields.io/badge/remote-Python%203.8%2B-4B8BBE)
 ![Zero dependencies](https://img.shields.io/badge/deps-zero%20(stdlib)-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
-![Release v3.0.2](https://img.shields.io/badge/release-v3.0.2-orange)
+![Release v3.0.3](https://img.shields.io/badge/release-v3.0.3-orange)
 
 > **v3.0.0**：彻底简化为双文件 TOML 配置（`~/.config/remote-run.toml` + `.remote-run[.local].toml`），支持 `--gpu auto[:N]` 原子选卡锁、直连工作区的原生 `ssh` 与回环 `tunnel`、无静默截断 `pull` 以及非 TTY 自动 JSON 输出。从 v2 升级请看 [v3 迁移指南](docs/v3-migration.md)。
 

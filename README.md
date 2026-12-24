@@ -10,7 +10,7 @@ Keep your editor, Git history, worktrees, and secrets strictly on your laptop â€
 ![Remote Python 3.8+](https://img.shields.io/badge/remote-Python%203.8%2B-4B8BBE)
 ![Zero dependencies](https://img.shields.io/badge/deps-zero%20(stdlib)-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
-![Release v3.0.2](https://img.shields.io/badge/release-v3.0.2-orange)
+![Release v3.0.3](https://img.shields.io/badge/release-v3.0.3-orange)
 
 > **v3.0.0**: Clean-break 2-file TOML config (`~/.config/remote-run.toml` + `.remote-run[.local].toml`), atomic `--gpu auto[:N]` locking, native workspace `ssh` & `tunnel`, unlimited `pull`, and auto-JSON agent output. Upgrading from v2? See the [v3 Migration Guide](docs/v3-migration.md).
 
