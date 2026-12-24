@@ -23,12 +23,12 @@ Zero-remote-install SSH compute offload (`CLI > Project > Host`). Keeps code, Gi
 - `remote-run cancel [TARGET] [--grace SEC]`
 - `remote-run sync [-n]`, `remote-run push <src> [<dest>] [--to-workspace]`
 - `remote-run pull [--force] <rel>... | shared:<rel>... | --run [TARGET]`
-- `remote-run ssh [HOST] [--timeout SEC] [-- <cmd...>]` (batch probes to reuse mux, cwd, path, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
+- `remote-run ssh [HOST] [--timeout SEC] [--path P] [-- <cmd...>]` (batch probes to reuse mux, cwd, path, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
 - `remote-run config`, `remote-run clean [--days N] [--apply]`, `remote-run host ls|rm <H>`
 
 ## Automation Rules
 
 - Non-TTY stdout, `--json`, or `REMOTE_RUN_FORMAT=json` emits `{"ok":bool,"status":str,"data":{},"next":str,"error":str}` (except raw streams: `logs -f`, `run -f`, `ssh -- <cmd>` unless `--json` or `REMOTE_RUN_FORMAT=json`).
-- Exits `0`: `ok`, `ready`, `completed`, `queued`, `running`, `submitted`, `synced`, `pushed`, `pulled`, `pruned`, `dry_run`, `cancelled`, `cancelling`, `installed`, `removed`, `detached`.
+- Exits `0`: `ok`, `ready`, `completed`, `queued`, `running`, `synced`, `pushed`, `pulled`, `pruned`, `dry_run`, `cancelled`, `cancelling`, `installed`, `removed`, `detached`.
 - Exits `1`: `busy`, `failed`, `timed_out`, `interrupted`, `unconfirmed`, `degraded`, `unreachable`, nonzero remote `ssh`.
 - Exits `2`: usage, validation, config, or transport error. Pass `-e VAR` (never inline secrets) and never edit `~/.ssh/config`.

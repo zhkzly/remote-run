@@ -40,7 +40,7 @@ $ remote-run tunnel 6006                 # 仅绑定 127.0.0.1 的本地回环�
 | **多 Worktree 并行实验** | 手动维护远端目录，多分支极易互踩 | Linked worktree 自动共享配置，并按分支隔离远端工作区 |
 | **多任务撞卡 OOM** | 靠 `nvidia-smi` 肉眼抢卡，随时撞车 | `flock` 原子 GPU 锁 + `--gpu auto[:N]`（按空闲显存优先）；默认遇忙快速失败，`--queue` 可选排队 |
 | **断线中断与残留显存** | SSH 超时直接杀任务，孤儿进程占满显存 | 原生 `tmux` 脱离会话运行；`cancel` 按 PGID 清空整棵进程树后再释放锁 |
-| **环境激活与密钥注入** | 反复拼接 shell 字符串，密钥容易进 `ps` / argv | 自动激活 `venv`；`-e VAR` 通过 stdin 写入临时 `0600` 文件后即刻清理 |
+| **环境激活与密钥注入** | 反复拼接 shell 字符串，密钥容易进 `ps` / argv | 自动激活 `venv`；`-e VAR` 经 SSH stdin 注入（不进 argv/`ps`）——`ssh` 用后即删 `0600` 临时文件，`run` 存于 `0600` 权限 `request.json` |
 | **人类与 AI Agent 双模** | 杂乱文本与提示横幅混在一起，难以解析 | TTY 彩色表格（兼容 `NO_COLOR`）；非 TTY 自动输出统一 JSON 信封 `{"ok","status","data","next","error"}` |
 
 ## 工作原理
@@ -72,7 +72,7 @@ ln -sf "$PWD/remote-run/bin/remote-run" ~/.local/bin/remote-run
 remote-run skill install
 ```
 
-仅安装单个 **2.1 KB** 的 [SKILL.md](skills/remote-run/SKILL.md)，零上下文膨胀；Agent 在非 TTY 下调用时自动返回严格 JSON 与 `0/1/2` 退出码。
+仅安装单个 **2.4 KB** 的 [SKILL.md](skills/remote-run/SKILL.md)，零上下文膨胀；Agent 在非 TTY 下调用时自动返回严格 JSON 与 `0/1/2` 退出码。
 
 ## 快速上手
 
@@ -111,7 +111,7 @@ gpus = [0, 1]                        # 可省略以自动探测全部 GPU；[] �
 path = ["~/.local/bin"]
 ```
 
-**个人仓库覆盖**（`<repo>/.remote-run.local.toml`，自动写入 `.git/info/exclude`，linked worktree 自动继承）：
+**个人仓库覆盖**（`<repo>/.remote-run.local.toml`，通过 `remote-run init` 创建时自动写入 `.git/info/exclude`，linked worktree 自动继承）：
 
 ```toml
 host = "gpu1"
@@ -126,7 +126,7 @@ gpus = "auto"
 ## 安全边界设计
 
 - **远端零常驻程序**：RPC 以 `python3 -I -B` 临时执行，不加载远端磁盘缓存或用户 site-packages。
-- **密钥隔离**：默认硬排除 `.env`、`.env.local`、`.env.*`（保留 `.env.example`/`.env.sample`/`.env.template`）、`.ssh/`、`.gnupg/`、`.aws/` 和 `.remote-run.local.toml`，并禁止 `push`/`pull`；`-e VARNAME`（不带 `=VALUE`）仅通过 SSH stdin 写入 `0600` 临时文件注入。
+- **密钥隔离**：默认硬排除 `.env`、`.env.local`、`.env.*`（保留 `.env.example`/`.env.sample`/`.env.template`）、`.ssh/`、`.gnupg/`、`.aws/`、`.kube/`、`.docker/`、`.netrc`、`.pypirc`、`.npmrc`、`.pki/` 和 `.remote-run.local.toml`，并禁止 `push`/`pull`；`-e VARNAME`（不带 `=VALUE`）仅通过 SSH stdin 注入（不进 argv/`ps`）：`ssh` 写入即用即删的 `0600` 临时文件，`run` 存于 `0600` 权限的 `<root>/runs/<run_id>/request.json` 直至 `clean --apply`。
 - **软链与越界防御**：基于 repo fingerprint 所有权标记、`O_NOFOLLOW` 文件描述符校验与拒绝全局可写（`0o002`）日志保护同步、拉取和日志流。
 - **加固 OpenSSH 与纯回环转发**：非交互 RPC 强制 `BatchMode=yes`、`ForwardAgent=no`、`ClearAllForwardings=yes`、`StrictHostKeyChecking=yes`；`tunnel` 会先用 `ssh -G` 校验 `~/.ssh/config` 未夹带额外转发规则，且仅绑定 `127.0.0.1`。
 
@@ -140,7 +140,7 @@ gpus = "auto"
 - [完整使用、工作流与配置手册](docs/usage.md)
 - [架构与安全边界说明](docs/architecture.md)
 - [v2 到 v3 迁移指南](docs/v3-migration.md)
-- [Agent Skill（`SKILL.md`，2.1 KB）](skills/remote-run/SKILL.md)
+- [Agent Skill（`SKILL.md`，2.4 KB）](skills/remote-run/SKILL.md)
 - [配置示例](examples/remote-run.global.example.toml)
 
 ## 开源协议

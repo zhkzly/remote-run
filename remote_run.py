@@ -19,7 +19,7 @@ from remote_run_local.service import exec_ops, init_ops, run_ops, skill_ops, sta
 from remote_run_local.service.state import _LocalOutputError, resolve_config_path
 
 _OK_STATUSES = {
-    "ok", "ready", "completed", "queued", "running", "submitted",
+    "ok", "ready", "completed", "queued", "running",
     "synced", "pushed", "pulled", "pruned", "dry_run", "cancelled", "cancelling",
     "installed", "removed", "detached",
 }
@@ -70,23 +70,31 @@ def _compute_next_hint(subcmd: str, data: dict) -> str:
     rid = data.get("run_id", "")
     if st == "busy":
         if data.get("reason") == "workspace_active":
+            if subcmd == "sync":
+                return "Wait for active runs to finish, or pass `--workspace <name>`."
+            if subcmd == "push":
+                return "Wait for active runs to finish before modifying active workspace/shared files."
             return "Pass `--no-sync` to reuse frozen code, wait for active runs, or use `--workspace <name>`."
         if data.get("free_gpus"):
             gstr = ",".join(str(x) for x in data["free_gpus"])
             return f"Use free GPU(s) `{gstr}`, pass `--gpu auto`, or add `--queue` to wait."
         return "Add `--queue` to wait for a GPU lock, or pass `--gpu none` for CPU execution."
     if st == "unconfirmed" and rid:
-        host = data.get("host", "")
+        host = data.get("ephemeral_ssh") or data.get("host", "")
         hflag = f" --host {host}" if host else ""
         return f"Run `remote-run logs{hflag} {rid}` to verify launch state."
-    if subcmd == "run" and st in ("queued", "running", "submitted", "detached") and rid:
+    if subcmd == "run" and st in ("queued", "running", "detached") and rid:
+        if not data.get("project_id"):
+            return f"remote-run logs -a -f {rid}"
         return f"remote-run logs -f {rid}"
-    if subcmd == "status" and not data.get("hosts"):
-        return "Run `remote-run init` to register an SSH host, or pass `--host user@host`."
     if subcmd == "status" and data.get("config_error"):
+        if not data.get("hosts"):
+            return "Fix the project .remote-run*.toml config_error and run `remote-run init` to register an SSH host."
         if any(h.get("status") != "ready" for h in (data.get("hosts") or ())):
             return "Fix the project .remote-run*.toml config_error and check missing tools or unreachable hosts above."
         return "Fix the project .remote-run*.toml error shown in config_error."
+    if subcmd == "status" and not data.get("hosts"):
+        return "Run `remote-run init` to register an SSH host, or pass `--host user@host`."
     if subcmd == "status" and st == "degraded":
         return "Check missing tools or unreachable host details above."
     if subcmd == "ssh" and st == "timed_out":
@@ -133,7 +141,7 @@ def _build_parser() -> _JsonAwareParser:
     p_run.add_argument("--workspace", default="", help="Override workspace slug")
     p_run.add_argument("-g", "--gpu", default=None, help="GPU selection: 'auto', 'auto:N', '0,1', or 'none'")
     p_run.add_argument("--queue", action="store_true", help="Queue for GPU lock instead of failing immediately when busy")
-    p_run.add_argument("-d", "--detach", action="store_true", help="Submit and return immediately without streaming logs")
+    p_run.add_argument("-d", "--detach", action="store_true", help="Submit and return immediately without waiting for completion")
     p_run.add_argument("-f", "--follow", action="store_true", help="Stream live logs until completion")
     p_run.add_argument("--no-sync", action="store_true", help="Skip pre-run workspace sync")
     p_run.add_argument("--no-project", action="store_true", help="Run ad-hoc without syncing a local project workspace")
@@ -182,7 +190,7 @@ def _build_parser() -> _JsonAwareParser:
     p_push.add_argument("--host", default=None, help="Host alias or user@host")
     p_push.add_argument("--to-workspace", action="store_true", help="Push into workspace instead of shared/")
     p_push.add_argument("--workspace", default="", help="Workspace slug (with --to-workspace)")
-    p_push.add_argument("--overwrite", action="store_true", help="Overwrite existing remote files")
+    p_push.add_argument("--overwrite", "--force", dest="overwrite", action="store_true", help="Overwrite existing remote files")
     p_push.add_argument("-z", "--compress", action="store_true", help="Enable rsync compression")
     p_push.add_argument("-n", "--dry-run", action="store_true", help="Preview push without transferring")
 
@@ -203,6 +211,7 @@ def _build_parser() -> _JsonAwareParser:
     p_ssh.add_argument("--workspace", default="", help="Workspace slug")
     p_ssh.add_argument("--remote-dir", default="", help="Override remote starting directory")
     p_ssh.add_argument("--venv", default="", help="Virtualenv path to activate")
+    p_ssh.add_argument("--path", action="append", default=[], help="Extra remote PATH entry (repeatable)")
     p_ssh.add_argument("-e", "--env", action="append", default=[], help="Env var KEY=VAL or KEY from local env")
     p_ssh.add_argument("--no-cd", action="store_true", help="Stay in remote home instead of cd to workdir")
     p_ssh.add_argument("--timeout", type=float, default=60.0, help="Command timeout seconds (`-- cmd` mode; 0 = unlimited)")
@@ -214,7 +223,7 @@ def _build_parser() -> _JsonAwareParser:
     p_cfg = sub.add_parser("config", parents=[common], help="Show merged redacted config (`CLI > Project > Host`)")
     p_cfg.add_argument("--host", default=None, help="Host alias or user@host")
     p_cfg.add_argument("--workspace", default="", help="Override workspace slug")
-    p_cfg.add_argument("--gpu", default=None, help="Preview GPU spec")
+    p_cfg.add_argument("-g", "--gpu", default=None, help="Preview GPU spec")
     p_cfg.add_argument("--venv", default="", help="Preview venv")
     p_cfg.add_argument("--path", action="append", default=[], help="Preview PATH entry")
     p_cfg.add_argument("-e", "--env", action="append", default=[], help="Preview env key")
@@ -289,9 +298,12 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
             probe=not ns.no_probe,
             set_default=ns.set_default,
             yes=ns.yes,
+            json_mode=json_mode,
         )
 
     if cmd == "status":
+        if ns.host_flag and ns.target_host:
+            raise _CliUsageError("Pass host either positionally or via --host, not both")
         h = ns.host_flag or ns.target_host
         if ns.watch:
             if json_mode:
@@ -380,6 +392,8 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
         )
 
     if cmd == "push":
+        if ns.dest and ns.dest_pos:
+            raise _CliUsageError("Pass destination either positionally or via --dest, not both")
         dest = ns.dest or ns.dest_pos
         return "push", exec_ops.op_push(
             ns.source,
@@ -411,6 +425,8 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
         )
 
     if cmd == "ssh":
+        if ns.host_flag and ns.target_host:
+            raise _CliUsageError("Pass host either positionally or via --host, not both")
         h = ns.host_flag or ns.target_host
         env_map = exec_ops.parse_env_items(ns.env) if ns.env else None
         return "ssh", run_ops.op_ssh(
@@ -421,10 +437,12 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
             workspace=ns.workspace,
             remote_dir=ns.remote_dir,
             venv=ns.venv,
+            paths=tuple(ns.path or ()),
             env=env_map,
             no_cd=ns.no_cd,
             timeout_sec=ns.timeout,
             capture_bounded=json_mode,
+            json_mode=json_mode,
         )
 
     if cmd == "tunnel":
@@ -507,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_stream = False
     try:
         if not raw_argv:
-            if not sys.stdout.isatty() or pre_json:
+            if pre_json or (fmt_env != "human" and not sys.stdout.isatty()):
                 _emit_json(_envelope(
                     ok=False, status="error",
                     next_hint="Run `remote-run --help` or `remote-run init`.",
@@ -519,7 +537,8 @@ def main(argv: list[str] | None = None) -> int:
 
         ns = parser.parse_args(cli_args)
         if has_dd and getattr(ns, "command", None) not in ("run", "ssh"):
-            raise _CliUsageError(f"Subcommand `{getattr(ns, 'command', '')}` does not accept `-- <command>`")
+            cmd_name = getattr(ns, "command", None) or "(none)"
+            raise _CliUsageError(f"Subcommand `{cmd_name}` does not accept `-- <command>`")
         if getattr(ns, "command", None) == "ssh" and has_dd and not cmd_rest:
             raise _CliUsageError("Pass a command after `--` for `remote-run ssh`")
 
@@ -542,7 +561,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if json_mode:
-            err_msg = str(data.get("error", "")) if not ok else ""
+            err_msg = ""
+            if not ok:
+                err_msg = str(
+                    data.get("error")
+                    or data.get("config_error")
+                    or data.get("reason")
+                    or ("Command timed out" if status == "timed_out" else "")
+                )
             _emit_json(_envelope(ok=ok, status=status, data=data, next_hint=hint, error=err_msg))
         elif raw_stream:
             if label == "ssh" and data.get("timed_out"):
@@ -553,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             elif label in ("run", "logs") and (not data.get("streamed") or sys.stdout.isatty()):
-                print(render_human(label, data, next_hint=hint).lstrip("\n"), file=sys.stderr)
+                print(render_human(label, data, next_hint=hint, stream=sys.stderr).lstrip("\n"), file=sys.stderr)
         else:
             _emit_human(render_human(label, data, next_hint=hint))
         return _exit_code_for_status(status)
@@ -562,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         if not raw_stream and (pre_json or (fmt_env != "human" and not sys.stdout.isatty())):
             _emit_json(_envelope(ok=False, status="error", error=str(exc)))
         else:
-            print(render_human("error", {}, error=str(exc)), file=sys.stderr)
+            print(render_human("error", {}, error=str(exc), stream=sys.stderr), file=sys.stderr)
         return 2
     except (_LocalOutputError, BrokenPipeError):
         return 0
@@ -576,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         if not raw_stream and (pre_json or (fmt_env != "human" and not sys.stdout.isatty())):
             _emit_json(_envelope(ok=False, status="error", error=str(exc)))
         else:
-            print(render_human("error", {}, error=str(exc)), file=sys.stderr)
+            print(render_human("error", {}, error=str(exc), stream=sys.stderr), file=sys.stderr)
         return 2
 
 

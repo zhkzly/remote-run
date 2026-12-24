@@ -174,7 +174,8 @@ def run_job_worker(root: Path, job: Path) -> int:
         nonlocal signal_cancelled
         signal_cancelled = True
         with suppress(OSError):
-            write_json(job / "cancel.request", {"requested_at": now(), "grace_sec": 1.5})
+            if not (job / "cancel.request").exists():
+                write_json(job / "cancel.request", {"requested_at": now(), "grace_sec": 1.5})
 
     for sig_name in ("SIGTERM", "SIGHUP", "SIGINT"):
         sig = getattr(signal, sig_name, None)
@@ -187,10 +188,6 @@ def run_job_worker(root: Path, job: Path) -> int:
         _update_state_locked(job, status="failed", error="Corrupt request.json", finished_at=now())
         return 1
 
-    workdir = Path(remote_path(req["workdir"], "workdir"))
-    validate_remote_workdir(root, workdir)
-    check_directory_chain(workdir, "Remote workdir", trusted=True)
-
     trusted_path = str(req.get("trusted_path") or "")
     effective_path = str(req.get("effective_path") or trusted_path)
     gpu_managed = bool(req.get("gpu_managed", True))
@@ -200,6 +197,10 @@ def run_job_worker(root: Path, job: Path) -> int:
 
     with ExitStack() as stack:
         try:
+            workdir = Path(remote_path(req["workdir"], "workdir"))
+            validate_remote_workdir(root, workdir)
+            check_directory_chain(workdir, "Remote workdir", trusted=not bool(req.get("adhoc_existing_dir")))
+
             if lock_keys:
                 acquired, _ = _acquire_gpu_locks(stack, job, locks_dir, lock_keys)
                 if not acquired:

@@ -20,7 +20,7 @@ v3.0.0 is a clean-break simplification designed around everyday human ergonomics
 
 1. Run `remote-run init` to generate `~/.config/remote-run.toml` from your existing `~/.ssh/config` aliases (or write `~/.config/remote-run.toml` using `examples/remote-run.global.example.toml`).
 2. Remove `schema_version`, `[hosts.*.gpu]`, `locks_dir`, and `shell` keys if copying host definitions by hand — in v3, use flat `gpus = [0, 1]` (or omit `gpus` to auto-discover all host GPUs).
-3. Inside each project repo, move machine-local overrides from old `bindings/*.toml` into `.remote-run.local.toml` (auto-ignored by `.git/info/exclude`), or simply run `remote-run init --host <alias> --venv .venv`.
+3. Inside each project repo, move machine-local overrides from old `bindings/*.toml` into `.remote-run.local.toml` (and add it to `.git/info/exclude`), or simply run `remote-run init --host <alias> --venv .venv` (which updates `.git/info/exclude` automatically).
 4. Note the updated subcommands: `remote-run ps`, `remote-run clean`, `remote-run run -- ...` (singular `--gpu`), and native `remote-run ssh` / `remote-run tunnel`.
 
 ## Quick Upgrade

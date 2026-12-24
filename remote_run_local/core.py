@@ -34,9 +34,12 @@ RUN_MARKER = ".remote-run-job.json"
 PULL_STAGE_MARKER = ".remote-run-pull-stage.json"
 CONTROL_ROOT_FILES = {ROOT_MARKER, WORKSPACE_MARKER, SYNCED_MANIFEST, RUN_MARKER}
 
-HARD_EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".gnupg", ".env", ".env.local", ".remote-run-pulls"}
+HARD_EXCLUDED_COMPONENTS = {
+    ".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+    ".netrc", ".pypirc", ".npmrc", ".pki", ".env", ".env.local",
+    ".remote-run-pulls",
+}
 HARD_EXCLUDED_ROOT_FILES = {".remote-run.toml", ".remote-run.local.toml"}
-ENV_LOCAL_RE = re.compile(r"^\.env\.[^/]+\.local$")
 ENV_TEMPLATE_ALLOWLIST = {".env.example", ".env.sample", ".env.template"}
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -51,9 +54,6 @@ RESERVED_ENV_KEYS = {"PATH", "BASH_ENV", "VIRTUAL_ENV"}
 SKIP_SSH_BASELINE_ENV = {"_", "PWD", "OLDPWD", "SHLVL", "BASH_EXECUTION_STRING", "PPID", "PATH", "BASH_ENV"}
 
 MAX_LOG_TAIL_BYTES = 4 * 1024 * 1024
-MAX_STDIN_SCRIPT_BYTES = 64 * 1024
-DEFAULT_SHELL_TIMEOUT_SEC = 60.0
-DEFAULT_MAX_OUTPUT_BYTES = 32768
 
 HOST_SSH_MUX_VALUES = ("managed", "config", "off")
 DEFAULT_SSH_MUX = "managed"
@@ -132,7 +132,6 @@ def is_hard_excluded(
     for part in parts:
         if (
             part in HARD_EXCLUDED_COMPONENTS
-            or ENV_LOCAL_RE.fullmatch(part)
             or (part.startswith(".env.") and part not in ENV_TEMPLATE_ALLOWLIST)
         ):
             return True
@@ -170,7 +169,7 @@ def check_env_map(
 def remote_path(value: object, label: str = "path") -> str:
     if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
         raise ValueError(f"Expected remote {label} starting with '/' or '~/': {value!r}")
-    if ":" in value and label in ("path", "path entry"):
+    if ":" in value and (label in ("path", "path entry", "root") or label.endswith(".root")):
         raise ValueError(f"Remote {label} cannot contain ':': {value!r}")
     if value.startswith("~/"):
         sub = value[2:]
@@ -435,7 +434,7 @@ def read_log_slice(
     try:
         fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return {"total_bytes": 0, "offset": 0, "next_offset": 0, "truncated": False, "text": ""}
+        return {"total_bytes": 0, "offset": 0, "next_offset": 0, "truncated": False, "ends_with_newline": False, "text": ""}
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -500,6 +499,7 @@ def read_log_slice(
         "offset": start,
         "next_offset": next_offset,
         "truncated": truncated,
+        "ends_with_newline": decoded.endswith("\n"),
         "text": fold_cr(decoded),
     }
 

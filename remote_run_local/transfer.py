@@ -21,6 +21,7 @@ from remote_run_local.config import default_hosts_config_path, git_query, xdg_co
 from remote_run_local.core import (
     check_directory_chain,
     ENV_TEMPLATE_ALLOWLIST,
+    HARD_EXCLUDED_COMPONENTS,
     is_hard_excluded,
     match_pattern,
     rel_path,
@@ -31,10 +32,6 @@ from remote_run_local.transport import build_ssh_argv, run_local, ssh_call, work
 
 MAX_RESULT_LIST_ITEMS = 200
 
-_SENSITIVE_COMPONENTS = {
-    ".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker",
-    ".netrc", ".pypirc", ".npmrc", ".env",
-}
 _SYSTEM_FORBIDDEN_ROOTS = (
     Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"),
     Path("/run"), Path("/boot"), Path("/root"), Path("/var/run"),
@@ -71,15 +68,6 @@ def _rsync_has_modern_default_protection() -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return "--old-args" in ((res.stdout or "") + "\n" + (res.stderr or ""))
-
-
-@functools.lru_cache(maxsize=1)
-def _rsync_supports_progress2() -> bool:
-    try:
-        res = subprocess.run(["rsync", "--help"], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return "--info=" in ((res.stdout or "") + "\n" + (res.stderr or ""))
 
 
 def rsync_protect_args(peer: dict | None = None) -> list[str]:
@@ -573,15 +561,12 @@ def sync_workspace(
         return res
 
 
-def _is_env_secret_name(part: str) -> bool:
-    return part.startswith(".env.") and part not in ENV_TEMPLATE_ALLOWLIST
-
-
 def _has_sensitive_push_component(p: Path) -> bool:
     if _is_control_state_rel(p.as_posix()):
         return True
     return any(
-        part in _SENSITIVE_COMPONENTS or _is_env_secret_name(part)
+        part in HARD_EXCLUDED_COMPONENTS
+        or (part.startswith(".env.") and part not in ENV_TEMPLATE_ALLOWLIST)
         for part in p.parts
     )
 
@@ -638,7 +623,7 @@ def _plan_push_files(source: Path, src_res: Path, dest_rel: str) -> dict:
                 if full_d.is_symlink():
                     raise ValueError(f"Refusing symlink inside push source directory: {full_d}")
                 sub_rel = f"{rel_dir}/{d}" if rel_dir else d
-                if d in _SENSITIVE_COMPONENTS or _is_env_secret_name(d) or is_hard_excluded(sub_rel) or _is_control_state_rel(sub_rel):
+                if is_hard_excluded(sub_rel) or _is_control_state_rel(sub_rel):
                     skipped_excluded.append(sub_rel + "/")
                     continue
                 kept_dirs.append(d)
@@ -653,9 +638,7 @@ def _plan_push_files(source: Path, src_res: Path, dest_rel: str) -> dict:
                 sub_rel = f"{rel_dir}/{fname}" if rel_dir else fname
                 remote_rel = f"{dest_rel}/{sub_rel}"
                 if (
-                    fname in _SENSITIVE_COMPONENTS
-                    or _is_env_secret_name(fname)
-                    or is_hard_excluded(sub_rel)
+                    is_hard_excluded(sub_rel)
                     or _is_control_state_rel(sub_rel)
                     or is_hard_excluded(remote_rel)
                     or _is_control_state_rel(remote_rel)
@@ -767,8 +750,6 @@ def push_data(
             opts.append("-z")
         if not overwrite:
             opts.append("--ignore-existing")
-        if emit_progress and sys.stderr.isatty() and _rsync_supports_progress2():
-            opts.append("--info=progress2")
 
         if is_single_file:
             dest_spec = rsync_remote_path(host["ssh"], f"{target_dir.rstrip('/')}/{dest_rel}", peer)
@@ -876,7 +857,7 @@ def pull_files(
             contents.mkdir(mode=0o755)
             if staged_files and stage_dir:
                 pargs = rsync_protect_args(peer)
-                ssh_cmd = shlex.join(build_ssh_argv(host))
+                ssh_cmd = shlex.join(build_ssh_argv(host, control_mode="none"))
                 staged_bytes = b"\0".join(os.fsencode(p) for p in staged_files) + b"\0"
                 run_local([
                     "rsync", "-aR", "--no-links", *pargs, "--files-from=-", "--from0", "-e", ssh_cmd,

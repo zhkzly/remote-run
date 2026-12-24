@@ -125,7 +125,7 @@ def _next_unheld_lock_key(req: dict, state: dict | None = None) -> str | None:
     if not wanted:
         return None
     held = set(_valid_lock_key_list(state.get("held_gpu_locks"))) if isinstance(state, dict) else set()
-    for key in wanted:
+    for key in sorted(set(wanted)):
         if key not in held:
             return key
     return None
@@ -888,6 +888,7 @@ def remote_cancel(root: Path, job: Path, trusted_path: str, *, grace_sec: float 
     final_st = state_of(job, root, trusted_path, include_blockers=False)
     out = {**final_st, "cancellation_requested": True}
     if final_st["status"] not in TERMINAL:
+        out["status"] = "cancelling"
         out["cancelling"] = True
     return out
 

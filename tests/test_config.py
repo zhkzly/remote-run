@@ -146,6 +146,26 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(res["venv"], ".venv-main")
             self.assertTrue(res["workspace"]["workspace_id"].startswith("wt-feat-x-"))
 
+            # Linked worktree ignores main checkout's explicit workspace so branches stay isolated
+            config.save_project_local_config(main_repo, {
+                "host": "gpu1",
+                "venv": ".venv-main",
+                "workspace": "exp-main",
+                "sync": {"preserve": [], "shared": []},
+            })
+            saved_local_txt = (main_repo / ".remote-run.local.toml").read_text(encoding="utf-8")
+            self.assertIn("preserve = []", saved_local_txt)
+            self.assertIn("shared = []", saved_local_txt)
+            res_wt_iso = config.resolve_effective_config(cfg_path, repo_dir=wt, inspect_dirty=False)
+            self.assertTrue(res_wt_iso["workspace"]["workspace_id"].startswith("wt-feat-x-"))
+            self.assertNotEqual(res_wt_iso["workspace"]["workspace_id"], "exp-main")
+
+            # hosts.<name>.root rejects ':' at load time
+            bad_root_cfg = base / "bad-root.toml"
+            bad_root_cfg.write_text('[hosts.gpu1]\nssh = "gpu1"\nroot = "/tmp/a:b"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, ":"):
+                config.load_hosts_config(bad_root_cfg)
+
             # Host with gpus=None is still GPU-managed and forbids CUDA_VISIBLE_DEVICES in env
             with self.assertRaisesRegex(ValueError, "CUDA_VISIBLE_DEVICES"):
                 config.resolve_effective_config(

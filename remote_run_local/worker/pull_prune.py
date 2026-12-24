@@ -109,7 +109,7 @@ def _control_paths_for_root(root: Path | None) -> list[Path]:
         return []
     return [
         (root / name).resolve()
-        for name in ("runs", "locks", "retired-runs", "workspace-locks", "pull-stages", "submit.lock", ROOT_MARKER)
+        for name in ("runs", "locks", "retired-runs", "workspace-locks", "pull-stages", "submit.lock", "tmp", ROOT_MARKER)
     ]
 
 

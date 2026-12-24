@@ -79,7 +79,7 @@ remote-run tunnel 8889:8888       # custom local:remote loopback port mapping
 ### 5. AI Coding Agent Loop (Claude Code / Codex / OpenCode)
 
 ```bash
-remote-run skill install          # installs single 2.1 KB SKILL.md
+remote-run skill install          # installs single 2.4 KB SKILL.md
 # In non-TTY agent shells, stdout is automatically a strict JSON envelope:
 remote-run status --json
 remote-run run -d --gpu auto --label eval -- pytest tests/
@@ -97,11 +97,11 @@ remote-run logs --wait eval
 | `remote-run logs [TARGET] [-f\|--wait\|--tail BYTES]` | Fetch tail (`--tail BYTES`, default `8192` bytes, not lines), block cleanly (`--wait` / `--wait-sec`), or live stream (`-f`) |
 | `remote-run cancel [TARGET]` | Graceful `SIGTERM` -> `SIGKILL` cancellation of PGID & lock release |
 | `remote-run sync [-n]` | Explicit workspace sync (manifest hash, ghost pruning, active-run guard) |
-| `remote-run push <src> [<dest>] [--to-workspace]` | Push dataset/weights into `shared/` or workspace via rsync |
-| `remote-run pull <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe) |
-| `remote-run ssh [HOST] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` with configured `path` layers (e.g., `~/.local/bin` for `uv`) honored in `venv/bin > path > $PATH` order (`--timeout SEC`, `0` = unlimited, default `60`, printing a stderr hint on expiry; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
+| `remote-run push <src> [<dest>] [--to-workspace] [--overwrite\|--force]` | Push dataset/weights into `shared/` or workspace via rsync |
+| `remote-run pull <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe; `--max-file-mib` skips oversized artifacts under `--run`, errors on explicit file pull) |
+| `remote-run ssh [HOST] [--path P] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` with configured `path` layers (e.g., `~/.local/bin` for `uv`) honored in `venv/bin > path > $PATH` order (`--timeout SEC`, `0` = unlimited, default `60`, printing a stderr hint on expiry; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
 | `remote-run tunnel [HOST] <PORT\|L:R>...` | Foreground `127.0.0.1`-only SSH port forwarding |
-| `remote-run config` | Inspect effective redacted config and precedence sources |
+| `remote-run config [-g SPEC]` | Inspect effective redacted config and precedence sources |
 | `remote-run clean [--days N] [--apply]` | Dry-run or prune terminal runs older than N days |
 | `remote-run host ls \| rm <name>` | Inspect or remove entries from `~/.config/remote-run.toml` |
 | `remote-run skill path \| install` | Locate or install bundled `SKILL.md` |
@@ -114,7 +114,7 @@ remote-run logs --wait eval
 
 ## Forwarding Local Secrets Safely
 
-Pass `-e VARNAME` without `=VALUE` to forward a local environment variable from `os.environ` directly into the remote job or `ssh` ephemeral `0600` setup file without placing secrets in shell arguments or TOML files.
+Pass `-e VARNAME` without `=VALUE` to forward a local environment variable from `os.environ` over SSH stdin without placing secrets in shell arguments or TOML files. For `remote-run ssh`, values are staged into an ephemeral `0600` file and immediately unlinked; for `remote-run run`, they are stored in mode-`0600` `<root>/runs/<run_id>/request.json` for the lifetime of the run until `clean --apply`.
 
 ## Agent / Script Automation Contract
 
@@ -124,6 +124,6 @@ When stdout is not a TTY (or `--json` / `REMOTE_RUN_FORMAT=json` is active), com
 {"ok": true, "status": "ready", "data": {}, "next": "", "error": ""}
 ```
 
-- Exit `0`: `ok`, `ready`, `completed`, `queued`, `running`, `submitted`, `synced`, `pushed`, `pulled`, `pruned`, `dry_run`, `cancelled`, `installed`, `removed`, `detached`.
+- Exit `0`: `ok`, `ready`, `completed`, `queued`, `running`, `synced`, `pushed`, `pulled`, `pruned`, `dry_run`, `cancelled`, `cancelling`, `installed`, `removed`, `detached`.
 - Exit `1`: `busy`, `failed`, `timed_out`, `interrupted`, `unconfirmed`, `degraded`, `unreachable`, or remote command nonzero exit.
 - Exit `2`: CLI usage, config validation, missing local path, or unrecovered SSH/transport failure.

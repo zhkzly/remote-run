@@ -484,7 +484,7 @@ def save_project_local_config(repo_root: Path, data: dict) -> Path:
         lines.append("")
         lines.append("[sync]")
         for sk in ("preserve", "exclude", "shared"):
-            if data["sync"].get(sk):
+            if sk in data["sync"] and data["sync"][sk] is not None:
                 lines.append(f"{sk} = {toml_str_list(list(data['sync'][sk]))}")
         if "max_untracked_mib" in data["sync"]:
             lines.append(f"max_untracked_mib = {int(data['sync']['max_untracked_mib'])}")
@@ -708,6 +708,8 @@ def _resolve_workspace_info(
         ws_origin = "cli"
     else:
         for origin, layer in reversed(project_layers):
+            if in_git and is_linked and origin.startswith("main_local"):
+                continue
             if layer.get("workspace"):
                 workspace_id, ws_origin = layer["workspace"], origin
                 break
@@ -783,6 +785,8 @@ def resolve_effective_config(
     inspect_dirty: bool = False,
     inspect_git_refs: bool = True,
     allow_ephemeral: bool = True,
+    validate_gpus: bool = True,
+    enforce_gpu_env: bool | None = None,
 ) -> dict:
     """Resolve 2-file config with single precedence rule: CLI > Project > Host."""
     default_host, hosts = load_hosts_config_optional(config_path)
@@ -826,7 +830,7 @@ def resolve_effective_config(
                 gpu_spec, gpu_origin = dict(layer["gpu_spec"]), origin
                 break
     declared_gpus = host.get("gpus")
-    if declared_gpus is not None:
+    if validate_gpus and declared_gpus is not None:
         if gpu_spec["mode"] == "explicit":
             for idx in gpu_spec["indices"]:
                 if idx not in declared_gpus:
@@ -842,6 +846,7 @@ def resolve_effective_config(
                 )
 
     gpu_managed = declared_gpus != [] or gpu_spec["mode"] in ("explicit", "auto")
+    check_gpu_env = gpu_managed if enforce_gpu_env is None else bool(enforce_gpu_env)
 
     # Venv selection: CLI > Project
     venv = ""
@@ -873,22 +878,22 @@ def resolve_effective_config(
         path_layers.append({"source": "host", "entry": entry, "allow_pending": False})
 
     # Env merge lowest -> highest: host < project layers < CLI
-    if gpu_managed and gpu_spec["mode"] == "none" and isinstance(cli_env, dict) and "CUDA_VISIBLE_DEVICES" in cli_env:
+    if check_gpu_env and gpu_spec["mode"] == "none" and isinstance(cli_env, dict) and "CUDA_VISIBLE_DEVICES" in cli_env:
         raise ValueError(
             'invocation.env cannot set CUDA_VISIBLE_DEVICES; --gpu none already isolates '
             'CUDA_VISIBLE_DEVICES="" on this GPU host (remove -e CUDA_VISIBLE_DEVICES)'
         )
-    norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=gpu_managed)
+    norm_cli_env = check_env_map(cli_env or {}, "invocation.env", reject_reserved=True, gpu_managed=check_gpu_env)
     config_env: dict[str, str] = {}
     env_origins: dict[str, str] = {}
     for k, v in host["env"].items():
-        if gpu_managed and k == "CUDA_VISIBLE_DEVICES":
+        if check_gpu_env and k == "CUDA_VISIBLE_DEVICES":
             raise ValueError(f"hosts.{host['name']}.env cannot set CUDA_VISIBLE_DEVICES on a GPU-managed host; use --gpu")
         config_env[k] = v
         env_origins[k] = "host"
     for origin, layer in project_layers:
         env_map = layer.get("env") or {}
-        if gpu_managed and "CUDA_VISIBLE_DEVICES" in env_map:
+        if check_gpu_env and "CUDA_VISIBLE_DEVICES" in env_map:
             raise ValueError(f"{origin}.env cannot set CUDA_VISIBLE_DEVICES on a GPU-managed run; use --gpu")
         for k, v in env_map.items():
             config_env[k] = v

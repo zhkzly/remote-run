@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import math
 import os
 from pathlib import Path
 import time
@@ -45,18 +46,22 @@ def _new_run_id() -> str:
 
 
 def _active_sync_busy_payload(host: dict, workdir: str, msg: str) -> dict | None:
-    prefix = "Cannot sync a workspace used by active runs: "
-    if prefix not in msg:
-        return None
-    tail = msg.split(prefix, 1)[1].split(".", 1)[0]
-    blockers = [part.strip() for part in tail.split(",") if part.strip()]
-    return {
-        "status": "busy",
-        "reason": "workspace_active",
-        "host": host["name"],
-        "workdir": workdir,
-        "blocked_by_runs": blockers,
-    }
+    for prefix in (
+        "Cannot sync a workspace used by active runs: ",
+        "Cannot push to workspace used by active runs: ",
+        "Cannot overwrite project shared files while runs are active: ",
+    ):
+        if prefix in msg:
+            tail = msg.split(prefix, 1)[1].split(".", 1)[0]
+            blockers = [part.strip() for part in tail.split(",") if part.strip()]
+            return {
+                "status": "busy",
+                "reason": "workspace_active",
+                "host": host["name"],
+                "workdir": workdir,
+                "blocked_by_runs": blockers,
+            }
+    return None
 
 
 def op_sync(
@@ -79,10 +84,11 @@ def op_sync(
         workspace_override=workspace,
         max_untracked_mib=max_untracked_mib,
         inspect_dirty=False,
+        validate_gpus=False,
     )
     try:
         return transfer.sync_workspace(resolved["repo_ctx"]["repo_root"], resolved, dry_run=dry_run)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         busy = _active_sync_busy_payload(resolved["host"], resolved["workspace"]["workdir"], str(exc))
         if busy is not None:
             return busy
@@ -115,18 +121,25 @@ def op_push(
         cli_host=cli_host,
         workspace_override=workspace,
         inspect_dirty=False,
+        validate_gpus=False,
     )
-    return transfer.push_data(
-        resolved["repo_ctx"]["repo_root"],
-        resolved,
-        Path(source),
-        dest=dest,
-        target=target,
-        overwrite=overwrite,
-        compress=compress,
-        dry_run=dry_run,
-        emit_progress=emit_progress,
-    )
+    try:
+        return transfer.push_data(
+            resolved["repo_ctx"]["repo_root"],
+            resolved,
+            Path(source),
+            dest=dest,
+            target=target,
+            overwrite=overwrite,
+            compress=compress,
+            dry_run=dry_run,
+            emit_progress=emit_progress,
+        )
+    except (ValueError, RuntimeError) as exc:
+        busy = _active_sync_busy_payload(resolved["host"], resolved["workspace"]["workdir"], str(exc))
+        if busy is not None:
+            return busy
+        raise
 
 
 def _submit_with_retry(host: dict, payload: dict, *, lease=None) -> dict:
@@ -143,12 +156,15 @@ def _submit_with_retry(host: dict, payload: dict, *, lease=None) -> dict:
                 transport.evict_ssh_control(host)
             if attempt < len(delays):
                 time.sleep(delays[attempt])
-    return {
+    out = {
         "status": "unconfirmed",
         "run_id": payload["run_id"],
         "host": host["name"],
         "error": str(last_err or "Submit response unconfirmed after transport retries"),
     }
+    if host.get("ephemeral"):
+        out["ephemeral_ssh"] = host["ssh"]
+    return out
 
 
 def op_run(
@@ -187,11 +203,13 @@ def op_run(
         raise ValueError("Provide a remote command after `--` (e.g. `remote-run run -- python train.py`)")
     if shell_cmd and argv:
         raise ValueError("Specify either command argv after `--` or a shell string, not both")
+    if timeout_sec is not None and (isinstance(timeout_sec, bool) or not math.isfinite(timeout_sec) or timeout_sec <= 0):
+        raise ValueError("--timeout must be a finite positive number of seconds")
 
     use_repo = None
     if not no_project and repo_dir is not None and is_safe_project_dir(repo_dir):
         use_repo = repo_dir
-    elif explicit_repo and not no_project and not remote_dir:
+    elif explicit_repo and not no_project:
         raise ValueError(
             f"-C/--repo directory is not a valid project repository: {repo_dir} (pass --no-project for ad-hoc runs)"
         )
@@ -293,16 +311,19 @@ def op_run(
                         run_id=rid,
                         lease=lease,
                     )
-                except ValueError as exc:
+                except (ValueError, RuntimeError) as exc:
                     busy = _active_sync_busy_payload(host, ws_fields["workdir"], str(exc))
                     if busy is not None:
                         return busy
                     raise
+        if sync_res is not None and sync_res.get("skipped_for_existing_run"):
+            submit_payload["request"]["reuse_only"] = True
         sub = _submit_with_retry(host, submit_payload, lease=lease)
 
     if sub.get("status") in ("busy", "unconfirmed"):
         return sub
 
+    sub.setdefault("project_id", ws_fields["project_id"])
     append_run_index({
         "run_id": rid,
         "host": host["name"],
@@ -315,10 +336,13 @@ def op_run(
     })
 
     if sync_res is not None:
-        sub["sync"] = {
-            "updated_count": sync_res.get("updated_count", 0),
-            "manifest_sha256": sync_res.get("manifest_sha256", ""),
-        }
+        if sync_res.get("skipped_for_existing_run"):
+            sub["sync"] = {"skipped_for_existing_run": True}
+        else:
+            sub["sync"] = {
+                "updated_count": sync_res.get("updated_count", 0),
+                "manifest_sha256": sync_res.get("manifest_sha256", ""),
+            }
 
     if detach:
         return sub

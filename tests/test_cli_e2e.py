@@ -368,17 +368,176 @@ class CliE2ETests(unittest.TestCase):
             self.assertEqual(d_to_j["status"], "timed_out")
             self.assertIn("--timeout 0", d_to_j["next"])
 
+    def test_consistency_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base, repo, env, cfg_file, remote_home = self._setup(td)
+            p_init, _ = _run_cli(
+                ["init", "--host", "gpu1", "--root", str(remote_home / "rr3"), "--no-probe", "-y"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_init.returncode, 0, p_init.stderr)
+
+            # 1) Active-workspace sync and run return status="busy" / exit 1 (not exit 2 RuntimeError)
+            p_hold, d_hold = _run_cli([
+                "run", "-d", "--gpu", "none", "--label", "ws_hold", "--", sys.executable, "-c", "import time; time.sleep(20)",
+            ], cwd=repo, env=env)
+            self.assertEqual(p_hold.returncode, 0, p_hold.stdout + p_hold.stderr)
+            hold_rid = d_hold["data"]["run_id"]
+            p_sb, d_sb = _run_cli(["sync"], cwd=repo, env=env)
+            self.assertEqual(p_sb.returncode, 1, p_sb.stdout + p_sb.stderr)
+            self.assertEqual(d_sb["status"], "busy")
+            self.assertEqual(d_sb["data"]["reason"], "workspace_active")
+            self.assertNotIn("--no-sync", d_sb["next"])
+            p_rb, d_rb = _run_cli(["run", "--gpu", "none", "--", "echo", "no"], cwd=repo, env=env)
+            self.assertEqual(p_rb.returncode, 1, p_rb.stdout + p_rb.stderr)
+            self.assertEqual(d_rb["status"], "busy")
+            self.assertEqual(d_rb["data"]["reason"], "workspace_active")
+            _run_cli(["cancel", hold_rid], cwd=repo, env=env)
+
+            # 2) Non-repo plain directory: run -d then logs last & cancel last resolve cleanly
+            plain_dir = base / "scratch_dir"
+            plain_dir.mkdir()
+            p_ad, d_ad = _run_cli([
+                "run", "-d", "--gpu", "none", "--", sys.executable, "-c", "print('ADHOC_OK')",
+            ], cwd=plain_dir, env=env)
+            self.assertEqual(p_ad.returncode, 0, p_ad.stdout + p_ad.stderr)
+            self.assertIn("-a -f", d_ad["next"])
+            p_al, d_al = _run_cli(["logs", "--wait", "last"], cwd=plain_dir, env=env)
+            self.assertEqual(p_al.returncode, 0, p_al.stdout + p_al.stderr)
+            self.assertIn("ADHOC_OK", d_al["data"]["log"]["text"])
+
+            # 3) ssh --remote-dir fails closed when directory does not exist (never runs in $HOME)
+            p_cd, _ = _run_cli(
+                ["ssh", "gpu1", "--remote-dir", "/nonexistent-rr-dir-xyz", "--", "echo", "MUST_NOT_RUN"],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_cd.returncode, 1)
+            self.assertEqual(p_cd.stdout, "")
+
+            # 4) ssh --json reports truncated=True on >32 KiB output; --path, outside-repo host.env & -e CUDA_VISIBLE_DEVICES
+            p_tr, d_tr = _run_cli(
+                ["ssh", "gpu1", "--json", "--", sys.executable, "-c", "print('X' * 40000)"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_tr.returncode, 0, p_tr.stderr)
+            self.assertTrue(d_tr["data"].get("truncated"))
+
+            cfg_txt = re.sub(
+                r"(?m)^(\[hosts\.gpu1\]\n)",
+                r'\1env = {HOST_ONLY_ENV = "HOST_ENV_OK"}\n',
+                cfg_file.read_text(encoding="utf-8"),
+                count=1,
+            )
+            cfg_file.write_text(cfg_txt, encoding="utf-8")
+            p_he, d_he = _run_cli(
+                ["ssh", "gpu1", "--json", "-e", "CUDA_VISIBLE_DEVICES=0", "--", "printf '%s:%s' \"$HOST_ONLY_ENV\" \"$CUDA_VISIBLE_DEVICES\""],
+                cwd=plain_dir, env=env,
+            )
+            self.assertEqual(p_he.returncode, 0, p_he.stdout + p_he.stderr)
+            self.assertEqual(d_he["data"]["stdout"], "HOST_ENV_OK:0")
+
+            extra_bin = remote_home / "cli_extra_bin"
+            make_exec(extra_bin / "cli_tool", "#!/bin/sh\necho CLI_PATH_OK\n")
+            p_sp, _ = _run_cli(
+                ["ssh", "gpu1", "--path", str(extra_bin), "--", "cli_tool"],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_sp.returncode, 0, p_sp.stderr)
+            self.assertEqual(p_sp.stdout.strip(), "CLI_PATH_OK")
+
+            # Relative venv works with ssh --no-cd
+            make_exec(repo / ".venv" / "bin" / "rel_tool", "#!/bin/sh\necho REL_VENV_OK\n")
+            (repo / ".remote-run.local.toml").write_text('host = "gpu1"\nvenv = ".venv"\ngpus = "auto"\n', encoding="utf-8")
+            p_sy, _ = _run_cli(["sync"], cwd=repo, env=env)
+            self.assertEqual(p_sy.returncode, 0, p_sy.stderr)
+            p_rv, _ = _run_cli(["ssh", "gpu1", "--no-cd", "--", "rel_tool"], cwd=repo, env=env, check_json=False)
+            self.assertEqual(p_rv.returncode, 0, p_rv.stderr)
+            self.assertEqual(p_rv.stdout.strip(), "REL_VENV_OK")
+
+            # 5) logs --tail 0 fails locally mentioning --tail; raw logs -f preserves newline between snapshot & stream
+            p_t0, d_t0 = _run_cli(["logs", "--tail", "0", hold_rid], cwd=repo, env=env)
+            self.assertEqual(p_t0.returncode, 2)
+            self.assertIn("--tail", d_t0["error"])
+            self.assertNotIn("--tail-bytes", d_t0["error"])
+
+            p_nl_sub, d_nl_sub = _run_cli([
+                "run", "-d", "--gpu", "none", "--no-sync", "--",
+                sys.executable, "-c", "print('LINE1', flush=True); print('LINE2', flush=True)",
+            ], cwd=repo, env=env)
+            self.assertEqual(p_nl_sub.returncode, 0, p_nl_sub.stdout + p_nl_sub.stderr)
+            nl_rid = d_nl_sub["data"]["run_id"]
+            _run_cli(["logs", "--wait", nl_rid], cwd=repo, env=env)
+            p_nlf, _ = _run_cli(["logs", "-f", nl_rid], cwd=repo, env=env, check_json=False)
+            self.assertEqual(p_nlf.returncode, 0)
+            self.assertIn("LINE1\nLINE2\n", p_nlf.stdout)
+
+            # 6) Non-GPU commands work against CPU-only host even when project pins gpus = "auto"
+            cfg_file.write_text(
+                cfg_file.read_text(encoding="utf-8") + '\n[hosts.cpubox]\nssh = "cpubox"\nroot = "' + str(remote_home / "rr_cpu") + '"\ngpus = []\n',
+                encoding="utf-8",
+            )
+            for cmd_args in (
+                ["status", "cpubox"],
+                ["ps", "--host", "cpubox"],
+                ["ssh", "cpubox", "--", "echo", "CPU_OK"],
+                ["sync", "-n", "--host", "cpubox"],
+            ):
+                p_c, _ = _run_cli(cmd_args, cwd=repo, env=env, check_json=False)
+                self.assertEqual(p_c.returncode, 0, f"{cmd_args} failed: {p_c.stdout} {p_c.stderr}")
+
+            # 7) status single-host sets is_default; ephemeral host in .remote-run.local.toml works; human config/skill show path/targets
+            p_st1, d_st1 = _run_cli(["status"], cwd=repo, env=env)
+            self.assertEqual(p_st1.returncode, 0, p_st1.stdout + p_st1.stderr)
+            self.assertTrue(d_st1["data"]["hosts"][0].get("is_default"))
+
+            eph_repo = base / "eph_repo"
+            init_git_repo(eph_repo)
+            (eph_repo / ".remote-run.local.toml").write_text('host = "alice@gpu1"\n', encoding="utf-8")
+            p_eph, d_eph = _run_cli(["status"], cwd=eph_repo, env=env)
+            self.assertEqual(p_eph.returncode, 0, p_eph.stdout + p_eph.stderr)
+            self.assertEqual(d_eph["data"]["hosts"][0]["ssh"], "alice@gpu1")
+
+            env_h = {**env, "REMOTE_RUN_FORMAT": "human"}
+            p_bare, _ = _run_cli([], cwd=repo, env=env_h, check_json=False)
+            self.assertEqual(p_bare.returncode, 0)
+            self.assertIn("usage:", p_bare.stdout.lower())
+
+            p_cfgh, _ = _run_cli(["config", "--path", "/opt/bin", "-g", "auto"], cwd=repo, env=env_h, check_json=False)
+            self.assertEqual(p_cfgh.returncode, 0)
+            self.assertIn("/opt/bin", p_cfgh.stdout)
+
+            sk_dest = base / "sk_hum"
+            p_skh, _ = _run_cli(["skill", "install", "--dir", str(sk_dest), "--copy"], cwd=repo, env=env_h, check_json=False)
+            self.assertEqual(p_skh.returncode, 0)
+            self.assertIn(str(sk_dest), p_skh.stdout)
+
+            # 8) status_ops stale-mux recovery has `suppress` imported (no NameError)
+            from unittest import mock
+            from remote_run_local.service import status_ops
+            with mock.patch.object(status_ops, "ssh_call", side_effect=[RuntimeError("ssh exited 255"), {"status": "ready", "host": "gpu1"}]), \
+                 mock.patch.object(status_ops, "has_managed_control_socket", return_value=True), \
+                 mock.patch.object(status_ops, "evict_ssh_control") as mock_evict:
+                rec = status_ops._probe_host_rpc({"name": "gpu1", "ssh": "gpu1"})
+                self.assertEqual(rec["status"], "ready")
+                mock_evict.assert_called_once()
+
+            # 9) Duplicate positional/--host and --dest errors, and bad bare `--` message
+            p_dup_h, _ = _run_cli(["ssh", "gpu1", "--host", "cpubox", "--", "echo", "x"], cwd=repo, env=env)
+            self.assertEqual(p_dup_h.returncode, 2)
+            p_bad_dd, d_bad_dd = _run_cli(["--", "echo", "hi"], cwd=repo, env=env)
+            self.assertEqual(p_bad_dd.returncode, 2)
+            self.assertNotIn("`None`", d_bad_dd["error"])
+
     def test_skill_contract_budget_and_zero_pii(self) -> None:
         skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
         self.assertLessEqual(skill_md.stat().st_size, 2560)
         self.assertFalse((ROOT / "skills" / "remote-run" / "references").exists())
         pats = [
-            re.compile(r"\bke" + r"long\b"),
-            re.compile(r"linux_" + r"desktop"),
-            re.compile(r"wsl" + r"5090"),
-            re.compile(r"waveform-remote-" + r"gpu"),
             re.compile(r"\b192\.168\.\d+\.\d+\b"),
             re.compile(r"\b10\.\d+\.\d+\.\d+\b"),
+            re.compile(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b"),
+            re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+/"),
+            re.compile(r"@gmail\.com\b", re.IGNORECASE),
         ]
         for path in sorted(ROOT.rglob("*")):
             if not path.is_file():

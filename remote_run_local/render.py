@@ -137,6 +137,8 @@ def _render_status(data: dict, *, color: bool) -> str:
         lines = [f"{_c(name + default_tag, '1', color=color)} ({ssh_s})  {st}{hw}"]
         if h.get("error"):
             lines.append(f"  error: {h['error']}")
+        if h.get("root_error"):
+            lines.append(f"  root error: {h['root_error']}")
         if h.get("workspace"):
             wline = f"  workspace: {h['workspace']} ({h.get('workspace_state', '?')})"
             if h.get("venv_check"):
@@ -146,6 +148,8 @@ def _render_status(data: dict, *, color: bool) -> str:
         elif h.get("venv_check"):
             vc = h["venv_check"]
             lines.append(f"  venv: {vc.get('configured', '')} [{vc.get('status', '?')}]")
+        if h.get("workspace_error"):
+            lines.append(f"  workspace error: {h['workspace_error']}")
         if h.get("missing_tools"):
             lines.append(f"  missing tools: {', '.join(h['missing_tools'])}")
         if h.get("wsl_nvidia_smi_hint"):
@@ -214,6 +218,8 @@ def _render_run_or_logs(data: dict, *, color: bool) -> str:
         hdr += f"  exit={data['exit_code']}"
     if data.get("elapsed_sec") is not None:
         hdr += f"  elapsed={_fmt_dur(data['elapsed_sec'])}"
+    if data.get("cancelling") and st != "cancelling":
+        hdr += "  [cancelling]"
     lines = [hdr]
     if data.get("blocked_by_runs"):
         lines.append(f"  waiting_for: {', '.join(data['blocked_by_runs'])}")
@@ -228,6 +234,7 @@ def _render_run_or_logs(data: dict, *, color: bool) -> str:
 def _render_config(data: dict, *, color: bool) -> str:
     h = data.get("host") or {}
     ws = data.get("workspace")
+    path_entries = [p.get("entry", "") for p in (data.get("path_layers") or ()) if p.get("entry")]
     pairs: list[tuple[str, str]] = [
         ("host", f"{h.get('name')} ({h.get('ssh')}) [{h.get('origin')}]"),
         ("remote_root", str(h.get("root", ""))),
@@ -235,9 +242,12 @@ def _render_config(data: dict, *, color: bool) -> str:
         ("workspace", f"{ws['workdir']} [{ws['project_id']}/{ws['workspace_id']}]" if ws else "(none / ad-hoc)"),
         ("gpus", f"{data.get('gpus', 'none')} [{data.get('gpu_origin', 'default')}]"),
         ("venv", f"{data.get('venv') or '(none)'} [{data.get('venv_origin') or '-'}]"),
+        ("path", ", ".join(path_entries) or "(none)"),
         ("env_keys", ", ".join((data.get("env_keys") or {}).keys()) or "(none)"),
         ("files", ", ".join(data.get("files_loaded") or ()) or "(defaults)"),
     ]
+    if h.get("note"):
+        pairs.append(("note", str(h["note"])))
     return _render_kv(pairs, color=color)
 
 
@@ -245,16 +255,21 @@ def _render_host_ls(data: dict, *, color: bool) -> str:
     hosts = data.get("hosts") or []
     if not hosts:
         return f"No hosts in {data.get('config_path')}."
+    has_note = any(h.get("note") for h in hosts)
+    headers = ["Host", "SSH", "GPUs", "Port", "Root"] + (["Note"] if has_note else [])
     rows = []
     for h in hosts:
         mark = "*" if h.get("default") else ""
         gs = "auto" if h.get("gpus") is None else ("none" if h["gpus"] == [] else ",".join(str(x) for x in h["gpus"]))
-        rows.append([h["name"] + mark, h["ssh"], gs, str(h.get("port") or "-"), h["root"]])
-    return _render_table(["Host", "SSH", "GPUs", "Port", "Root"], rows, color=color)
+        row = [h["name"] + mark, h["ssh"], gs, str(h.get("port") or "-"), h["root"]]
+        if has_note:
+            row.append(str(h.get("note") or "-"))
+        rows.append(row)
+    return _render_table(headers, rows, color=color)
 
 
-def render_human(subcmd: str, data: dict, *, next_hint: str = "", error: str = "") -> str:
-    color = _color_enabled()
+def render_human(subcmd: str, data: dict, *, next_hint: str = "", error: str = "", stream=None) -> str:
+    color = _color_enabled(stream)
     if error:
         msg = f"{_c('error:', '31;1', color=color)} {error}"
         return f"{msg}\nNext: {next_hint}" if next_hint else msg
@@ -289,6 +304,9 @@ def render_human(subcmd: str, data: dict, *, next_hint: str = "", error: str = "
     elif subcmd == "clean":
         st = _badge(data.get("status", "ok"), color=color)
         out = f"{st} runs={data.get('runs_count', 0)} reclaimed={_fmt_bytes(data.get('reclaimed_bytes', 0))}"
+        skipped = data.get("skipped_unmanaged") or []
+        if skipped:
+            out += "\n" + "\n".join(f"  skipped: {item}" for item in skipped)
     elif subcmd == "init":
         pairs = [
             ("status", _badge(data.get("status", "ok"), color=color)),
@@ -303,7 +321,7 @@ def render_human(subcmd: str, data: dict, *, next_hint: str = "", error: str = "
     elif subcmd in ("ssh", "tunnel"):
         out = f"[{data.get('host', '')}] {_badge(data.get('status', 'ok'), color=color)} (exit={data.get('exit_code', 0)})"
     else:
-        pairs = [(str(k), str(v)) for k, v in data.items() if not isinstance(v, (dict, list)) or k in ("files", "remaining_hosts")]
+        pairs = [(str(k), str(v)) for k, v in data.items() if not isinstance(v, (dict, list)) or k in ("files", "remaining_hosts", "targets")]
         out = _render_kv(pairs, color=color) if pairs else _badge(str(data.get("status", "ok")), color=color)
 
     if next_hint and not data.get("streamed"):

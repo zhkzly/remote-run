@@ -135,11 +135,13 @@ def op_init(
     probe: bool = True,
     set_default: bool = False,
     yes: bool = False,
+    json_mode: bool = False,
 ) -> dict:
     """Register or update host in global config and optional .remote-run.local.toml."""
     default_host, hosts = load_hosts_config_optional(config_path)
     interactive = (
-        sys.stdin.isatty()
+        (not json_mode)
+        and sys.stdin.isatty()
         and sys.stdout.isatty()
         and not yes
         and not host_name
@@ -150,6 +152,8 @@ def op_init(
     if repo_dir is not None and is_safe_project_dir(repo_dir):
         with suppress(ValueError):
             repo_ctx = resolve_repo_context(repo_dir)
+    if repo_ctx is None and (venv or workspace):
+        raise ValueError("--venv and --workspace require running inside a Git repository or project directory")
 
     if interactive:
         host_name, chosen_ssh = _interactive_choose_host(hosts)
@@ -295,6 +299,7 @@ def op_host_ls(*, config_path: Path) -> dict:
             "root": h["root"],
             "gpus": h.get("gpus"),
             "ssh_mux": h.get("ssh_mux", DEFAULT_SSH_MUX),
+            "note": h.get("note", ""),
             "default": name == default_host,
         }
         for name, h in hosts.items()

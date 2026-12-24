@@ -25,7 +25,17 @@ from remote_run_local.config import (
     resolve_repo_context,
     select_host_from_catalog,
 )
-from remote_run_local.core import MARKER_VERSION, MAX_LOG_TAIL_BYTES, ROOT_MARKER, TERMINAL, check_env_map, now, rel_path
+from remote_run_local.core import (
+    MARKER_VERSION,
+    MAX_LOG_TAIL_BYTES,
+    ROOT_MARKER,
+    TERMINAL,
+    check_env_map,
+    now,
+    rel_path,
+    remote_path,
+    validate_path_entry,
+)
 from remote_run_local.service.state import (
     _LocalOutputError,
     is_transient_transport_error,
@@ -44,6 +54,8 @@ def _select_host_and_resolved(
     venv: str = "",
     paths: tuple[str, ...] = (),
     env: dict[str, str] | None = None,
+    validate_gpus: bool = False,
+    enforce_gpu_env: bool | None = None,
 ) -> tuple[dict, dict | None]:
     default_host, hosts = load_hosts_config_optional(config_path)
     if not hosts and not cli_host:
@@ -60,6 +72,8 @@ def _select_host_and_resolved(
             inspect_dirty=False,
             inspect_git_refs=False,
             allow_ephemeral=True,
+            validate_gpus=validate_gpus,
+            enforce_gpu_env=enforce_gpu_env,
         )
         return resolved["host"], resolved
     selected, _ = select_host_from_catalog(default_host, hosts, cli_host=cli_host, allow_ephemeral=True)
@@ -120,6 +134,9 @@ def follow_run_stream(
                             over = len(tail_buf) - max_tail_bytes
                             dropped_bytes += over
                             del tail_buf[:over]
+                            while tail_buf and 0x80 <= tail_buf[0] <= 0xBF:
+                                del tail_buf[0]
+                                dropped_bytes += 1
             elif etype == "done":
                 stream_done = True
                 if isinstance(ev.get("next_offset"), int):
@@ -177,6 +194,8 @@ def op_ps(
     all_projects: bool = False,
     limit: int = 20,
 ) -> dict:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+        raise ValueError("--limit must be an integer between 1 and 200")
     host, resolved = _select_host_and_resolved(config_path, repo_dir=repo_dir, cli_host=cli_host)
     project_id = ""
     if not all_projects and resolved is not None and resolved.get("workspace"):
@@ -189,7 +208,7 @@ def op_ps(
     res = transport.ssh_call(
         host,
         "list",
-        {"project_id": project_id, "limit": max(1, min(200, int(limit)))},
+        {"project_id": project_id, "limit": limit},
         timeout=30,
         read_only_transport=True,
     )
@@ -215,46 +234,69 @@ def op_logs(
     tail_bytes: int = 8192,
     stream_raw: bool = False,
 ) -> dict:
-    if tail_bytes < 0 or tail_bytes > MAX_LOG_TAIL_BYTES:
-        raise ValueError(f"--tail-bytes must be between 0 and {MAX_LOG_TAIL_BYTES}")
-    if wait_sec < 0:
-        raise ValueError("--wait-sec must be non-negative")
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes < 1 or tail_bytes > MAX_LOG_TAIL_BYTES:
+        raise ValueError(f"--tail must be between 1 and {MAX_LOG_TAIL_BYTES}")
+    if isinstance(wait_sec, bool) or not math.isfinite(wait_sec) or wait_sec < 0:
+        raise ValueError("--wait-sec must be a finite non-negative number")
+    if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):
+        raise ValueError("--offset must be a non-negative integer")
+    if follow and (wait or wait_sec > 0):
+        raise ValueError("Cannot combine --follow (-f) with --wait/--wait-sec")
     host, _, run_id = resolve_run_target(
         target, config_path=config_path, repo_dir=repo_dir, cli_host=cli_host, all_projects=all_projects,
     )
 
     if follow:
-        if stream_raw and offset is None:
-            snap = transport.ssh_call(
+        try:
+            if stream_raw and offset is None:
+                snap = transport.ssh_call(
+                    host,
+                    "run_status",
+                    {"run_id": run_id, "wait_sec": 0.0, "tail_bytes": tail_bytes},
+                    timeout=30,
+                    read_only_transport=True,
+                )
+                log_info = snap.get("log") or {}
+                if log_info.get("text"):
+                    txt = log_info["text"] + ("\n" if log_info.get("ends_with_newline") else "")
+                    try:
+                        sys.stdout.write(txt)
+                        sys.stdout.flush()
+                    except BrokenPipeError as exc:
+                        raise _LocalOutputError("stdout pipe closed") from exc
+                if snap.get("status") in TERMINAL:
+                    snap["streamed"] = True
+                    return snap
+                start_offset = int(log_info.get("next_offset", 0))
+            else:
+                start_offset = offset if offset is not None else 0
+            return follow_run_stream(
                 host,
-                "run_status",
-                {"run_id": run_id, "wait_sec": 0.0, "tail_bytes": tail_bytes},
-                timeout=30,
-                read_only_transport=True,
+                run_id,
+                offset=start_offset,
+                stream_raw=stream_raw,
+                max_tail_bytes=tail_bytes,
             )
-            log_info = snap.get("log") or {}
-            if log_info.get("text"):
-                try:
-                    sys.stdout.write(log_info["text"])
-                    sys.stdout.flush()
-                except BrokenPipeError as exc:
-                    raise _LocalOutputError("stdout pipe closed") from exc
-            if snap.get("status") in TERMINAL:
-                snap["streamed"] = True
-                return snap
-            start_offset = int(log_info.get("next_offset", 0))
-        else:
-            start_offset = offset if offset is not None else 0
-        return follow_run_stream(
-            host,
-            run_id,
-            offset=start_offset,
-            stream_raw=stream_raw,
-            max_tail_bytes=tail_bytes,
-        )
+        except KeyboardInterrupt:
+            return {
+                "status": "detached",
+                "run_id": run_id,
+                "host": host["name"],
+                "detached_by_interrupt": True,
+                "streamed": stream_raw,
+            }
 
     if wait and wait_sec == 0.0:
-        return follow_run_stream(host, run_id, offset=offset or 0, stream_raw=False, max_tail_bytes=tail_bytes)
+        try:
+            return follow_run_stream(host, run_id, offset=offset or 0, stream_raw=False, max_tail_bytes=tail_bytes)
+        except KeyboardInterrupt:
+            return {
+                "status": "detached",
+                "run_id": run_id,
+                "host": host["name"],
+                "detached_by_interrupt": True,
+                "streamed": False,
+            }
 
     return transport.ssh_call(
         host,
@@ -332,10 +374,15 @@ def op_pull(
     if run_target is not None:
         if targets:
             raise ValueError("Do not pass positional paths together with --run")
+        if workspace:
+            raise ValueError("--workspace cannot be combined with --run pull")
         host, _, run_id = resolve_run_target(
             run_target, config_path=config_path, repo_dir=repo_dir, cli_host=cli_host, all_projects=all_projects,
         )
         base_dir = repo_dir if (repo_dir is not None and is_safe_project_dir(repo_dir)) else Path.cwd()
+        if repo_dir is not None and is_safe_project_dir(repo_dir):
+            with suppress(ValueError):
+                base_dir = resolve_repo_context(repo_dir)["repo_root"]
         dest_path = Path(dest) if dest else (base_dir / ".remote-run-pulls" / run_id)
         return transfer.pull_files(
             host,
@@ -349,6 +396,13 @@ def op_pull(
 
     if not targets:
         raise ValueError("Specify path(s) to pull (e.g. `remote-run pull outputs/ckpt.pt`), or pass `--run [TARGET]`")
+    if exclude:
+        raise ValueError("--exclude is only supported with --run")
+    shared_flags = [t.startswith("shared:") for t in targets]
+    if any(shared_flags) and not all(shared_flags):
+        raise ValueError("Cannot mix `shared:<path>` and workspace paths in a single pull command")
+    if all(shared_flags) and workspace:
+        raise ValueError("--workspace cannot be combined with shared: pull")
     host, resolved = _select_host_and_resolved(
         config_path, repo_dir=repo_dir, cli_host=cli_host, workspace=workspace,
     )
@@ -356,12 +410,9 @@ def op_pull(
     if ws is None:
         raise ValueError("Workspace/shared pull requires being inside a project repository")
 
-    shared_flags = [t.startswith("shared:") for t in targets]
-    if any(shared_flags) and not all(shared_flags):
-        raise ValueError("Cannot mix `shared:<path>` and workspace paths in a single pull command")
     if all(shared_flags):
         clean_paths = [rel_path(t[len("shared:"):], "shared pull path") for t in targets]
-        dest_path = Path(dest) if dest else (Path(repo_dir or Path.cwd()) / "shared-pull")
+        dest_path = Path(dest) if dest else (Path(resolved["repo_ctx"]["repo_root"]) / "shared-pull")
         return transfer.pull_files(
             host,
             dest_path,
@@ -484,40 +535,55 @@ def op_ssh(
     workspace: str = "",
     remote_dir: str = "",
     venv: str = "",
+    paths: tuple[str, ...] = (),
     env: dict[str, str] | None = None,
     no_cd: bool = False,
     timeout_sec: float = 60.0,
     capture_bounded: bool = False,
+    json_mode: bool = False,
 ) -> dict:
     """Open interactive workspace PTY SSH or run passthrough command with venv/env."""
     if isinstance(timeout_sec, bool) or not math.isfinite(timeout_sec) or timeout_sec < 0.0:
         raise ValueError("--timeout must be a finite non-negative number of seconds (0 for unlimited)")
+    if no_cd and remote_dir:
+        raise ValueError("Cannot combine --no-cd and --remote-dir")
+    if remote_dir:
+        remote_dir = remote_path(remote_dir, "--remote-dir")
+    interactive = not bool(cmd)
+    if len(cmd) == 1 and not cmd[0].strip():
+        raise ValueError("Remote ssh command cannot be empty")
+    if interactive and json_mode:
+        raise ValueError("Interactive `remote-run ssh` cannot be combined with JSON output mode; pass `-- <command>`")
+    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Interactive `remote-run ssh` requires a TTY; pass `-- <command>` to execute non-interactively")
+
     host, resolved = _select_host_and_resolved(
         config_path,
         repo_dir=repo_dir,
         cli_host=target_host,
         workspace=workspace,
         venv=venv,
+        paths=paths,
         env=env,
+        validate_gpus=False,
+        enforce_gpu_env=False,
     )
     ws = resolved.get("workspace") if resolved else None
     valid_cli_env = check_env_map(
-        env or {}, "invocation.env", reject_reserved=True, gpu_managed=(host.get("gpus") != []),
+        env or {}, "invocation.env", reject_reserved=True, gpu_managed=False,
     )
     all_env: dict[str, str] = {}
     if resolved is not None:
         all_env.update(resolved.get("config_env") or {})
         all_env.update(valid_cli_env)
-    elif valid_cli_env:
+    else:
+        all_env.update(check_env_map(host.get("env") or {}, f"hosts.{host['name']}.env", reject_reserved=True, gpu_managed=False))
         all_env.update(valid_cli_env)
 
-    eff_venv = (resolved.get("venv") if resolved else "") or venv
+    eff_venv = (resolved.get("venv") if resolved else "") or (
+        validate_path_entry(venv, "invocation.venv", allow_relative=False) if venv else ""
+    )
     cd_target = "" if no_cd else (remote_dir or (ws["workdir"] if ws else ""))
-    interactive = not bool(cmd)
-    if len(cmd) == 1 and not cmd[0].strip():
-        raise ValueError("Remote ssh command cannot be empty")
-    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ValueError("Interactive `remote-run ssh` requires a TTY; pass `-- <command>` to execute non-interactively")
 
     env_file_remote = ""
     try:
@@ -529,7 +595,7 @@ def op_ssh(
         if cd_target:
             cd_expr = _shell_path_expr(cd_target)
             if remote_dir:
-                setup_parts.append(f"cd {cd_expr}")
+                setup_parts.append(f"cd {cd_expr} || exit 1")
             else:
                 setup_parts.append(
                     f"if [ -d {cd_expr} ]; then cd {cd_expr}; "
@@ -538,7 +604,10 @@ def op_ssh(
         raw_paths = (
             [str(item.get("entry") or "") for item in (resolved.get("path_layers") or ())]
             if resolved is not None
-            else [str(p) for p in (host.get("path") or ())]
+            else (
+                [validate_path_entry(p, "invocation.path", allow_relative=False) for p in paths]
+                + [str(p) for p in (host.get("path") or ())]
+            )
         )
         ordered_paths: list[str] = []
         seen_paths: set[str] = set()
@@ -557,10 +626,17 @@ def op_ssh(
             p_expr = _shell_path_expr(target_path)
             setup_parts.append(f'if [ -d {p_expr} ]; then export PATH={p_expr}:"$PATH"; fi')
         if eff_venv:
-            v_expr = _shell_path_expr(eff_venv)
-            setup_parts.append(
-                f"if [ -d {v_expr}/bin ]; then export VIRTUAL_ENV={v_expr}; export PATH={v_expr}/bin:\"$PATH\"; fi"
-            )
+            if eff_venv.startswith(("/", "~")):
+                venv_target = eff_venv
+            elif ws_workdir:
+                venv_target = ws_workdir if eff_venv == "." else f"{ws_workdir.rstrip('/')}/{eff_venv}"
+            else:
+                venv_target = ""
+            if venv_target:
+                v_expr = _shell_path_expr(venv_target)
+                setup_parts.append(
+                    f"if [ -d {v_expr}/bin ]; then export VIRTUAL_ENV={v_expr}; export PATH={v_expr}/bin:\"$PATH\"; fi"
+                )
 
         prefix_cmd = "; ".join(setup_parts)
         if interactive:
@@ -602,8 +678,12 @@ def op_ssh(
         if capture_bounded:
             out["stdout"] = res.get("stdout_text", "")
             out["stderr"] = res.get("stderr_text", "")
-            if res.get("stdout_overflow"):
+            if res.get("stdout_overflow") or res.get("stdout_truncated") or res.get("stderr_truncated"):
                 out["truncated"] = True
+            if res.get("auth_hint"):
+                out["auth_hint"] = res["auth_hint"]
+                if out["status"] == "failed":
+                    out["error"] = res["auth_hint"]
         return out
     finally:
         if env_file_remote:
@@ -641,6 +721,8 @@ def op_tunnel(
     repo_dir: Path | None = None,
 ) -> dict:
     """Open loopback-only (127.0.0.1) SSH port forwards in the foreground."""
+    if not specs:
+        raise ValueError("Specify at least one port (e.g. `remote-run tunnel 6006`)")
     forwards = _parse_tunnel_specs(specs)
     host, _ = _select_host_and_resolved(config_path, repo_dir=repo_dir, cli_host=target_host)
     transport.verify_tunnel_ssh_config_safe(host)

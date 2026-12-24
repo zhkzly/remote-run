@@ -38,7 +38,7 @@ _FORBIDDEN_WORKDIR_ROOTS = (
 )
 _ROOT_CONTROL_NAMES = (
     "runs", "locks", "pull-stages", "retired-runs", "workspace-locks",
-    "submit.lock", ".remote-run-root.json",
+    "submit.lock", "tmp", ".remote-run-root.json",
 )
 
 
@@ -582,7 +582,7 @@ def push_prepare(root: Path, payload: dict, trusted_path: str) -> dict:
             "managed": True,
             "workspace_id": ws_info.get("workspace_id", ""),
         })
-        if any(dest_rel == s or dest_rel.startswith(s + "/") for s in shared_dirs):
+        if any(dest_rel == s or dest_rel.startswith(s + "/") or s.startswith(dest_rel + "/") for s in shared_dirs):
             raise ValueError(
                 f"Destination {dest_rel!r} falls inside shared directory; omit --to-workspace to push into shared/"
             )
@@ -606,7 +606,7 @@ def push_prepare(root: Path, payload: dict, trusted_path: str) -> dict:
 
     existing_count = 0
     if base_dir.exists():
-        check_directory_chain(base_dir, "Push target root", trusted=True)
+        check_directory_chain(base_dir, "Push target root", trusted=not dry_run)
         for rel in create_parents:
             cur = base_dir
             for part in PurePosixPath(rel).parts:

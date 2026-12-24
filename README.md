@@ -27,7 +27,7 @@ GPU  Model                      VRAM Free      Util  Lock  Runs
 $ remote-run run --gpu auto --label sft-v2 -- python train.py --epochs 3
 [r-20261220-101500-a1b2c3] completed  host=gpu1  gpus=0  exit=0  elapsed=12m08s
 
-$ remote-run pull outputs/best.pt        # atomic pull back into your local repo
+$ remote-run pull outputs/best.pt        # atomic pull back into your local repo (no 10 MiB cap)
 $ remote-run ssh                         # drop into synced workspace with venv active
 $ remote-run tunnel 6006                 # 127.0.0.1-only loopback forward (TensorBoard / Jupyter)
 ```
@@ -40,7 +40,7 @@ $ remote-run tunnel 6006                 # 127.0.0.1-only loopback forward (Tens
 | **Multi-worktree experiments** | Manual remote paths; parallel branches stomp each other | Automatic per-worktree remote isolation with shared config inheritance |
 | **GPU contention** | Guess from `nvidia-smi` and hit OOM mid-run | Atomic `flock` GPU locking + `--gpu auto[:N]` (ordered by free VRAM) + busy fail-fast / `--queue` |
 | **Disconnects & cleanup** | Dropped SSH kills runs; leaked child processes hold VRAM | Detached `tmux` sessions; `cancel` drains the full PGID tree before releasing GPU locks |
-| **Venvs & secret injection** | Fragile inline shell strings; secrets exposed in `ps` / argv | Auto-activated `venv` + `-e VAR` staged via stdin into an ephemeral `0600` file |
+| **Venvs & secret injection** | Fragile inline shell strings; secrets exposed in `ps` / argv | Auto-activated `venv`; `-e VAR` sent over stdin (never in argv/`ps`) — unlinked `0600` file for `ssh`, mode-`0600` `request.json` for `run` |
 | **Human & AI agent UX** | Unstructured stdout mixed with banners/warnings | Colored TTY tables (`NO_COLOR`-aware) + auto-JSON `{"ok","status","data","next","error"}` on non-TTY |
 
 ## How It Works
@@ -72,7 +72,7 @@ ln -sf "$PWD/remote-run/bin/remote-run" ~/.local/bin/remote-run
 remote-run skill install
 ```
 
-Installs a single **2.1 KB** [SKILL.md](skills/remote-run/SKILL.md) with zero context bloat. Non-TTY invocations automatically return strict JSON envelopes with deterministic `0/1/2` exit codes.
+Installs a single **2.4 KB** [SKILL.md](skills/remote-run/SKILL.md) with zero context bloat. Non-TTY invocations automatically return strict JSON envelopes with deterministic `0/1/2` exit codes.
 
 ## Quick Start
 
@@ -111,7 +111,7 @@ gpus = [0, 1]                        # optional; omit to auto-discover, [] for C
 path = ["~/.local/bin"]
 ```
 
-**Developer-local repo override** (`<repo>/.remote-run.local.toml`, auto-ignored via `.git/info/exclude`, inherited by linked worktrees):
+**Developer-local repo override** (`<repo>/.remote-run.local.toml`, added to `.git/info/exclude` by `remote-run init`, inherited by linked worktrees):
 
 ```toml
 host = "gpu1"
@@ -126,7 +126,7 @@ Team-shared sync rules and non-secret env vars live separately in committable `<
 ## Security by Design
 
 - **Zero persistent remote agent**: RPCs execute an ephemeral bundle via `python3 -I -B`; no remote daemon, pip install, or user site-packages code is loaded.
-- **Secret isolation**: `.env`, `.env.local`, `.env.*` (except `.env.example`/`.env.sample`/`.env.template`), `.ssh/`, `.gnupg/`, `.aws/`, and `.remote-run.local.toml` are excluded from sync and blocked from `push`/`pull`. Pass `-e VARNAME` (without `=VALUE`) to stage local env secrets over stdin into an ephemeral `0600` file.
+- **Secret isolation**: `.env`, `.env.local`, `.env.*` (except `.env.example`/`.env.sample`/`.env.template`), `.ssh/`, `.gnupg/`, `.aws/`, `.kube/`, `.docker/`, `.netrc`, `.pypirc`, `.npmrc`, `.pki/`, and `.remote-run.local.toml` are excluded from sync and blocked from `push`/`pull`. Pass `-e VARNAME` (without `=VALUE`) to forward local env vars over SSH stdin without entering argv/`ps` (`ssh` stages them in an immediately unlinked `0600` file; `run` stores them in mode-`0600` `<root>/runs/<run_id>/request.json` until `clean --apply`).
 - **Symlink & traversal defense**: Repo-fingerprint ownership markers, `O_NOFOLLOW` FD checks, and world-writable log rejection protect sync, `pull`, and log streaming.
 - **Loopback-only tunnels & hardened SSH**: Non-interactive RPCs enforce `BatchMode=yes`, `ForwardAgent=no`, `ClearAllForwardings=yes`, and `StrictHostKeyChecking=yes`; `tunnel` verifies via `ssh -G` that no extra forwards sneak in from `~/.ssh/config` and binds strictly to `127.0.0.1`.
 
@@ -140,7 +140,7 @@ Team-shared sync rules and non-secret env vars live separately in committable `<
 - [CLI Usage, Workflows & Config Reference](docs/usage.md)
 - [Architecture & Security Guarantees](docs/architecture.md)
 - [v2 -> v3 Migration Guide](docs/v3-migration.md)
-- [Agent Skill (`SKILL.md`, 2.1 KB)](skills/remote-run/SKILL.md)
+- [Agent Skill (`SKILL.md`, 2.4 KB)](skills/remote-run/SKILL.md)
 - [Config Examples](examples/remote-run.global.example.toml)
 
 ## License

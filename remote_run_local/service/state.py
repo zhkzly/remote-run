@@ -11,6 +11,7 @@ from remote_run_local.config import (
     default_hosts_config_path,
     derive_project_id,
     ephemeral_host_entry,
+    is_safe_project_dir,
     load_hosts_config,
     load_hosts_config_optional,
     resolve_effective_config,
@@ -83,15 +84,15 @@ def read_run_index() -> list[dict]:
 
 
 def _safe_repo_project_id(repo_dir: Path | None) -> str:
-    if repo_dir is None:
+    if repo_dir is None or not is_safe_project_dir(repo_dir):
         return ""
     try:
         repo_ctx = resolve_repo_context(repo_dir)
+        layers = [("project", cfg) for cfg in resolve_project_files(repo_ctx) if cfg]
+        pid, _ = derive_project_id(repo_ctx, layers)
+        return pid
     except ValueError:
         return ""
-    layers = [("project", cfg) for cfg in resolve_project_files(repo_ctx) if cfg]
-    pid, _ = derive_project_id(repo_ctx, layers)
-    return pid
 
 
 def resolve_run_target(
@@ -143,13 +144,17 @@ def resolve_run_target(
 
     if matched is not None:
         exact_rid = identifier(matched["run_id"], "run_id")
-        eff_host_name = cli_host or matched.get("ephemeral_ssh") or matched.get("host") or ""
+        matched_eph = matched.get("ephemeral_ssh") or ""
+        if cli_host and matched_eph and cli_host == matched.get("host"):
+            eff_host_name = matched_eph
+        else:
+            eff_host_name = cli_host or matched_eph or matched.get("host") or ""
         if eff_host_name and eff_host_name in hosts:
             if repo_dir is not None and proj_id:
                 with suppress(ValueError):
                     res = resolve_effective_config(
                         config_path, repo_dir=repo_dir, cli_host=eff_host_name,
-                        inspect_git_refs=False, allow_ephemeral=True,
+                        inspect_git_refs=False, allow_ephemeral=True, validate_gpus=False,
                     )
                     return res["host"], res, exact_rid
             return hosts[eff_host_name], None, exact_rid
@@ -168,7 +173,7 @@ def resolve_run_target(
     if repo_dir is not None and proj_id and (hosts or cli_host):
         res = resolve_effective_config(
             config_path, repo_dir=repo_dir, cli_host=cli_host,
-            inspect_git_refs=False, allow_ephemeral=True,
+            inspect_git_refs=False, allow_ephemeral=True, validate_gpus=False,
         )
         return res["host"], res, exact_rid
     if not hosts and not cli_host:

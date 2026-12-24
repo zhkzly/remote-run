@@ -39,9 +39,26 @@ def _setup_env(base: Path) -> tuple[Path, Path, str]:
 
 class WorkerTests(unittest.TestCase):
     def test_worker_bundle_ast_py38_and_stdin_boot(self) -> None:
+        import base64
+        import zlib
         src = transport.worker_source()
         self.assertLessEqual(len(src), 55000)
-        ast.parse(src, feature_version=(3, 8))
+        tree = ast.parse(src, feature_version=(3, 8))
+        # Verify EVERY bundled inner module parses cleanly under Python 3.8
+        b85_lit = next(
+            node.args[0].value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "b85decode"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        )
+        mods = json.loads(zlib.decompress(base64.b85decode(b85_lit)).decode("utf-8"))
+        self.assertGreaterEqual(len(mods), 9)
+        for mod_name, mod_code in mods.items():
+            ast.parse(mod_code, filename=mod_name, feature_version=(3, 8))
         boot = (
             "import json,sys;"
             "p=json.loads(sys.stdin.buffer.readline().decode('utf-8'));"
@@ -260,6 +277,39 @@ class WorkerTests(unittest.TestCase):
         with mock.patch("subprocess.run", return_value=fake_g):
             with self.assertRaisesRegex(ValueError, "forwarding directive"):
                 transport.verify_tunnel_ssh_config_safe(h)
+        # verify_tunnel_ssh_config_safe fails closed on nonzero exit or OSError
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ssh", "-G", "box"], 255, "", "err")):
+            with self.assertRaisesRegex(ValueError, "ssh -G"):
+                transport.verify_tunnel_ssh_config_safe(h)
+        with mock.patch("subprocess.run", side_effect=OSError("no ssh")):
+            with self.assertRaisesRegex(ValueError, "ssh -G"):
+                transport.verify_tunnel_ssh_config_safe(h)
+
+        # Consistency checks: lock order, dangling PATH symlink, unified secrets, adhoc_existing_dir error capture
+        self.assertEqual(
+            rw._next_unheld_lock_key({"gpu_lock_keys": ["gpu-z", "gpu-a"]}),
+            "gpu-a",
+        )
+        for secret_rel in (".kube/config", ".docker/config.json", ".netrc", ".pypirc", ".npmrc", ".pki/nssdb"):
+            self.assertTrue(core.is_hard_excluded(secret_rel), secret_rel)
+        with tempfile.TemporaryDirectory() as td3:
+            b3 = Path(td3)
+            dangle = b3 / "dangling_bin"
+            dangle.symlink_to(b3 / "nowhere")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                rw.resolve_path_layers([{"entry": str(dangle), "source": "host"}], "/usr/bin", strict=True)
+            root3, _, trusted3 = _setup_env(b3)
+            job3 = root3 / "runs" / "r-bad-wdir"
+            (job3 / "artifacts").mkdir(parents=True)
+            rw.write_json(job3 / "request.json", {
+                "host": "box", "workdir": str(root3 / "tmp"), "argv": ["true"], "trusted_path": trusted3,
+            })
+            rw.write_json(job3 / "state.json", {"run_id": job3.name, "status": "queued", "submitted_at": rw.now()})
+            rc3 = rw.run_job_worker(root3, job3)
+            self.assertEqual(rc3, 1)
+            st3 = rw.read_json(job3 / "state.json")
+            self.assertEqual(st3["status"], "failed")
+            self.assertTrue(st3.get("error"))
 
 
 if __name__ == "__main__":

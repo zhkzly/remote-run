@@ -45,7 +45,6 @@ SSH_COMMON_OPTS = [
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=2",
 ]
-SSH_BASE = ["ssh", "-T", "-o", "BatchMode=yes", *SSH_COMMON_OPTS]
 
 
 def local_cache_dir(name: str) -> Path:
@@ -154,10 +153,14 @@ def verify_tunnel_ssh_config_safe(host: dict) -> None:
     argv.append(host["ssh"])
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"Refusing tunnel: could not verify ~/.ssh/config forwarding directives via `ssh -G` for {host['ssh']!r}: {exc}"
+        ) from exc
     if proc.returncode != 0 or not isinstance(proc.stdout, str):
-        return
+        raise ValueError(
+            f"Refusing tunnel: `ssh -G` failed (exit {proc.returncode}) while verifying forwarding directives for {host['ssh']!r}"
+        )
     for line in proc.stdout.splitlines():
         low = line.strip().lower()
         if low.startswith(("localforward ", "remoteforward ", "dynamicforward ")):
@@ -740,10 +743,6 @@ elif __name__ == "__main__":
 
 def worker_source() -> str:
     return _worker_bundle_pair()[0]
-
-
-def worker_digest() -> str:
-    return _worker_bundle_pair()[1]
 
 
 def control_command(

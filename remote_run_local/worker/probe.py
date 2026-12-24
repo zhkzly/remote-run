@@ -89,15 +89,16 @@ def resolve_path_layers(
                 entry_row["source"] = source
             entries.append(entry_row)
             continue
-        status = "missing"
-        if resolved.exists():
-            try:
-                check_directory_chain(resolved, f"PATH entry {raw!r}", trusted=strict)
+        try:
+            check_directory_chain(resolved, f"PATH entry {raw!r}", trusted=strict)
+            if resolved.exists():
                 status = "ok" if resolved.is_dir() else "not_dir"
-            except ValueError as exc:
-                if strict:
-                    raise
-                status = f"unsafe:{exc}"
+            else:
+                status = "missing"
+        except ValueError as exc:
+            if strict:
+                raise
+            status = f"unsafe:{exc}"
         entry_row = {"raw": raw, "resolved": str(resolved), "status": status}
         if source:
             entry_row["source"] = source
@@ -264,7 +265,15 @@ def _inspect_venv_readonly(venv_raw: str, wdir_str: str) -> dict | None:
         return {"configured": venv_raw, "resolved": str(venv_p), "exists": False, "has_python": False, "status": status}
     if venv_p.is_symlink() or not venv_p.is_dir():
         return {"configured": venv_raw, "resolved": str(venv_p), "exists": False, "has_python": False, "status": "not_dir"}
-    has_py = any((venv_p / "bin" / name).is_file() for name in ("python3", "python"))
+    try:
+        check_directory_chain(venv_p, "Remote virtualenv", trusted=True)
+        bin_dir = venv_p / "bin"
+        if bin_dir.is_symlink() or not bin_dir.is_dir():
+            return {"configured": venv_raw, "resolved": str(venv_p), "exists": True, "has_python": False, "status": "missing_bin"}
+        check_directory_chain(bin_dir, "Remote virtualenv bin", trusted=True)
+    except ValueError as exc:
+        return {"configured": venv_raw, "resolved": str(venv_p), "exists": True, "has_python": False, "status": "unsafe", "error": str(exc)}
+    has_py = any((bin_dir / name).is_file() for name in ("python3", "python"))
     return {
         "configured": venv_raw,
         "resolved": str(venv_p),
@@ -298,7 +307,7 @@ def handle_host_status(
         for name in ("python3", "tmux", "bash", "flock", "rsync")
     }
     missing_tools = [name for name, info in tools.items() if not info["found"]]
-    rsync_info = remote_rsync_info(trusted_path) if tools["rsync"]["found"] else {"version": "", "secluded": False}
+    rsync_info = remote_rsync_info(trusted_path) if tools["rsync"]["found"] else {"path": None, "secluded": False}
 
     locks_dir = root / "locks" if root_state == "ready" and root.is_dir() else None
     live = _scan_live_runs(root, locks_dir=locks_dir, trusted_path=trusted_path, limit=20)
@@ -341,6 +350,7 @@ def handle_host_status(
     degraded = bool(
         missing_tools
         or root_state == "error"
+        or ws_state in ("error", "mismatch")
         or (gpu_error and (allowed_set is None or bool(allowed_set)))
     )
 

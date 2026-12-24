@@ -2,7 +2,7 @@
 
 **Plan Epoch**: `v3`
 **Constraint Anchor**: `CONSTRAINTS.md`
-**Active**: *(v3.0.0 complete on main)*
+**Active**: *(v3.0.2 released on main; consistency hardening in progress)*
 **Active Detour**: *(none)*
 
 ### Roadmap (v3 Clean-Break Complete Refactor)
@@ -10,7 +10,7 @@
 - `[x]` **v3-P1 — Core Primitives & Config 1A**: Slim `core.py` (~550–600L, Py3.8+) and rewrite `config.py` (~400–450L) to 2-file Model 1A (`~/.config/remote-run.toml` + `.remote-run[.local].toml`), single `CLI > Project > Host` precedence, human-readable project/workspace slugs, `--gpu auto[:N]`, zero SHA bindings/`host_endpoint`.
 - `[x]` **v3-P2 — Delete `shell/`, Slim `transport.py`, `worker/` & `transfer.py`**: Remove 2,638L `shell/` package & `test_shell.py`, unify `transport.py` onto one subprocess engine with thin `ssh` passthrough & remove dual worker caches, upgrade `worker/` (`handle_status`, atomic `--gpu auto`, runtime `venv` expansion, unified `_iter_runs`, 3-mode `pull_stage`), upgrade `transfer.py` (workspace-native pull, live rsync progress, zero 10 MiB silent cap).
 - `[x]` **v3-P3 — Thin Services, Unified CLI & Clean Renderer**: Replace `service/` bloat (`doctor.py` -> `status_ops.py`, `host_ops.py` -> `init_ops.py`), interactive/scripted `remote-run init`, unified `status`, `config`, clean `render.py`, pre-`argparse` `"--"` splitter & uniform JSON envelope `{"ok","status","data","next","error"}` in `remote_run.py`.
-- `[x]` **v3-P4 — Single-File `<= 2 KB` Skill, Concise Docs & Examples**: Collapse `skills/remote-run/` to single `SKILL.md <= 2.5 KB` (delete `references/`), rewrite `README.md`, `README.zh-CN.md`, `docs/usage.md`, `docs/architecture.md`, `docs/v3-migration.md`, and `examples/`.
+- `[x]` **v3-P4 — Single-File `<= 2.5 KB` Skill, Concise Docs & Examples**: Collapse `skills/remote-run/` to single `SKILL.md <= 2.5 KB` (delete `references/`), rewrite `README.md`, `README.zh-CN.md`, `docs/usage.md`, `docs/architecture.md`, `docs/v3-migration.md`, and `examples/`.
 - `[x]` **v3-P5 — Focused Tests, 3-Python + Live Verification & DeepSeek `max` Audit**: Slim focused test suite, run 3.14 / 3.14`-O` / 3.12 / 3.10 bundle / 3.8 AST / PII / `claude plugin validate` / live `desktop` smoke, run DeepSeek `max` audit, fix findings, and commit v3 locally.
 
 ### Completed (Folded — 1 Line per Era / Stage)

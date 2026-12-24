@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 
 from remote_run_local.config import (
@@ -88,7 +89,8 @@ def _project_pinned_host(
             repo_dir=repo_dir,
             inspect_dirty=False,
             inspect_git_refs=False,
-            allow_ephemeral=False,
+            allow_ephemeral=True,
+            validate_gpus=False,
         )
     except ValueError as exc:
         return None, None, str(exc)
@@ -111,7 +113,7 @@ def op_status(
             try:
                 res = resolve_effective_config(
                     config_path, repo_dir=repo_dir, cli_host=cli_host,
-                    inspect_dirty=False, inspect_git_refs=False, allow_ephemeral=True,
+                    inspect_dirty=False, inspect_git_refs=False, allow_ephemeral=True, validate_gpus=False,
                 )
             except ValueError as exc:
                 config_error = str(exc)
@@ -122,6 +124,8 @@ def op_status(
                     path_layers=res["path_layers"],
                     venv=res["venv"],
                 )
+                if row.get("host") == default_host:
+                    row["is_default"] = True
                 return {
                     "status": row["status"],
                     "default_host": default_host or "",
@@ -129,6 +133,8 @@ def op_status(
                 }
         selected, _ = select_host_from_catalog(default_host, hosts, cli_host=cli_host, allow_ephemeral=True)
         row = _probe_host_rpc(selected, path_layers=selected.get("path", ()))
+        if row.get("host") == default_host:
+            row["is_default"] = True
         out = {
             "status": "degraded" if (config_error and row["status"] == "ready") else row["status"],
             "default_host": default_host or "",
@@ -139,13 +145,19 @@ def op_status(
         return out
 
     if not hosts:
-        config_error = ""
-        if repo_dir is not None and is_safe_project_dir(repo_dir):
-            try:
-                repo_ctx = resolve_repo_context(repo_dir)
-                resolve_project_files(repo_ctx)
-            except ValueError as exc:
-                config_error = str(exc)
+        origin, proj_resolved, config_error = _project_pinned_host(config_path, repo_dir, default_host, hosts)
+        if proj_resolved is not None:
+            row = _probe_host_rpc(
+                proj_resolved["host"],
+                workspace=proj_resolved["workspace"],
+                path_layers=proj_resolved["path_layers"],
+                venv=proj_resolved["venv"],
+            )
+            return {
+                "status": row["status"],
+                "default_host": default_host or "",
+                "hosts": [row],
+            }
         out = {
             "status": "degraded" if config_error else "ok",
             "default_host": "",
@@ -156,13 +168,15 @@ def op_status(
         return out
 
     origin, proj_resolved, config_error = _project_pinned_host(config_path, repo_dir, default_host, hosts)
-    if not all_hosts and proj_resolved is not None and (origin in ("project_local", "project_toml") or len(hosts) == 1):
+    if not all_hosts and proj_resolved is not None and (origin in ("project_local", "project_local_ssh") or len(hosts) == 1):
         row = _probe_host_rpc(
             proj_resolved["host"],
             workspace=proj_resolved["workspace"],
             path_layers=proj_resolved["path_layers"],
             venv=proj_resolved["venv"],
         )
+        if proj_resolved["host"]["name"] == default_host:
+            row["is_default"] = True
         return {
             "status": row["status"],
             "default_host": default_host or "",
