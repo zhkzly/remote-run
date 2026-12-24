@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tests._helpers import CLI_PY, ROOT, init_git_repo, install_fake_ssh_tmux, make_e2e_env
+from tests._helpers import CLI_PY, ROOT, init_git_repo, install_fake_ssh_tmux, make_e2e_env, make_exec
 
 
 def _run_cli(args: list[str], *, cwd: Path, env: dict[str, str], check_json: bool = True):
@@ -139,6 +139,13 @@ class CliE2ETests(unittest.TestCase):
             ], cwd=repo, env=env)
             self.assertEqual(p_busy.returncode, 1)
             self.assertEqual(d_busy["status"], "busy")
+            p_busy_raw, _ = _run_cli([
+                "run", "-f", "--gpu", "1", "--no-sync", "--", "echo", "wont_run",
+            ], cwd=repo, env=env, check_json=False)
+            self.assertEqual(p_busy_raw.returncode, 1)
+            self.assertEqual(p_busy_raw.stdout, "")
+            self.assertIn("busy", p_busy_raw.stderr)
+            self.assertIn("--queue", p_busy_raw.stderr)
 
             p_q, d_q = _run_cli([
                 "run", "-d", "--gpu", "1", "--queue", "--no-sync", "--", "echo", "queued_ok",
@@ -270,6 +277,13 @@ class CliE2ETests(unittest.TestCase):
             self.assertEqual(d_st_bad["status"], "degraded")
             self.assertIn("schema_version", d_st_bad["data"]["config_error"])
             self.assertEqual(d_st_bad["data"]["hosts"][0]["status"], "ready")
+            self.assertIn("config_error", d_st_bad["next"])
+            self.assertNotIn("missing tools", d_st_bad["next"])
+
+            p_st_bad_dead, d_st_bad_dead = _run_cli(["status"], cwd=bad_proj, env=env_dead)
+            self.assertEqual(p_st_bad_dead.returncode, 1)
+            self.assertIn("config_error", d_st_bad_dead["next"])
+            self.assertIn("unreachable", d_st_bad_dead["next"])
 
             env_tty = {**env, "REMOTE_RUN_FORMAT": "human"}
             p_st_hum, _ = _run_cli(["status"], cwd=bad_proj, env=env_tty, check_json=False)
@@ -280,6 +294,79 @@ class CliE2ETests(unittest.TestCase):
             p_bad, d_bad = _run_cli(["run", "--bogus-flag"], cwd=repo, env=env)
             self.assertEqual(p_bad.returncode, 2)
             self.assertFalse(d_bad["ok"])
+
+    def test_ssh_path_precedence_and_timeout_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base, repo, env, cfg_file, remote_home = self._setup(td)
+            p_init, _ = _run_cli(
+                ["init", "--host", "gpu1", "--root", str(remote_home / "rr3"), "--no-probe", "-y"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_init.returncode, 0, p_init.stderr)
+
+            cfg_txt = re.sub(
+                r"(?m)^(\[hosts\.gpu1\]\n)",
+                r'\1path = ["~/custom_bin"]\n',
+                cfg_file.read_text(encoding="utf-8"),
+                count=1,
+            )
+            cfg_file.write_text(cfg_txt, encoding="utf-8")
+            make_exec(remote_home / "custom_bin" / "fake_uv", "#!/bin/sh\necho HOST_UV\n")
+
+            # Host path works in repo (multi-arg exec and single-arg shell snippet) and outside repo
+            p_exec, _ = _run_cli(["ssh", "gpu1", "--", "fake_uv"], cwd=repo, env=env, check_json=False)
+            self.assertEqual(p_exec.returncode, 0, p_exec.stderr)
+            self.assertEqual(p_exec.stdout.strip(), "HOST_UV")
+
+            p_snip, _ = _run_cli(
+                ["ssh", "gpu1", "--", "command -v fake_uv >/dev/null && fake_uv"],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_snip.returncode, 0, p_snip.stderr)
+            self.assertEqual(p_snip.stdout.strip(), "HOST_UV")
+
+            plain_dir = base / "plain_dir"
+            plain_dir.mkdir()
+            p_plain, _ = _run_cli(["ssh", "gpu1", "--", "fake_uv"], cwd=plain_dir, env=env, check_json=False)
+            self.assertEqual(p_plain.returncode, 0, p_plain.stderr)
+            self.assertEqual(p_plain.stdout.strip(), "HOST_UV")
+
+            # Project relative path overrides host path; venv/bin overrides both
+            (repo / ".remote-run.toml").write_text(
+                'project = "myproj"\npath = ["proj_bin"]\n', encoding="utf-8",
+            )
+            make_exec(repo / "proj_bin" / "fake_uv", "#!/bin/sh\necho PROJ_UV\n")
+            p_sync, _ = _run_cli(["sync"], cwd=repo, env=env)
+            self.assertEqual(p_sync.returncode, 0, p_sync.stderr)
+            p_proj, _ = _run_cli(["ssh", "gpu1", "--", "fake_uv"], cwd=repo, env=env, check_json=False)
+            self.assertEqual(p_proj.returncode, 0, p_proj.stderr)
+            self.assertEqual(p_proj.stdout.strip(), "PROJ_UV")
+
+            make_exec(remote_home / "my_venv" / "bin" / "fake_uv", "#!/bin/sh\necho VENV_UV\n")
+            p_venv, _ = _run_cli(
+                ["ssh", "gpu1", "--venv", "~/my_venv", "--", "fake_uv"],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_venv.returncode, 0, p_venv.stderr)
+            self.assertEqual(p_venv.stdout.strip(), "VENV_UV")
+
+            # Raw-stream ssh timeout surfaces actionable hint to stderr while keeping stdout empty
+            p_to_raw, _ = _run_cli(
+                ["ssh", "gpu1", "--timeout", "0.3", "--", "sleep 5"],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_to_raw.returncode, 1)
+            self.assertEqual(p_to_raw.stdout, "")
+            self.assertIn("timed out", p_to_raw.stderr)
+            self.assertIn("--timeout 0", p_to_raw.stderr)
+
+            p_to_j, d_to_j = _run_cli(
+                ["ssh", "gpu1", "--json", "--timeout", "0.3", "--", "sleep 5"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_to_j.returncode, 1)
+            self.assertEqual(d_to_j["status"], "timed_out")
+            self.assertIn("--timeout 0", d_to_j["next"])
 
     def test_skill_contract_budget_and_zero_pii(self) -> None:
         skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"

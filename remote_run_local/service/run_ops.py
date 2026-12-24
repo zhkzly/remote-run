@@ -467,6 +467,14 @@ def _write_remote_ephemeral_env(host: dict, env_map: dict[str, str]) -> str:
     return lines[-1]
 
 
+def _shell_path_expr(raw: str) -> str:
+    if raw.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(raw[2:])
+    if raw == "~":
+        return '"$HOME"'
+    return shlex.quote(raw)
+
+
 def op_ssh(
     target_host: str | None = None,
     cmd: list[str] = (),
@@ -519,12 +527,7 @@ def op_ssh(
             qf = shlex.quote(env_file_remote)
             setup_parts.append(f"if [ -f {qf} ]; then set -a; . {qf}; set +a; /bin/rm -f {qf} 2>/dev/null || rm -f {qf}; fi")
         if cd_target:
-            if cd_target.startswith("~/"):
-                cd_expr = '"$HOME"/' + shlex.quote(cd_target[2:])
-            elif cd_target == "~":
-                cd_expr = '"$HOME"'
-            else:
-                cd_expr = shlex.quote(cd_target)
+            cd_expr = _shell_path_expr(cd_target)
             if remote_dir:
                 setup_parts.append(f"cd {cd_expr}")
             else:
@@ -532,11 +535,29 @@ def op_ssh(
                     f"if [ -d {cd_expr} ]; then cd {cd_expr}; "
                     "else echo '[remote-run] workspace not synced yet; staying in $HOME' >&2; fi"
                 )
-        if eff_venv:
-            if eff_venv.startswith("~/"):
-                v_expr = '"$HOME"/' + shlex.quote(eff_venv[2:])
+        raw_paths = (
+            [str(item.get("entry") or "") for item in (resolved.get("path_layers") or ())]
+            if resolved is not None
+            else [str(p) for p in (host.get("path") or ())]
+        )
+        ordered_paths: list[str] = []
+        seen_paths: set[str] = set()
+        for entry in raw_paths:
+            if entry and entry not in seen_paths:
+                seen_paths.add(entry)
+                ordered_paths.append(entry)
+        ws_workdir = str(ws.get("workdir") or "") if ws else ""
+        for entry in reversed(ordered_paths):
+            if entry.startswith(("/", "~")):
+                target_path = entry
+            elif ws_workdir:
+                target_path = ws_workdir if entry == "." else f"{ws_workdir.rstrip('/')}/{entry}"
             else:
-                v_expr = shlex.quote(eff_venv)
+                continue
+            p_expr = _shell_path_expr(target_path)
+            setup_parts.append(f'if [ -d {p_expr} ]; then export PATH={p_expr}:"$PATH"; fi')
+        if eff_venv:
+            v_expr = _shell_path_expr(eff_venv)
             setup_parts.append(
                 f"if [ -d {v_expr}/bin ]; then export VIRTUAL_ENV={v_expr}; export PATH={v_expr}/bin:\"$PATH\"; fi"
             )

@@ -83,8 +83,14 @@ def _compute_next_hint(subcmd: str, data: dict) -> str:
         return f"remote-run logs -f {rid}"
     if subcmd == "status" and not data.get("hosts"):
         return "Run `remote-run init` to register an SSH host, or pass `--host user@host`."
+    if subcmd == "status" and data.get("config_error"):
+        if any(h.get("status") != "ready" for h in (data.get("hosts") or ())):
+            return "Fix the project .remote-run*.toml config_error and check missing tools or unreachable hosts above."
+        return "Fix the project .remote-run*.toml error shown in config_error."
     if subcmd == "status" and st == "degraded":
         return "Check missing tools or unreachable host details above."
+    if subcmd == "ssh" and st == "timed_out":
+        return "Pass `--timeout 0` for unlimited wait, or use `remote-run run` for long jobs."
     if subcmd == "clean" and st == "dry_run" and (data.get("runs_count") or 0) > 0:
         return "Re-run with `--apply` to delete pruned runs."
     return ""
@@ -539,7 +545,14 @@ def main(argv: list[str] | None = None) -> int:
             err_msg = str(data.get("error", "")) if not ok else ""
             _emit_json(_envelope(ok=ok, status=status, data=data, next_hint=hint, error=err_msg))
         elif raw_stream:
-            if sys.stdout.isatty() and label in ("run", "logs") and data.get("streamed"):
+            if label == "ssh" and data.get("timed_out"):
+                t_val = float(getattr(ns, "timeout", 60.0))
+                print(
+                    f"[remote-run] ssh command timed out after {t_val:g}s "
+                    "(pass --timeout 0 for unlimited, or use `remote-run run` for long jobs)",
+                    file=sys.stderr,
+                )
+            elif label in ("run", "logs") and (not data.get("streamed") or sys.stdout.isatty()):
                 print(render_human(label, data, next_hint=hint).lstrip("\n"), file=sys.stderr)
         else:
             _emit_human(render_human(label, data, next_hint=hint))

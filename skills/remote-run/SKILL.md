@@ -17,13 +17,13 @@ Zero-remote-install SSH compute offload (`CLI > Project > Host`). Keeps code, Gi
 
 - `remote-run init [--host NAME] [--ssh TARGET] [--venv PATH] [-y]`
 - `remote-run status [HOST] [-a] [-w]` (`-a` probes all hosts even when repo pins a host)
-- `remote-run run [-g auto[:N]|0,1|none] [--queue] [-d|-f] [--no-sync] [--no-project] [-e KEY[=VAL]] -- <cmd...>` (`-g none` already isolates `CUDA_VISIBLE_DEVICES=""`; do not pass it via `-e`)
+- `remote-run run [-g auto[:N]|0,1|none] [--queue] [-d|-f] [--no-sync] [--no-project] [-e KEY[=VAL]] [--shell CMD | -- <cmd...>]` (no stdin pipe; `-g none` isolates `CUDA_VISIBLE_DEVICES=""`, omit from `-e`)
 - `remote-run ps [--host H] [-a]`
-- `remote-run logs [last|run_id|label] [-f|--wait|--wait-sec N|--tail N]`
+- `remote-run logs [last|run_id|label] [-f|--wait|--wait-sec N|--tail BYTES]`
 - `remote-run cancel [TARGET] [--grace SEC]`
 - `remote-run sync [-n]`, `remote-run push <src> [<dest>] [--to-workspace]`
 - `remote-run pull [--force] <rel>... | shared:<rel>... | --run [TARGET]`
-- `remote-run ssh [HOST] [-- <cmd...>]` (prefer batching remote probes in one call to reuse managed mux, cwd, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
+- `remote-run ssh [HOST] [--timeout SEC] [-- <cmd...>]` (batch probes to reuse mux, cwd, path, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
 - `remote-run config`, `remote-run clean [--days N] [--apply]`, `remote-run host ls|rm <H>`
 
 ## Automation Rules

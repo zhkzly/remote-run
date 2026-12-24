@@ -92,14 +92,14 @@ remote-run logs --wait eval
 | :--- | :--- |
 | `remote-run init [opts]` | Interactive wizard or scripted `--host` / `--venv` setup |
 | `remote-run status [HOST] [-a] [-w]` | Read-only host, GPU, VRAM/util, flock, and active run summary (`-a` includes all hosts even inside a pinned repo) |
-| `remote-run run [opts] -- <cmd...>` | Sync + submit detached (`-d`) or foreground (`-f`/default) remote job |
+| `remote-run run [opts] [--shell CMD \| -- <cmd...>]` | Sync + submit detached (`-d`) or foreground (`-f`/default) remote job (does not forward local stdin; use `--shell` or a script file for inline snippets) |
 | `remote-run ps [--host H] [-a]` | List runs on host (filtered to current repo unless `-a`) |
-| `remote-run logs [TARGET] [-f\|--wait]` | Fetch tail, block cleanly (`--wait` / `--wait-sec`), or live stream (`-f`) |
+| `remote-run logs [TARGET] [-f\|--wait\|--tail BYTES]` | Fetch tail (`--tail BYTES`, default `8192` bytes, not lines), block cleanly (`--wait` / `--wait-sec`), or live stream (`-f`) |
 | `remote-run cancel [TARGET]` | Graceful `SIGTERM` -> `SIGKILL` cancellation of PGID & lock release |
 | `remote-run sync [-n]` | Explicit workspace sync (manifest hash, ghost pruning, active-run guard) |
 | `remote-run push <src> [<dest>] [--to-workspace]` | Push dataset/weights into `shared/` or workspace via rsync |
 | `remote-run pull <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe) |
-| `remote-run ssh [HOST] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` (`--timeout SEC`, `0` = unlimited, default `60`; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
+| `remote-run ssh [HOST] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` with configured `path` layers (e.g., `~/.local/bin` for `uv`) honored in `venv/bin > path > $PATH` order (`--timeout SEC`, `0` = unlimited, default `60`, printing a stderr hint on expiry; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
 | `remote-run tunnel [HOST] <PORT\|L:R>...` | Foreground `127.0.0.1`-only SSH port forwarding |
 | `remote-run config` | Inspect effective redacted config and precedence sources |
 | `remote-run clean [--days N] [--apply]` | Dry-run or prune terminal runs older than N days |
