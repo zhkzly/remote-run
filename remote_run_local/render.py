@@ -112,6 +112,26 @@ def _fmt_vram(g: dict) -> str:
     return "-"
 
 
+def _fmt_prio(val: object) -> str:
+    if isinstance(val, bool) or not isinstance(val, int) or val == 0:
+        return ""
+    if val == 10:
+        return "high"
+    if val == -10:
+        return "low"
+    return f"p={val}"
+
+
+def _fmt_status_cell(row: dict, *, color: bool) -> str:
+    st = str(row.get("status", "?"))
+    cell = _badge(st, color=color)
+    if st == "queued" and row.get("queue_position"):
+        prio_s = _fmt_prio(row.get("priority"))
+        tag = f"#{row['queue_position']}({prio_s})" if prio_s else f"#{row['queue_position']}"
+        cell = f"{cell} {tag}"
+    return cell
+
+
 def _render_status(data: dict, *, color: bool) -> str:
     cfg_err = data.get("config_error")
     err_line = f"{_c('config error:', '31;1', color=color)} {cfg_err}" if cfg_err else ""
@@ -179,7 +199,7 @@ def _render_status(data: dict, *, color: bool) -> str:
                 gs = ",".join(str(x) for x in r.get("gpus") or ()) or "cpu"
                 dur = _fmt_dur(r.get("elapsed_sec") if r.get("status") == "running" else r.get("queued_sec"))
                 note = f"wait:{','.join(r['blocked_by_runs'])}" if r.get("blocked_by_runs") else (r.get("label") or "-")
-                arows.append([r["run_id"], _badge(r["status"], color=color), gs, dur, note])
+                arows.append([r["run_id"], _fmt_status_cell(r, color=color), gs, dur, note])
             lines.append(_render_table(["Active Run", "Status", "GPUs", "Time", "Note"], arows, color=color))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
@@ -194,7 +214,7 @@ def _render_ps(data: dict, *, color: bool) -> str:
         gs = ",".join(str(x) for x in r.get("gpus") or ()) or "cpu"
         dur = _fmt_dur(r.get("elapsed_sec") if r.get("elapsed_sec") is not None else r.get("queued_sec"))
         cmd = r.get("label") or r.get("cmd_preview") or r.get("error") or "-"
-        rows.append([r["run_id"], _badge(r.get("status", "?"), color=color), r.get("host", "-"), gs, dur, _clip(cmd, 60)])
+        rows.append([r["run_id"], _fmt_status_cell(r, color=color), r.get("host", "-"), gs, dur, _clip(cmd, 60)])
     return _render_table(["Run ID", "Status", "Host", "GPUs", "Time", "Command"], rows, color=color)
 
 
@@ -214,6 +234,11 @@ def _render_run_or_logs(data: dict, *, color: bool) -> str:
     rid = data.get("run_id", "")
     gpus = ",".join(str(x) for x in data.get("gpus") or ()) or "cpu"
     hdr = f"[{rid}] {_badge(st, color=color)}  host={data.get('host', '-')}  gpus={gpus}"
+    if st == "queued" and data.get("queue_position"):
+        hdr += f"  queue=#{data['queue_position']}"
+    prio_s = _fmt_prio(data.get("priority"))
+    if prio_s:
+        hdr += f"  priority={prio_s}"
     if data.get("exit_code") is not None:
         hdr += f"  exit={data['exit_code']}"
     if data.get("elapsed_sec") is not None:

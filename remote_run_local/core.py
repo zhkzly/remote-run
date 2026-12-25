@@ -361,6 +361,33 @@ def format_gpu_spec(spec: dict | None) -> str:
     return ",".join(str(int(x)) for x in idxs) if idxs else "none"
 
 
+_PRIORITY_NAMES = {"low": -10, "normal": 0, "high": 10}
+
+
+def parse_priority(raw: object, label: str = "priority") -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be 'low', 'normal', 'high', or an integer in -100..100")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in _PRIORITY_NAMES:
+            return _PRIORITY_NAMES[low]
+        try:
+            val = int(low, 10)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid {label} {raw!r}; expected 'low', 'normal', 'high', or integer in -100..100"
+            ) from exc
+    else:
+        raise ValueError(f"{label} must be 'low', 'normal', 'high', or an integer in -100..100")
+    if not (-100 <= val <= 100):
+        raise ValueError(f"{label} must be between -100 and 100 (got {val})")
+    return val
+
+
 def validate_host_ssh_mux(value: object, label: str = "ssh_mux") -> str:
     if not isinstance(value, str) or value not in HOST_SSH_MUX_VALUES:
         raise ValueError(f"{label} must be one of {', '.join(HOST_SSH_MUX_VALUES)} (got {value!r})")

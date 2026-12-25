@@ -1,11 +1,13 @@
 """OpenSSH transport, ControlMaster multiplexing, auth diagnostics, worker RPC, and passthrough runner."""
 from __future__ import annotations
 
+import ast
 import base64
 from collections import deque
 from contextlib import contextmanager, suppress
 import functools
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 import zlib
 
 from remote_run_local.core import (
@@ -722,13 +725,47 @@ def _worker_source_files(pkg_dir: Path) -> list[tuple[str, Path]]:
     return files
 
 
+def _compact_worker_module(src: str) -> str:
+    """Strip comments and AST-verified docstrings before bundling, preserving line numbers and semantics."""
+    tree = ast.parse(src)
+    doc_spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+                and first.value.end_lineno is not None
+                and first.value.end_col_offset is not None
+            ):
+                doc_spans.append((
+                    (first.value.lineno, first.value.col_offset),
+                    (first.value.end_lineno, first.value.end_col_offset),
+                ))
+    out: list[tuple[int, str, tuple[int, int], tuple[int, int], str]] = []
+    seen_doc_starts: set[tuple[int, int]] = set()
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.COMMENT:
+            continue
+        if tok.type == tokenize.STRING:
+            matched_span = next((sp for sp in doc_spans if sp[0] <= tok.start and tok.end <= sp[1]), None)
+            if matched_span is not None:
+                if matched_span[0] not in seen_doc_starts:
+                    seen_doc_starts.add(matched_span[0])
+                    out.append((tokenize.STRING, '""', tok.start, tok.start, tok.line))
+                continue
+        out.append(tok)
+    return tokenize.untokenize(out)
+
+
 @functools.lru_cache(maxsize=1)
 def _worker_bundle_pair() -> tuple[str, str]:
     """Assemble (source, sha256) for the self-contained stdlib-only Py3.8+ remote worker bundle."""
     pkg_dir = Path(__file__).resolve().parent
     mods: dict[str, str] = {"remote_run_local": ""}
     for mod_name, module_path in _worker_source_files(pkg_dir):
-        mods[mod_name] = module_path.read_text(encoding="utf-8")
+        mods[mod_name] = _compact_worker_module(module_path.read_text(encoding="utf-8"))
     blob = json.dumps(mods, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
     packed = base64.b85encode(zlib.compress(blob.encode("utf-8"), 9)).decode("ascii")
     loader = f"""import base64, importlib.abc, importlib.util, json, sys, types, zlib

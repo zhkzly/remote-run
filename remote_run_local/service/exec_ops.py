@@ -15,6 +15,7 @@ from remote_run_local.core import (
     clean_label,
     identifier,
     join_remote_path,
+    parse_priority,
     posix_env_name,
     remote_path,
 )
@@ -175,6 +176,7 @@ def op_run(
     workspace: str = "",
     gpu_spec: dict | None = None,
     queue: bool = False,
+    priority: int | None = None,
     detach: bool = False,
     follow: bool = False,
     no_sync: bool = False,
@@ -205,6 +207,11 @@ def op_run(
         raise ValueError("Specify either command argv after `--` or a shell string, not both")
     if timeout_sec is not None and (isinstance(timeout_sec, bool) or not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise ValueError("--timeout must be a finite positive number of seconds")
+    eff_priority = 0
+    if priority is not None:
+        eff_priority = parse_priority(priority, "--priority")
+        if not queue:
+            raise ValueError("--priority requires --queue")
 
     use_repo = None
     if not no_project and repo_dir is not None and is_safe_project_dir(repo_dir):
@@ -279,6 +286,7 @@ def op_run(
         "config_env": resolved["config_env"],
         "invocation_env": resolved["invocation_env"],
         "if_busy": "queue" if queue else "fail",
+        "priority": eff_priority,
         "require_workdir": require_workdir,
         "adhoc_existing_dir": adhoc_existing,
     }

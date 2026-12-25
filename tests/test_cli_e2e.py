@@ -586,6 +586,95 @@ class CliE2ETests(unittest.TestCase):
             self.assertFalse((sh_dst / "bundle" / "huge.bin").exists())
             self.assertIn("bundle/huge.bin", d_sh_ex["data"]["skipped_excluded"])
 
+    def test_queue_strict_fifo_and_priority_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base, repo, env, cfg_file, remote_home = self._setup(td)
+            p_init, _ = _run_cli(
+                ["init", "--host", "gpu1", "--root", str(remote_home / "rr3"), "--no-probe", "-y"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_init.returncode, 0, p_init.stderr)
+
+            # --priority without --queue is rejected locally (exit 2)
+            p_badp, _ = _run_cli(
+                ["run", "-d", "--gpu", "1", "--priority", "high", "--", "echo", "no"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_badp.returncode, 2)
+
+            gate = base / "gate.go"
+            order_log = base / "order.log"
+            holder_py = (
+                f"import pathlib, time; p = pathlib.Path({str(gate)!r}); "
+                "deadline = time.monotonic() + 25.0\n"
+                "while not p.exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
+            )
+            p_a, d_a = _run_cli(
+                ["run", "-d", "--gpu", "1", "--label", "jobA", "--", sys.executable, "-c", holder_py],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_a.returncode, 0, p_a.stdout + p_a.stderr)
+            rid_a = d_a["data"]["run_id"]
+
+            # Wait until holder job A actually holds GPU 1 (status == running)
+            import time as _time
+            for _ in range(80):
+                _, st_a = _run_cli(["logs", rid_a], cwd=repo, env=env)
+                if st_a and st_a["status"] == "running":
+                    break
+                _time.sleep(0.05)
+            self.assertEqual(st_a["status"], "running")
+
+            def _submit_queued(tag: str, prio: str | None = None) -> str:
+                body = (
+                    f"import pathlib, time; "
+                    f"open({str(order_log)!r}, 'a').write({tag!r} + '\\n'); "
+                    "time.sleep(0.15)"
+                )
+                cmd = ["run", "-d", "--gpu", "1", "--queue", "--no-sync", "--label", f"job{tag}"]
+                if prio is not None:
+                    cmd.extend(["--priority", prio])
+                cmd.extend(["--", sys.executable, "-c", body])
+                p, d = _run_cli(cmd, cwd=repo, env=env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                return d["data"]["run_id"]
+
+            # Submit B (normal), C (low), D (normal), E (high) -> expected order: E, B, D, C
+            rid_b = _submit_queued("B")
+            rid_c = _submit_queued("C", "low")
+            rid_d = _submit_queued("D")
+            rid_e = _submit_queued("E", "high")
+
+            # Verify status & ps report exact queue positions and priorities
+            p_st, d_st = _run_cli(["status"], cwd=repo, env=env)
+            self.assertEqual(p_st.returncode, 0, p_st.stdout + p_st.stderr)
+            by_id = {r["run_id"]: r for r in d_st["data"]["hosts"][0]["active_run_details"]}
+            self.assertEqual(by_id[rid_e]["queue_position"], 1)
+            self.assertEqual(by_id[rid_e]["priority"], 10)
+            self.assertEqual(by_id[rid_b]["queue_position"], 2)
+            self.assertEqual(by_id[rid_d]["queue_position"], 3)
+            self.assertEqual(by_id[rid_c]["queue_position"], 4)
+            self.assertEqual(by_id[rid_c]["priority"], -10)
+
+            env_h = {**env, "REMOTE_RUN_FORMAT": "human"}
+            p_sth, _ = _run_cli(["status"], cwd=repo, env=env_h, check_json=False)
+            self.assertIn("#1(high)", p_sth.stdout)
+            self.assertIn("#4(low)", p_sth.stdout)
+
+            p_ps, d_ps = _run_cli(["ps", "--limit", "10"], cwd=repo, env=env)
+            self.assertEqual(p_ps.returncode, 0)
+            ps_by_id = {r["run_id"]: r for r in d_ps["data"]["runs"]}
+            self.assertEqual(ps_by_id[rid_e]["queue_position"], 1)
+            self.assertEqual(ps_by_id[rid_b]["queue_position"], 2)
+
+            # Release holder A and verify strict (-priority, queue_seq) execution order: E, B, D, C
+            gate.write_text("go\n", encoding="utf-8")
+            for rid in (rid_a, rid_e, rid_b, rid_d, rid_c):
+                p_w, d_w = _run_cli(["logs", "--wait", rid], cwd=repo, env=env)
+                self.assertEqual(p_w.returncode, 0, f"{rid} wait failed: {p_w.stdout} {p_w.stderr}")
+                self.assertEqual(d_w["status"], "completed")
+            self.assertEqual(order_log.read_text(encoding="utf-8").splitlines(), ["E", "B", "D", "C"])
+
     def test_skill_contract_budget_and_zero_pii(self) -> None:
         skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"
         self.assertLessEqual(skill_md.stat().st_size, 2560)

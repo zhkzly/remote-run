@@ -30,6 +30,7 @@ from remote_run_local.core import (
     open_lock,
     owns_process,
     parse_gpu_spec,
+    parse_priority,
     private_directory,
     read_json,
     read_log_slice,
@@ -107,6 +108,46 @@ def _resolved_locks_dir(req: dict) -> Path | None:
         return Path(expand_remote_path(raw, "locks_dir")).resolve()
     except (ValueError, OSError, RuntimeError):
         return None
+
+
+def _int_field(mapping: dict, key: str) -> int:
+    val = mapping.get(key, 0)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
+
+
+def _next_queue_seq(locks_dir: Path) -> int:
+    private_directory(locks_dir)
+    seq_p = locks_dir / "queue.seq"
+    cur = 0
+    with suppress(OSError, ValueError):
+        if seq_p.is_file() and not seq_p.is_symlink():
+            cur = max(0, int(seq_p.read_text(encoding="utf-8").strip()))
+    nxt = cur + 1
+    write_private_text(seq_p, f"{nxt}\n")
+    return nxt
+
+
+def _write_waiter_stub(locks_dir: Path, run_id: str, *, priority: int, queue_seq: int, lock_keys: list[str], submitted_at: str) -> None:
+    waiters_dir = locks_dir / "waiters"
+    private_directory(waiters_dir)
+    with open_lock(locks_dir / "queue.lock") as qlock:
+        fcntl.flock(qlock, fcntl.LOCK_EX)
+        write_json(waiters_dir / f"{run_id}.json", {
+            "run_id": run_id,
+            "priority": int(priority),
+            "queue_seq": int(queue_seq),
+            "lock_keys": sorted(set(lock_keys)),
+            "submitted_at": submitted_at,
+            "worker_pid": None,
+            "worker_identity": None,
+        })
+
+
+def _remove_waiter_stub(locks_dir: Path | None, run_id: str) -> None:
+    if locks_dir is None:
+        return
+    with suppress(OSError):
+        (locks_dir / "waiters" / f"{run_id}.json").unlink()
 
 
 def _effective_held_gpu_locks(st: dict, *, worker_alive: bool | None = None) -> set[str]:
@@ -252,6 +293,8 @@ def _iter_live_run_records(root: Path, *, trusted_path: str = "") -> list[dict]:
             "waiting": waiting,
             "next_key": next_key,
             "gpus": gpus,
+            "priority": _int_field(req, "priority"),
+            "queue_seq": _int_field(req, "queue_seq"),
             "workdir": workdir_str,
             "project_id": _clean_display_str(req.get("project_id"), 64),
             "project_label": _clean_display_str(req.get("project_label"), 64),
@@ -317,9 +360,24 @@ def _scan_live_runs(
         )
         if rec["waiting"]:
             row["waiting_for_lock"] = True
+        if rec["priority"] != 0 or rec["status"] == "queued":
+            row["priority"] = rec["priority"]
         display_records.append({**rec, "row": row})
 
+    queued_gpu_recs = [r for r in display_records if r["status"] == "queued" and r["req_lock_keys"]]
     for rec in display_records:
+        if rec["status"] == "queued" and rec["req_lock_keys"]:
+            my_keys = set(rec["req_lock_keys"])
+            my_rank = (-rec["priority"], rec["queue_seq"], rec["run_id"])
+            pos = 1 + sum(
+                1 for other in queued_gpu_recs
+                if other["run_id"] != rec["run_id"]
+                and other["locks_dir"] == rec["locks_dir"]
+                and (set(other["req_lock_keys"]) & my_keys)
+                and (-other["priority"], other["queue_seq"], other["run_id"]) < my_rank
+            )
+            rec["row"]["queue_position"] = pos
+            rec["queue_position"] = pos
         if rec["waiting"] and rec["locks_dir"] is not None and rec["next_key"]:
             blockers = [
                 rid for rid in holders_by_dir_and_key.get((rec["locks_dir"], rec["next_key"]), [])
@@ -333,6 +391,8 @@ def _scan_live_runs(
             not bool(rec["held_locks"]),
             not bool(rec["held_locks"] or rec["waiting"] or rec["gpus"] or rec["req_lock_keys"]),
             rec["status"] != "running",
+            -rec["priority"] if rec["status"] == "queued" else 0,
+            rec["queue_seq"] if rec["status"] == "queued" else 0,
             rec["sub_sort"],
             rec["run_id"],
         )
@@ -440,12 +500,22 @@ def state_of(
     req_timeout = req.get("timeout_sec")
     if isinstance(req_timeout, (int, float)) and not isinstance(req_timeout, bool) and math.isfinite(req_timeout) and req_timeout > 0:
         out["timeout_sec"] = req_timeout
+    req_prio = _int_field(req, "priority")
+    if req_prio != 0 or out.get("status") == "queued":
+        out["priority"] = req_prio
     if queued_sec is not None:
         out["queued_sec"] = queued_sec
-    if include_blockers and out.get("status") == "queued" and out.get("waiting_for_lock"):
-        holders = queue_holder_runs(root, job, req, state=out)
-        if holders:
-            out["blocked_by_runs"] = holders
+    if include_blockers and out.get("status") == "queued" and req.get("gpu_lock_keys"):
+        live_rows = {
+            row["run_id"]: row
+            for row in _scan_live_runs(root, trusted_path=trusted_path, limit=200)["active_run_details"]
+        }
+        live_self = live_rows.get(job.name)
+        if live_self:
+            if live_self.get("queue_position"):
+                out["queue_position"] = live_self["queue_position"]
+            if live_self.get("blocked_by_runs"):
+                out["blocked_by_runs"] = live_self["blocked_by_runs"]
     return out
 
 
@@ -528,6 +598,7 @@ def _static_request_fields(root: Path, host_cfg: dict, request: dict) -> dict:
         req["venv"] = raw_venv.strip()
     else:
         req.pop("venv", None)
+    req["priority"] = parse_priority(req.get("priority"), "priority")
     raw_label = req.get("label")
     if raw_label:
         req["label"] = clean_label(raw_label, "label")
@@ -551,7 +622,7 @@ def _canonical_idempotency_view(req: dict) -> dict:
     drop = {
         "ssh_base_env", "trusted_path", "effective_path", "gpus", "gpu_uuids", "gpu_lock_keys",
         "locks_dir", "gpu_managed", "reuse_only", "project_label", "sync_manifest_sha256",
-        "cmd_preview",
+        "cmd_preview", "queue_seq",
     }
     return {k: v for k, v in req.items() if k not in drop}
 
@@ -793,6 +864,8 @@ def remote_submit(
             req_to_save["gpus"] = indices
             req_to_save["gpu_uuids"] = uuids
             req_to_save["gpu_lock_keys"] = lock_keys
+            if lock_keys and locks_dir is not None:
+                req_to_save["queue_seq"] = _next_queue_seq(locks_dir)
         else:
             req_to_save["gpus"] = []
             req_to_save["gpu_uuids"] = []
@@ -802,19 +875,29 @@ def remote_submit(
         bash_bin = trusted_tool("bash", trusted_path)
         if not request.get("adhoc_existing_dir") and not request.get("require_workdir") and not req_to_save.get("project_id"):
             workdir.mkdir(parents=True, exist_ok=True)
+        submitted_ts = now()
         pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=runs_dir))
         try:
             (pending / "artifacts").mkdir()
             write_json(pending / RUN_MARKER, {"schema_version": MARKER_VERSION, "run_id": job.name})
             write_json(pending / "request.json", req_to_save)
             write_json(pending / "state.json", {
-                "run_id": job.name, "status": "queued", "waiting_for_lock": False, "submitted_at": now(),
+                "run_id": job.name, "status": "queued", "waiting_for_lock": False, "submitted_at": submitted_ts,
             })
             write_private_text(pending / "worker.py", worker_src)
             pending.rename(job)
         finally:
             if pending.exists():
                 shutil.rmtree(pending)
+        if req_to_save["gpu_lock_keys"] and locks_dir is not None:
+            _write_waiter_stub(
+                locks_dir,
+                job.name,
+                priority=req_to_save["priority"],
+                queue_seq=req_to_save["queue_seq"],
+                lock_keys=req_to_save["gpu_lock_keys"],
+                submitted_at=submitted_ts,
+            )
 
         t_sess = session_name(root, job.name)
         try:
@@ -827,6 +910,7 @@ def remote_submit(
                 env=tmux_env,
             )
         except Exception as error:
+            _remove_waiter_stub(locks_dir, job.name)
             has_tmux = subprocess.run([tmux_bin, "has-session", "-t", "=" + t_sess], capture_output=True, timeout=5).returncode == 0
             with open_lock(job / "launch.lock") as guard:
                 fcntl.flock(guard, fcntl.LOCK_EX)
@@ -886,6 +970,11 @@ def remote_cancel(root: Path, job: Path, trusted_path: str, *, grace_sec: float 
                 latest.pop("held_gpu_locks", None)
                 write_json(job / "state.json", latest)
     final_st = state_of(job, root, trusted_path, include_blockers=False)
+    if final_st["status"] in TERMINAL:
+        with suppress(ValueError, OSError):
+            req_c = read_json(job / "request.json")
+            if isinstance(req_c, dict):
+                _remove_waiter_stub(_resolved_locks_dir(req_c), job.name)
     out = {**final_st, "cancellation_requested": True}
     if final_st["status"] not in TERMINAL:
         out["status"] = "cancelling"
@@ -928,16 +1017,19 @@ def list_runs(root: Path, payload: dict, trusted_path: str) -> dict:
                 break
     items.sort(key=lambda r: r.get("submitted_at", ""), reverse=True)
     shown = items[:limit]
-    if any(r.get("status") == "queued" and r.get("waiting_for_lock") for r in shown):
+    if any(r.get("status") == "queued" for r in shown):
         live_rows = {
             row["run_id"]: row
             for row in _scan_live_runs(root, trusted_path=trusted_path, limit=max(limit, 200))["active_run_details"]
         }
         for r in shown:
-            if r.get("status") == "queued" and r.get("waiting_for_lock"):
+            if r.get("status") == "queued":
                 live = live_rows.get(r["run_id"])
-                if live and live.get("blocked_by_runs"):
-                    r["blocked_by_runs"] = live["blocked_by_runs"]
+                if live:
+                    if live.get("blocked_by_runs"):
+                        r["blocked_by_runs"] = live["blocked_by_runs"]
+                    if live.get("queue_position"):
+                        r["queue_position"] = live["queue_position"]
     compact_rows: list[dict] = []
     for r in shown:
         if r.get("status") == "corrupt":
@@ -955,11 +1047,13 @@ def list_runs(root: Path, payload: dict, trusted_path: str) -> dict:
         for key in (
             "label", "cmd_preview", "project_label", "git_branch", "git_commit",
             "sync_manifest_sha256", "started_at", "finished_at", "error",
-            "timeout_sec", "blocked_by_runs",
+            "timeout_sec", "blocked_by_runs", "queue_position",
         ):
             val = r.get(key)
             if val:
                 row[key] = val
+        if r.get("priority"):
+            row["priority"] = r["priority"]
         for key in ("elapsed_sec", "queued_sec", "exit_code"):
             if r.get(key) is not None:
                 row[key] = r[key]

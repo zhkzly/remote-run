@@ -311,6 +311,41 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(st3["status"], "failed")
             self.assertTrue(st3.get("error"))
 
+            # Priority parser & stale dead waiter auto-cleanup
+            self.assertEqual(core.parse_priority(None), 0)
+            self.assertEqual(core.parse_priority("low"), -10)
+            self.assertEqual(core.parse_priority("normal"), 0)
+            self.assertEqual(core.parse_priority("high"), 10)
+            self.assertEqual(core.parse_priority("-25"), -25)
+            for bad_p in (True, "urgent", 101, -101, "1.5"):
+                with self.assertRaises(ValueError):
+                    core.parse_priority(bad_p)
+
+            locks3 = root3 / "locks"
+            waiters3 = locks3 / "waiters"
+            waiters3.mkdir(parents=True, exist_ok=True)
+            ghost_job = root3 / "runs" / "r-dead-ghost"
+            ghost_job.mkdir(parents=True)
+            rw.write_json(ghost_job / "state.json", {"run_id": "r-dead-ghost", "status": "completed"})
+            ghost_w = waiters3 / "r-dead-ghost.json"
+            rw.write_json(ghost_w, {
+                "run_id": "r-dead-ghost", "priority": 100, "queue_seq": 1,
+                "lock_keys": ["gpu-GPU-AAA0"], "submitted_at": rw.now(), "worker_pid": 999999,
+            })
+            live_job = root3 / "runs" / "r-live-low"
+            live_job.mkdir(parents=True)
+            rw.write_json(live_job / "state.json", {"run_id": "r-live-low", "status": "queued", "submitted_at": rw.now()})
+            from contextlib import ExitStack
+            with ExitStack() as st_lk:
+                ok_lk, held_lk = rw._acquire_gpu_locks(
+                    st_lk, root3, live_job, locks3, ["gpu-GPU-AAA0"],
+                    priority=-10, queue_seq=2, worker_pid=os.getpid(), worker_id=rw.process_identity(os.getpid()),
+                )
+                self.assertTrue(ok_lk)
+                self.assertEqual(held_lk, ["gpu-GPU-AAA0"])
+            self.assertFalse(ghost_w.exists())
+            self.assertFalse((waiters3 / "r-live-low.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

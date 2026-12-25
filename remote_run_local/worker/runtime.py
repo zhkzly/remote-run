@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, suppress
+from datetime import datetime, timezone
 import fcntl
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from remote_run_local.core import (
     kill_pgid,
     now,
     open_lock,
+    owns_process,
     process_identity,
     private_directory,
     read_json,
@@ -124,42 +126,143 @@ def _resolve_runtime_venv(venv_raw: str, workdir: Path) -> Path:
     return venv_path
 
 
+def _waiter_entry_alive(root: Path, peer: dict) -> bool:
+    rid = peer.get("run_id")
+    if not isinstance(rid, str) or not rid or "/" in rid or rid in (".", ".."):
+        return False
+    peer_job = root / "runs" / rid
+    if (peer_job / "cancel.request").exists():
+        return False
+    st_p = peer_job / "state.json"
+    if st_p.is_symlink() or not st_p.is_file():
+        return False
+    try:
+        st = read_json(st_p)
+    except (ValueError, OSError):
+        return False
+    if not isinstance(st, dict) or st.get("status") in TERMINAL:
+        return False
+    pid = peer.get("worker_pid") if peer.get("worker_pid") is not None else st.get("worker_pid")
+    ident = peer.get("worker_identity") if peer.get("worker_identity") is not None else st.get("worker_identity")
+    if pid is not None:
+        return owns_process(pid, ident)
+    raw_sub = peer.get("submitted_at") or st.get("submitted_at")
+    if not isinstance(raw_sub, str) or not raw_sub:
+        return False
+    try:
+        sub_dt = datetime.fromisoformat(raw_sub.replace("Z", "+00:00"))
+        if sub_dt.tzinfo is None:
+            sub_dt = sub_dt.replace(tzinfo=timezone.utc)
+        delta = (datetime.now(timezone.utc) - sub_dt).total_seconds()
+        return -2.0 <= delta < 15.0
+    except ValueError:
+        return False
+
+
 def _acquire_gpu_locks(
     stack: ExitStack,
+    root: Path,
     job: Path,
     locks_dir: Path,
     lock_keys: list[str],
+    *,
+    priority: int = 0,
+    queue_seq: int = 0,
+    submitted_at: str = "",
+    worker_pid: int | None = None,
+    worker_id: object = None,
 ) -> tuple[bool, list[str]]:
-    """Acquire sorted exclusive GPU locks while staying responsive to cancel.request."""
+    """Acquire exclusive GPU locks atomically in strict (-priority, queue_seq) order."""
+    sorted_keys = sorted(set(lock_keys))
+    if not sorted_keys:
+        return True, []
     private_directory(locks_dir)
-    held: list[str] = []
+    waiters_dir = locks_dir / "waiters"
+    private_directory(waiters_dir)
+    waiter_file = waiters_dir / f"{job.name}.json"
+    my_key_set = set(sorted_keys)
+    my_rank = (-int(priority), int(queue_seq), job.name)
+    write_json(waiter_file, {
+        "run_id": job.name,
+        "priority": int(priority),
+        "queue_seq": int(queue_seq),
+        "lock_keys": sorted_keys,
+        "submitted_at": submitted_at or now(),
+        "worker_pid": worker_pid,
+        "worker_identity": worker_id,
+    })
+
     marked_waiting = False
-    for key in sorted(set(lock_keys)):
-        lock_path = locks_dir / f"{key}.lock"
+    try:
         while True:
             cancelled, _ = _cancel_requested(job)
             if cancelled:
-                return False, held
-            fh = open_lock(lock_path)
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fh.close()
-                if not marked_waiting:
-                    _update_state_locked(job, waiting_for_lock=True)
-                    marked_waiting = True
-                time.sleep(0.2)
-                continue
-            except Exception:
-                fh.close()
-                raise
-            stack.enter_context(fh)
-            held.append(key)
-            _update_state_locked(job, held_gpu_locks=list(held))
-            break
-    if marked_waiting:
-        _update_state_locked(job, waiting_for_lock=False)
-    return True, held
+                return False, []
+            with open_lock(locks_dir / "queue.lock") as qlock:
+                fcntl.flock(qlock, fcntl.LOCK_EX)
+                ahead = False
+                for p in list(waiters_dir.iterdir()):
+                    if p.name == waiter_file.name or not p.name.endswith(".json") or p.name.startswith("."):
+                        continue
+                    if p.is_symlink():
+                        continue
+                    try:
+                        peer = read_json(p)
+                    except (ValueError, OSError):
+                        with suppress(OSError):
+                            p.unlink()
+                        continue
+                    if not isinstance(peer, dict) or not _waiter_entry_alive(root, peer):
+                        with suppress(OSError):
+                            p.unlink()
+                        continue
+                    peer_keys = {k for k in (peer.get("lock_keys") or ()) if isinstance(k, str)}
+                    if peer_keys & my_key_set:
+                        peer_rank = (
+                            -int(peer.get("priority", 0)),
+                            int(peer.get("queue_seq", 0)),
+                            str(peer.get("run_id", "")),
+                        )
+                        if peer_rank < my_rank:
+                            ahead = True
+                if not ahead:
+                    grabbed: list[tuple[str, object]] = []
+                    all_ok = True
+                    try:
+                        for key in sorted_keys:
+                            fh = open_lock(locks_dir / f"{key}.lock")
+                            try:
+                                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                fh.close()
+                                all_ok = False
+                                break
+                            except Exception:
+                                fh.close()
+                                raise
+                            grabbed.append((key, fh))
+                    except Exception:
+                        for _, fh in grabbed:
+                            with suppress(OSError):
+                                fh.close()
+                        raise
+                    if all_ok:
+                        for _, fh in grabbed:
+                            stack.enter_context(fh)
+                        with suppress(OSError):
+                            waiter_file.unlink()
+                        _update_state_locked(job, held_gpu_locks=list(sorted_keys), waiting_for_lock=False)
+                        return True, list(sorted_keys)
+                    for _, fh in grabbed:
+                        with suppress(OSError):
+                            fh.close()
+            if not marked_waiting:
+                _update_state_locked(job, waiting_for_lock=True)
+                marked_waiting = True
+            time.sleep(0.1)
+    finally:
+        with suppress(OSError):
+            waiter_file.unlink()
 
 
 def run_job_worker(root: Path, job: Path) -> int:
@@ -202,7 +305,19 @@ def run_job_worker(root: Path, job: Path) -> int:
             check_directory_chain(workdir, "Remote workdir", trusted=not bool(req.get("adhoc_existing_dir")))
 
             if lock_keys:
-                acquired, _ = _acquire_gpu_locks(stack, job, locks_dir, lock_keys)
+                st_cur = read_json(job / "state.json") if (job / "state.json").is_file() else {}
+                acquired, _ = _acquire_gpu_locks(
+                    stack,
+                    root,
+                    job,
+                    locks_dir,
+                    lock_keys,
+                    priority=int(req.get("priority", 0)),
+                    queue_seq=int(req.get("queue_seq", 0)),
+                    submitted_at=str(st_cur.get("submitted_at", "")) if isinstance(st_cur, dict) else "",
+                    worker_pid=worker_pid,
+                    worker_id=worker_id,
+                )
                 if not acquired:
                     _update_state_locked(
                         job,

@@ -13,7 +13,7 @@ import sys
 import time
 
 from remote_run_local import __version__
-from remote_run_local.core import parse_gpu_spec
+from remote_run_local.core import parse_gpu_spec, parse_priority
 from remote_run_local.render import render_human
 from remote_run_local.service import exec_ops, init_ops, run_ops, skill_ops, status_ops
 from remote_run_local.service.state import _LocalOutputError, resolve_config_path
@@ -141,6 +141,7 @@ def _build_parser() -> _JsonAwareParser:
     p_run.add_argument("--workspace", default="", help="Override workspace slug")
     p_run.add_argument("-g", "--gpu", default=None, help="GPU selection: 'auto', 'auto:N', '0,1', or 'none'")
     p_run.add_argument("--queue", action="store_true", help="Queue for GPU lock instead of failing immediately when busy")
+    p_run.add_argument("--priority", default=None, help="Queue priority with --queue: low, normal, high, or -100..100 (default: 0)")
     p_run.add_argument("-d", "--detach", action="store_true", help="Submit and return immediately without waiting for completion")
     p_run.add_argument("-f", "--follow", action="store_true", help="Stream live logs until completion")
     p_run.add_argument("--no-sync", action="store_true", help="Skip pre-run workspace sync")
@@ -330,6 +331,7 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
         if ns.shell and argv_cmd:
             raise _CliUsageError("Pass either `--shell ...` or command arguments, not both")
         gpu_spec = parse_gpu_spec(ns.gpu, "--gpu") if ns.gpu is not None else None
+        prio = parse_priority(ns.priority, "--priority") if ns.priority is not None else None
         env_map = exec_ops.parse_env_items(ns.env) if ns.env else None
         return "run", exec_ops.op_run(
             config_path=cfg_path,
@@ -338,6 +340,7 @@ def _dispatch(ns: argparse.Namespace, cmd_rest: list[str], *, json_mode: bool, r
             workspace=ns.workspace,
             gpu_spec=gpu_spec,
             queue=ns.queue,
+            priority=prio,
             detach=ns.detach,
             follow=ns.follow,
             no_sync=ns.no_sync,

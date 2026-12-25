@@ -110,7 +110,7 @@ remote-run logs --wait eval
 
 - `--gpu auto` (1 free GPU), `--gpu auto:N` (N free GPUs ordered by free VRAM, lowest utilization, lowest index).
 - `--gpu 0,1` (explicit indices) or `--gpu none` (CPU-only, isolates `CUDA_VISIBLE_DEVICES=""`).
-- Default on busy GPUs or active sync workspace is **immediate fail** (`status = "busy"`, exit `1`, listing blockers & free GPUs). Pass `--queue` on `run` to wait for exclusive `flock` locks inside `tmux`.
+- Default on busy GPUs or active sync workspace is **immediate fail** (`status = "busy"`, exit `1`, listing blockers & free GPUs). Pass `--queue` on `run` to wait for exclusive `flock` locks inside `tmux` in strict deterministic `(-priority, queue_seq)` order (FIFO by default; pass `--priority low|normal|high|-100..100` to jump ahead of lower-priority queued jobs without preempting running jobs; dead/cancelled waiters are auto-cleaned).
 
 ## Forwarding Local Secrets Safely
 
