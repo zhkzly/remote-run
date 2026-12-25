@@ -1,7 +1,7 @@
 {
   "name": "remote-run",
   "displayName": "remote-run",
-  "version": "3.0.3",
+  "version": "3.0.4",
   "description": "Zero-remote-install SSH GPU/CPU job runner, safe manifest sync, workspace ssh, and loopback tunneling for developers and coding agents.",
   "author": {
     "name": "zhkzly"
