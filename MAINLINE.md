@@ -2,7 +2,7 @@
 
 **Plan Epoch**: `v3`
 **Constraint Anchor**: `CONSTRAINTS.md`
-**Active**: *(v3.0.4 released on main)*
+**Active**: *(v3.1.0 released on main)*
 **Active Detour**: *(none)*
 
 ### Roadmap (v3 Clean-Break Complete Refactor)
