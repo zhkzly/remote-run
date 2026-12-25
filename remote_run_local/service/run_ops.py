@@ -396,8 +396,6 @@ def op_pull(
 
     if not targets:
         raise ValueError("Specify path(s) to pull (e.g. `remote-run pull outputs/ckpt.pt`), or pass `--run [TARGET]`")
-    if exclude:
-        raise ValueError("--exclude is only supported with --run")
     shared_flags = [t.startswith("shared:") for t in targets]
     if any(shared_flags) and not all(shared_flags):
         raise ValueError("Cannot mix `shared:<path>` and workspace paths in a single pull command")
@@ -420,6 +418,7 @@ def op_pull(
             paths=clean_paths,
             workspace=ws,
             max_file_mib=max_file_mib,
+            exclude=list(exclude),
             force=force,
         )
 
@@ -432,6 +431,7 @@ def op_pull(
         paths=clean_paths,
         workspace=ws,
         max_file_mib=max_file_mib,
+        exclude=list(exclude),
         force=force,
     )
 
@@ -665,6 +665,7 @@ def op_ssh(
         res = transport.ssh_exec_passthrough(
             host,
             remote_cmd,
+            forward_stdin=True,
             timeout_sec=t_lim,
             capture_bounded=capture_bounded,
         )

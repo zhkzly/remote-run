@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests._helpers import CLI_PY, ROOT, init_git_repo, install_fake_ssh_tmux, make_e2e_env, make_exec
 
 
-def _run_cli(args: list[str], *, cwd: Path, env: dict[str, str], check_json: bool = True):
-    proc = subprocess.run([*CLI_PY, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=45)
+def _run_cli(args: list[str], *, cwd: Path, env: dict[str, str], check_json: bool = True, input_text: str | None = None):
+    proc = subprocess.run([*CLI_PY, *args], cwd=cwd, env=env, input=input_text, capture_output=True, text=True, timeout=45)
     data = json.loads(proc.stdout) if check_json and proc.stdout.strip().startswith("{") else None
     return proc, data
 
@@ -527,6 +527,64 @@ class CliE2ETests(unittest.TestCase):
             p_bad_dd, d_bad_dd = _run_cli(["--", "echo", "hi"], cwd=repo, env=env)
             self.assertEqual(p_bad_dd.returncode, 2)
             self.assertNotIn("`None`", d_bad_dd["error"])
+
+            # 10) ssh forwards non-TTY local stdin in both raw & --json modes (even with -e staging)
+            p_in_raw, _ = _run_cli(
+                ["ssh", "gpu1", "-e", "STDIN_TAG=TAG42", "--", sys.executable, "-"],
+                cwd=repo, env=env, check_json=False,
+                input_text="import os; print('RAW_STDIN:' + os.environ['STDIN_TAG'])\n",
+            )
+            self.assertEqual(p_in_raw.returncode, 0, p_in_raw.stderr)
+            self.assertEqual(p_in_raw.stdout.strip(), "RAW_STDIN:TAG42")
+
+            p_in_json, d_in_json = _run_cli(
+                ["ssh", "gpu1", "--json", "--", sys.executable, "-"],
+                cwd=repo, env=env,
+                input_text="print('JSON_STDIN_OK')\n",
+            )
+            self.assertEqual(p_in_json.returncode, 0, p_in_json.stdout + p_in_json.stderr)
+            self.assertEqual(d_in_json["data"]["stdout"].strip(), "JSON_STDIN_OK")
+
+            # 11) pull --exclude skips nested weights/dirs in workspace and shared modes
+            p_mk, _ = _run_cli(
+                [
+                    "ssh", "gpu1", "--",
+                    "mkdir -p exp_out/arms/a1 exp_out/logs && "
+                    "printf '{\"ok\":1}' > exp_out/arms/a1/report.json && "
+                    "printf 'WEIGHTS' > exp_out/arms/a1/best.pt && "
+                    "printf 'DBG' > exp_out/logs/debug.txt",
+                ],
+                cwd=repo, env=env, check_json=False,
+            )
+            self.assertEqual(p_mk.returncode, 0, p_mk.stderr)
+            p_pex, d_pex = _run_cli(
+                ["pull", "--force", "--exclude", "*.pt", "--exclude", "logs/", "exp_out"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_pex.returncode, 0, p_pex.stdout + p_pex.stderr)
+            self.assertEqual(d_pex["data"]["pulled_count"], 1)
+            self.assertTrue((repo / "exp_out" / "arms" / "a1" / "report.json").is_file())
+            self.assertFalse((repo / "exp_out" / "arms" / "a1" / "best.pt").exists())
+            self.assertFalse((repo / "exp_out" / "logs" / "debug.txt").exists())
+            self.assertIn("exp_out/arms/a1/best.pt", d_pex["data"]["skipped_excluded"])
+            self.assertIn("exp_out/logs/debug.txt", d_pex["data"]["skipped_excluded"])
+
+            sh_src = base / "sh_src"
+            sh_src.mkdir()
+            (sh_src / "meta.json").write_text('{"s":1}\n', encoding="utf-8")
+            (sh_src / "huge.bin").write_bytes(b"BIG")
+            p_pshd, _ = _run_cli(["push", str(sh_src), "bundle"], cwd=repo, env=env)
+            self.assertEqual(p_pshd.returncode, 0, p_pshd.stdout + p_pshd.stderr)
+            sh_dst = base / "sh_pulled"
+            p_sh_ex, d_sh_ex = _run_cli(
+                ["pull", "--force", "--exclude", "*.bin", "--dest", str(sh_dst), "shared:bundle"],
+                cwd=repo, env=env,
+            )
+            self.assertEqual(p_sh_ex.returncode, 0, p_sh_ex.stdout + p_sh_ex.stderr)
+            self.assertEqual(d_sh_ex["data"]["pulled_count"], 1)
+            self.assertTrue((sh_dst / "bundle" / "meta.json").is_file())
+            self.assertFalse((sh_dst / "bundle" / "huge.bin").exists())
+            self.assertIn("bundle/huge.bin", d_sh_ex["data"]["skipped_excluded"])
 
     def test_skill_contract_budget_and_zero_pii(self) -> None:
         skill_md = ROOT / "skills" / "remote-run" / "SKILL.md"

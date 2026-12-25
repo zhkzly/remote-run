@@ -34,7 +34,7 @@ PYTHONUNBUFFERED = "1"
 
 ### 2. Project Config: `.remote-run.toml` & `.remote-run.local.toml`
 
-- `.remote-run.toml`: team-shared settings (`project`, relative `path`, `[env]`, `[sync]`). Safe to commit (personal keys like `host`/`gpus`/`venv`/`workspace` are rejected).
+- `.remote-run.toml`: team-shared settings (`project`, relative `path`, `[env]`, `[sync]`). Safe to commit (personal keys like `host`/`gpus`/`venv`/`workspace` are rejected). Under `[sync]`, Git-tracked files inside `preserve` directories are allowed when explicitly excluded via `[sync].exclude` (e.g. `exclude = ["experiments/runs/"]`).
 - `.remote-run.local.toml`: developer-local overrides (`host`, `gpus`, `venv`, `workspace`, `path`, `[env]`, `[sync]`, automatically added to `.git/info/exclude` when created via `remote-run init`; manual creation does not edit `.git/info/exclude`). Also supports `[hosts.<name>]` per-host subtables (`gpus`, `venv`, `workspace`, `path`, `[hosts.<name>.env]`).
 
 See [examples/](../examples/).
@@ -98,8 +98,8 @@ remote-run logs --wait eval
 | `remote-run cancel [TARGET]` | Graceful `SIGTERM` -> `SIGKILL` cancellation of PGID & lock release |
 | `remote-run sync [-n]` | Explicit workspace sync (manifest hash, ghost pruning, active-run guard) |
 | `remote-run push <src> [<dest>] [--to-workspace] [--overwrite\|--force]` | Push dataset/weights into `shared/` or workspace via rsync |
-| `remote-run pull <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe; `--max-file-mib` skips oversized artifacts under `--run`, errors on explicit file pull) |
-| `remote-run ssh [HOST] [--path P] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` with configured `path` layers (e.g., `~/.local/bin` for `uv`) honored in `venv/bin > path > $PATH` order (`--timeout SEC`, `0` = unlimited, default `60`, printing a stderr hint on expiry; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
+| `remote-run pull [--exclude PAT] <rel>... \| shared:<rel>... \| --run [TARGET]` | Atomically pull workspace/shared files or run bundle (`O_NOFOLLOW` safe; `--exclude PAT` skips matching files across all modes, e.g. `--exclude '*.pt'`; `--max-file-mib` skips oversized artifacts under `--run`, errors on explicit file pull) |
+| `remote-run ssh [HOST] [--path P] [-- <cmd...>]` | Interactive TTY shell or passthrough command in workspace + `venv` with configured `path` layers (e.g., `~/.local/bin` for `uv`) honored in `venv/bin > path > $PATH` order; forwards non-TTY local stdin (pipes / `<<'PY'` heredocs) (`--timeout SEC`, `0` = unlimited, default `60`, printing a stderr hint on expiry; a single quoted shell string runs in `bash` like OpenSSH, while multi-arg `-- cmd arg1 arg2` runs via `exec`) |
 | `remote-run tunnel [HOST] <PORT\|L:R>...` | Foreground `127.0.0.1`-only SSH port forwarding |
 | `remote-run config [-g SPEC]` | Inspect effective redacted config and precedence sources |
 | `remote-run clean [--days N] [--apply]` | Dry-run or prune terminal runs older than N days |

@@ -272,11 +272,19 @@ def build_sync_manifest(
         untracked_raw = _plain_collect_tree(repo_root)
 
     for rel in tracked_raw:
-        for rdir in reserved_dirs:
-            if rel == rdir or rel.startswith(rdir + "/") or rdir.startswith(rel + "/"):
+        for sdir in shared_dirs:
+            if rel == sdir or rel.startswith(sdir + "/") or sdir.startswith(rel + "/"):
                 raise ValueError(
-                    f"Tracked path {rel!r} conflicts with reserved remote directory {rdir!r} "
-                    "(remove it from Git or from [sync].preserve / [sync].shared)"
+                    f"Tracked path {rel!r} conflicts with shared remote directory {sdir!r} "
+                    "(remove it from Git or from [sync].shared)"
+                )
+        for pdir in preserves:
+            if rel == pdir or rel.startswith(pdir + "/") or pdir.startswith(rel + "/"):
+                if any(match_pattern(rel, pat) for pat in excludes):
+                    continue
+                raise ValueError(
+                    f"Tracked path {rel!r} conflicts with preserved remote directory {pdir!r} "
+                    f"(exclude it via [sync].exclude = [{pdir + '/'!r}], or remove it from Git / [sync].preserve)"
                 )
 
     files_to_send: list[str] = []
@@ -313,11 +321,11 @@ def build_sync_manifest(
             if is_tracked:
                 blocked_tracked.append(rel)
             return
-        if _matches_prefix_tree(rel, reserved_dirs):
-            return
         if any(match_pattern(rel, pat) for pat in excludes):
             if is_tracked:
                 excluded_tracked.append(rel)
+            return
+        if _matches_prefix_tree(rel, reserved_dirs):
             return
 
         check_no_symlink_parents(rel)
@@ -831,6 +839,8 @@ def pull_files(
         raise ValueError("max_file_mib must be a non-negative integer")
 
     payload: dict = {"mode": mode, "max_file_mib": max_file_mib}
+    if exclude:
+        payload["exclude"] = list(exclude)
     if mode in ("workspace", "shared"):
         if not paths:
             raise ValueError(f"{mode} pull requires at least one relative path")
@@ -842,8 +852,6 @@ def pull_files(
         if not run_id:
             raise ValueError("run pull requires a run_id")
         payload["run_id"] = run_id
-        if exclude:
-            payload["exclude"] = list(exclude)
 
     meta = ssh_call(host, "pull_stage", payload, timeout=180)
     stage_id = meta.get("stage_id", "")
@@ -909,4 +917,6 @@ def pull_files(
         result["workdir"] = meta["workdir"]
     if meta.get("skipped_artifacts"):
         _assign_bounded_list(result, "skipped_artifacts", meta["skipped_artifacts"])
+    if meta.get("skipped_excluded"):
+        _assign_bounded_list(result, "skipped_excluded", meta["skipped_excluded"])
     return result

@@ -301,6 +301,41 @@ def _remove_pull_stage(root: Path, stage_id: str) -> dict:
     return {"cleaned": True}
 
 
+def _match_pull_exclude(rel: str, rel_sub: str, validated_excludes: list[str]) -> str | None:
+    if not validated_excludes:
+        return None
+    name = rel.rsplit("/", 1)[-1]
+    for pat in validated_excludes:
+        if match_pattern(rel, pat) or (rel_sub and match_pattern(rel_sub, pat)):
+            return pat
+        if "/" not in pat and match_pattern(name, pat):
+            return pat
+    return None
+
+
+def _filter_pull_items(
+    items: list[tuple[str, str]],
+    raw_paths: list[str],
+    validated_excludes: list[str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    if not validated_excludes:
+        return items, []
+    norm_roots = [rel_path(p, "pull path") for p in raw_paths]
+    kept: list[tuple[str, str]] = []
+    skipped: list[str] = []
+    for src_kind, rel in items:
+        rel_sub = ""
+        for root_p in norm_roots:
+            if rel.startswith(root_p + "/"):
+                rel_sub = rel[len(root_p) + 1:]
+                break
+        if _match_pull_exclude(rel, rel_sub, validated_excludes) is not None:
+            skipped.append(rel)
+        else:
+            kept.append((src_kind, rel))
+    return kept, skipped
+
+
 def _collect_run_job_files(
     job: Path,
     *,
@@ -333,7 +368,7 @@ def _collect_run_job_files(
             rel_art = item.relative_to(art_root).as_posix()
             rel_job = f"artifacts/{rel_art}"
             size = item.stat().st_size
-            matched_pat = next((pat for pat in validated_excludes if match_pattern(rel_art, pat)), None)
+            matched_pat = _match_pull_exclude(rel_art, "", validated_excludes)
             if matched_pat is not None:
                 skipped.append({"path": rel_job, "size_bytes": size, "reason": f"excluded:{matched_pat}"})
                 continue
@@ -354,6 +389,7 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
     if max_mib < 0:
         raise ValueError("max_file_mib must be a non-negative integer")
     max_bytes = max_mib * 1024 * 1024
+    validated_excludes = [validate_pattern(p, "pull.exclude") for p in (payload.get("exclude") or ())]
 
     stage_root = root / "pull-stages"
     private_directory(stage_root)
@@ -373,6 +409,7 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
         if not raw_paths:
             raise ValueError("Shared pull requires at least one relative path")
         items = _collect_pinned_tree(sroot, raw_paths, remote_root=root, require_non_empty_dir=True)
+        items, skipped_excluded = _filter_pull_items(items, raw_paths, validated_excludes)
         rsync_info = remote_rsync_info(trusted_path)
         stage_dir = Path(tempfile.mkdtemp(prefix="stage-", dir=stage_root))
         staged: list[str] = []
@@ -385,7 +422,7 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
         except BaseException:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
-        return {
+        out_shared: dict = {
             "mode": "shared",
             "host": payload.get("host", {}).get("name", ""),
             "stage_id": stage_dir.name,
@@ -393,6 +430,9 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
             "staged_files": staged,
             "rsync": rsync_info,
         }
+        if skipped_excluded:
+            out_shared["skipped_excluded"] = skipped_excluded
+        return out_shared
 
     if mode == "workspace":
         ws_info = payload.get("workspace") or {}
@@ -421,6 +461,7 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
         items = _collect_pinned_tree(
             wroot, raw_paths, remote_root=root, shared_root=sroot, registered_shares=reg_shares,
         )
+        items, skipped_excluded = _filter_pull_items(items, raw_paths, validated_excludes)
         rsync_info = remote_rsync_info(trusted_path)
         stage_dir = Path(tempfile.mkdtemp(prefix="stage-", dir=stage_root))
         staged = []
@@ -440,7 +481,7 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
         except BaseException:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
-        return {
+        out_ws: dict = {
             "mode": "workspace",
             "workdir": str(wroot),
             "stage_id": stage_dir.name,
@@ -448,6 +489,9 @@ def pull_stage_worker(root: Path, payload: dict, trusted_path: str) -> dict:
             "staged_files": staged,
             "rsync": rsync_info,
         }
+        if skipped_excluded:
+            out_ws["skipped_excluded"] = skipped_excluded
+        return out_ws
 
     # mode == "run"
     job = root / "runs" / identifier(payload["run_id"], "run_id")

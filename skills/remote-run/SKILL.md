@@ -22,8 +22,8 @@ Zero-remote-install SSH compute offload (`CLI > Project > Host`). Keeps code, Gi
 - `remote-run logs [last|run_id|label] [-f|--wait|--wait-sec N|--tail BYTES]`
 - `remote-run cancel [TARGET] [--grace SEC]`
 - `remote-run sync [-n]`, `remote-run push <src> [<dest>] [--to-workspace]`
-- `remote-run pull [--force] <rel>... | shared:<rel>... | --run [TARGET]`
-- `remote-run ssh [HOST] [--timeout SEC] [--path P] [-- <cmd...>]` (batch probes to reuse mux, cwd, path, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
+- `remote-run pull [--force] [--exclude PAT] <rel>... | shared:<rel>... | --run [TARGET]`
+- `remote-run ssh [HOST] [--timeout SEC] [--path P] [-- <cmd...>]` (forwards non-TTY stdin; batch probes for mux, cwd, path, venv & env), `remote-run tunnel [HOST] <PORT|L:R>...`
 - `remote-run config`, `remote-run clean [--days N] [--apply]`, `remote-run host ls|rm <H>`
 
 ## Automation Rules

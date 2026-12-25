@@ -77,6 +77,26 @@ class TransferTests(unittest.TestCase):
                 transfer.build_sync_manifest(
                     repo, in_git=True, sync_policy={"exclude": [], "preserve": [], "shared": [], "max_untracked_mib": 10},
                 )
+            (repo / "badlink").unlink()
+
+            # Tracked file under [sync].preserve fails with [sync].exclude hint unless excluded; [sync].shared stays strict
+            (repo / "runs" / "exp1").mkdir(parents=True)
+            (repo / "runs" / "exp1" / "report.md").write_text("# ok\n", encoding="utf-8")
+            git(repo, "add", "runs/exp1/report.md")
+            git(repo, "-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-qm", "track report")
+            with self.assertRaisesRegex(ValueError, r"\[sync\]\.exclude"):
+                transfer.build_sync_manifest(
+                    repo, in_git=True, sync_policy={"exclude": [], "preserve": ["runs"], "shared": [], "max_untracked_mib": 10},
+                )
+            man_ok = transfer.build_sync_manifest(
+                repo, in_git=True, sync_policy={"exclude": ["runs/"], "preserve": ["runs"], "shared": [], "max_untracked_mib": 10},
+            )
+            self.assertNotIn("runs/exp1/report.md", man_ok["files"])
+            self.assertIn("runs/exp1/report.md", man_ok["excluded_tracked"])
+            with self.assertRaisesRegex(ValueError, r"\[sync\]\.shared"):
+                transfer.build_sync_manifest(
+                    repo, in_git=True, sync_policy={"exclude": ["runs/"], "preserve": [], "shared": ["runs"], "max_untracked_mib": 10},
+                )
 
     def test_sync_ghost_prune_push_and_unlimited_pull(self) -> None:
         with tempfile.TemporaryDirectory() as td:

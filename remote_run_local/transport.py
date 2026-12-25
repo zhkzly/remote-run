@@ -16,6 +16,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -445,12 +446,20 @@ def _drain_fd(fd: int, on_chunk, *, max_reads: int = 16) -> bool:
     return False
 
 
+def _can_inherit_local_stdin() -> bool:
+    try:
+        return (not sys.stdin.isatty()) and (sys.stdin.fileno() >= 0)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _run_subprocess(
     argv: list[str],
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     stdin_bytes: bytes | None = None,
+    inherit_stdin: bool = False,
     timeout: float | None = None,
     idle_timeout: float | None = None,
     lease=None,
@@ -464,11 +473,16 @@ def _run_subprocess(
     started = time.monotonic()
     deadline = None if timeout is None else (started + float(timeout))
     last_activity = started
+    stdin_arg = (
+        subprocess.PIPE
+        if stdin_bytes is not None
+        else (None if inherit_stdin else subprocess.DEVNULL)
+    )
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
         env=env,
-        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdin=stdin_arg,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -638,6 +652,7 @@ def ssh_exec_passthrough(
     remote_command: str,
     *,
     stdin_bytes: bytes | None = None,
+    forward_stdin: bool = False,
     timeout_sec: float = 60.0,
     capture_bounded: bool = False,
     max_output_bytes: int = 32768,
@@ -645,10 +660,12 @@ def ssh_exec_passthrough(
 ) -> dict:
     """Execute one remote command directly over OpenSSH (raw passthrough or bounded JSON capture)."""
     argv = [*build_ssh_argv(host, control_mode=control_mode), host["ssh"], remote_command]
+    use_local_stdin = bool(forward_stdin and stdin_bytes is None and _can_inherit_local_stdin())
     if capture_bounded:
         res = _run_subprocess(
             argv,
             stdin_bytes=stdin_bytes,
+            inherit_stdin=use_local_stdin,
             timeout=timeout_sec,
             max_stdout_bytes=max_output_bytes,
             max_stderr_bytes=max_output_bytes,
@@ -661,9 +678,14 @@ def ssh_exec_passthrough(
 
     # Human raw streaming: inherit stdout/stderr directly with local PGID timeout cleanup.
     started = time.monotonic()
+    stdin_arg = (
+        subprocess.PIPE
+        if stdin_bytes is not None
+        else (None if use_local_stdin else subprocess.DEVNULL)
+    )
     proc = subprocess.Popen(
         argv,
-        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdin=stdin_arg,
         start_new_session=True,
     )
     writer = None

@@ -202,7 +202,7 @@ def _build_parser() -> _JsonAwareParser:
     p_pull.add_argument("--workspace", default="", help="Workspace slug")
     p_pull.add_argument("-a", "--all", action="store_true", help="Search all projects when resolving `--run`")
     p_pull.add_argument("--max-file-mib", type=int, default=0, help="Per-file MiB limit (0 = unlimited)")
-    p_pull.add_argument("--exclude", action="append", default=[], help="Glob exclude for `--run` artifacts")
+    p_pull.add_argument("--exclude", action="append", default=[], help="Glob exclude pattern (repeatable; skips matching files)")
     p_pull.add_argument("--force", action="store_true", help="Allow overwriting existing local files")
 
     p_ssh = sub.add_parser("ssh", parents=[common], help="Open workspace SSH shell or run direct passthrough command")
