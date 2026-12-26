@@ -19,16 +19,20 @@ Think of it as a zero-daemon mini-Slurm + manifest `rsync` + `tmux` over plain O
 
 Runs stay alive inside remote `tmux` after your laptop sleeps or shuts down, queued jobs automatically take over in strict `(-priority, queue_seq)` order, and `remote-run logs` / `remote-run pull` reconnect cleanly when you come back.
 
-## Why `remote-run` Instead of Raw `ssh` / `scp` / `tmux`?
+## Why `remote-run` vs. Raw `ssh` or Remote-SSH / Built-in Agent Remotes?
 
-| Pain point | Raw `ssh` / `scp` / `tmux` | `remote-run` v3.1 |
-| :--- | :--- | :--- |
-| **GPU contention & overnight queues** | Guess from `nvidia-smi`, hit OOM mid-run, or manually babysit sequential runs | Atomic `flock` GPU locks + `--gpu auto[:N]` (ordered by free VRAM) + fail-fast by default, or `--queue [--priority low\|normal\|high\|N]` for zero-daemon deterministic queuing |
-| **Code sync & secret leaks** | Hand-rolled `rsync`/`scp`; easy to leak `.env` or stomp remote checkpoints | Git-manifest incremental sync; `.env*`/credentials/symlinks hard-excluded; active-run guard, ghost-only prune, and `[sync].preserve` + `exclude` |
-| **Multi-worktree experiments** | Manual remote folders; parallel branches overwrite each other | Linked Git worktrees inherit `.remote-run.local.toml` and map automatically to isolated remote workspaces while sharing `shared/` data |
-| **Disconnects & leaked VRAM** | Dropped SSH kills runs; orphan child processes keep holding GPUs | Detached `tmux` survives laptop close/reboot; `cancel` drains the full PGID tree before releasing GPU locks |
-| **Venvs, stdin & artifact pulls** | Fragile inline shell strings; secrets exposed in `ps`/argv; manual `scp` | Auto-activated `venv` + `path`; `-e VAR` via stdin (never in argv/`ps`); `ssh -- <cmd>` forwards local stdin/heredocs; atomic `pull --exclude PAT` with no silent size cap |
-| **Human & AI agent UX** | Unstructured stdout mixed with SSH banners/warnings | Colored TTY tables (`NO_COLOR`-aware) + auto-JSON `{"ok","status","data","next","error"}` on non-TTY, strict `0/1/2` exits, and a single **2.4 KB** `SKILL.md` |
+| Dimension | Raw `ssh` / `rsync` / `tmux` | Remote-SSH / Running Claude Code or Codex on the GPU Box / Cloud Sandboxes | `remote-run` v3.1 (Local Agent + Remote Compute) |
+| :--- | :--- | :--- | :--- |
+| **Where code, Git, API keys & MCP live** | Local, but hand-rolled `rsync` easily leaks `.env` or stomps remote checkpoints | **On the remote box (or vendor cloud)** — requires installing the agent, OAuth/API keys, Git keys, proxies, and MCP tools on every GPU host; cloud sandboxes can't access your own GPUs/datasets | **Strictly on your laptop** — zero agent or package install on GPU hosts; `.env*`/keys never leave local disk; `-e VAR` forwarded via stdin only |
+| **Multi-host & multi-worktree experiments** | Manual remote paths; parallel branches overwrite each other | Bound to one remote machine per session; switching across desktop / lab / WSL2 / rented GPUs means duplicating repos & agent sessions | **One local repo + worktrees → any host** (`--host gpu1\|gpu2`); linked worktrees inherit config and auto-isolate remotely while sharing `shared/` data |
+| **GPU contention & overnight queues** | Guess from `nvidia-smi`, hit OOM mid-run, or manually babysit sequential runs | No GPU lock or queue — parallel agent sessions or worktrees on the same box silently grab `cuda:0` and OOM-crash each other | **Atomic `flock` GPU locks + `--gpu auto[:N]`** (by free VRAM) + fail-fast by default, or **`--queue [--priority low\|normal\|high\|N]`** for zero-daemon deterministic queuing |
+| **Disconnects & leaked VRAM** | Dropped SSH kills jobs; orphan child processes hold VRAM | Closing your laptop or flaky SSH breaks the remote session unless manually wrapped in `tmux`; stuck child procs leak VRAM | **Detached `tmux` + PGID-tree `cancel`** — submit, close your laptop, and reconnect with `ps`/`logs`/`pull` anytime; `cancel` drains the full process tree before releasing locks |
+| **Agent reliability & token cost** | Agents burn turns quoting fragile `ssh`/`rsync` bash strings and parsing noisy banners | Full remote shell, but blocked on firewalled/air-gapped lab GPUs and duplicates agent state across machines | **Auto-JSON (`{"ok","status","data","next","error"}`) + `0/1/2` exits + single 2.4 KB `SKILL.md`** — deterministic 1-line check/queue/wait/pull; `ssh -- <cmd>` forwards stdin/heredocs; atomic `pull --exclude PAT` |
+
+**When to pick what:**
+- **Use `remote-run`** if your editor, Git, proxies, MCP servers, and AI agent (Claude Code / Codex / OpenCode) live on your laptop and you treat 1+ personal, lab, WSL2, or rented Linux GPU boxes as **zero-install compute engines** with real GPU locking and queuing.
+- **Use VS Code Remote-SSH / running the agent directly on the server** if you work exclusively on one persistent server that already has full internet/API access and you don't mind keeping your code, Git keys, and agent credentials there.
+- **Use Slurm / Kubernetes** for multi-tenant shared clusters with formal quotas and job preemption (`remote-run` stays deliberately zero-daemon).
 
 ## How It Works
 

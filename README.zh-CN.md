@@ -19,16 +19,20 @@
 
 提交后合盖休眠或关机都不影响远端 `tmux` 运行：排队任务会按严格的 `(-priority, queue_seq)` 顺序自动接力，开机后直接 `remote-run ps` / `logs` / `pull` 接回结果。
 
-## 为什么不用裸 `ssh` / `scp` / `tmux`？
+## 相比裸 `ssh`、Remote-SSH 与 Claude / Codex 远端模式有什么区别？
 
-| 常见痛点 | 裸 `ssh` / `scp` / `tmux` | `remote-run` v3.1 |
-| :--- | :--- | :--- |
-| **撞卡 OOM 与过夜排队** | 靠 `nvidia-smi` 肉眼抢卡，随时撞车或手动盯梢串行实验 | `flock` 原子 GPU 锁 + `--gpu auto[:N]`（按空闲显存优先）；默认遇忙快速失败，加 `--queue [--priority low\|normal\|high\|N]` 零守护进程确定性排队 |
-| **代码同步与密钥泄漏** | 手拼 `rsync`/`scp`，容易误传 `.env` 或覆盖远端 checkpoint | 基于 Git manifest 增量同步；硬排除 `.env*`/凭证/越界软链；活跃任务保护、幽灵文件清理，支持 `[sync].preserve` + `exclude` |
-| **多 Worktree 并行实验** | 手动维护远端目录，多分支极易互踩 | Linked worktree 自动继承 `.remote-run.local.toml`，按分支隔离远端工作区，大数据集共用 `shared/` |
-| **断线中断与残留显存** | SSH 超时直接杀任务，孤儿进程占满显存 | 原生 `tmux` 脱离会话运行，本地关机不断连；`cancel` 按 PGID 清空整棵进程树后再释放锁 |
-| **环境、stdin 与拉回产物** | 反复拼接 shell 字符串，密钥进 `ps`/argv，手动 `scp` | 自动激活 `venv` 与 `path`；`-e VAR` 经 stdin 注入（不进 argv/`ps`）；`ssh -- <cmd>` 透传本地 stdin/heredoc；原子 `pull --exclude PAT` 无静默截断 |
-| **人类与 AI Agent 双模** | 杂乱文本与 SSH 横幅混在一起，难以稳定解析 | TTY 彩色表格（兼容 `NO_COLOR`）；非 TTY 自动输出统一 JSON 信封 `{"ok","status","data","next","error"}`，严格 `0/1/2` 退出码与 **2.4 KB** 单文件 `SKILL.md` |
+| 对比维度 | 裸 `ssh` / `rsync` / `tmux` | Remote-SSH / 直接在 GPU 机跑 Claude Code·Codex / 云端沙箱 | `remote-run` v3.1（本地 Agent + 远端算力） |
+| :--- | :--- | :--- | :--- |
+| **代码、Git、API Key 与 MCP 在哪** | 留在本地，但手拼 `rsync` 极易漏传 `.env` 或覆盖远端 checkpoint | **留在远端或云端**——每台算力机都要装 Agent、配代理/API Key/Git 密钥/MCP（实验室/共享机往往不通外网或不安全）；云端沙箱（如 Codex Cloud）无法访问你的本地显卡与私有数据 | **严格留在本地笔记本**——远端零安装 Agent 与依赖；硬排除 `.env*`/凭证；`-e VAR` 仅走 SSH stdin 注入 |
+| **多算力机切换与多 Worktree 并行** | 手动维护远端目录，多分支极易互踩 | 一个会话绑死一台服务器；在台式机 / 实验室机 / WSL2 / 租卡机之间切换要反复同步仓库和重开 Agent 会话 | **一套本地仓库 + Worktree 调度任意主机**（`--host gpu1\|gpu2`）；Linked worktree 自动按分支隔离远端工作区并共用 `shared/` 数据 |
+| **撞卡 OOM 与过夜排队** | 靠 `nvidia-smi` 肉眼抢卡，随时撞车或手动盯梢串行实验 | 没有 GPU 锁和排队——多个 Agent 会话或并行实验同时跑在同一台机器上会互相抢占 `cuda:0` 导致 OOM | **`flock` 原子 GPU 锁 + `--gpu auto[:N]`**（按空闲显存优先）；默认遇忙快速失败，加 **`--queue [--priority low\|normal\|high\|N]`** 零守护进程严格排队 |
+| **合盖断连与残留显存** | SSH 断线直接杀任务，孤儿进程占满显存 | 合盖或网络波动容易打断远端 Agent 会话（除非手动套 `tmux`），强杀后子进程易残留显存 | **脱离式 `tmux` + 整棵 PGID 树 `cancel`**——提交后直接合盖/关机，开机 `ps`/`logs`/`pull` 随时接回；取消先清干净子进程再放锁 |
+| **Agent 稳定性与 Token 消耗** | Agent 频繁浪费轮次拼接脆弱的 `ssh`/`rsync` 引号转义并解析杂乱输出 | 交互自由，但受限于远端网络环境且缺少结构化状态协议 | **非 TTY 自动 JSON（`0/1/2` 退出码）+ 2.4 KB 单文件 `SKILL.md`**——查卡/排队/等结果/拉产物一步到位；`ssh -- <cmd>` 透传 stdin/heredoc；原子 `pull --exclude PAT` |
+
+**怎么选最合适：**
+- **选 `remote-run`**：你的编辑器、Git、网络代理、MCP 工具与 AI Agent（Claude Code / Codex / OpenCode）都在本地笔记本上，只想把一台或多台个人台式机、WSL2 显卡机、实验室服务器或按小时租来的云 GPU 当成**零安装的算力后端**，且需要可靠的 GPU 防撞锁和过夜排队。
+- **选 VS Code Remote-SSH / 直接在服务器上装 Claude Code·Codex**：你长期只在一台固定服务器开发、该机器能稳定直连模型 API，且不介意把源码、Git 密钥和 Agent 凭证全部放在服务器上。
+- **选 Slurm / Kubernetes**：多人共享集群需要配额计费与抢占式调度（`remote-run` 刻意保持零守护进程，不替代集群调度器）。
 
 ## 工作原理
 
