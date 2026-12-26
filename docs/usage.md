@@ -50,7 +50,18 @@ remote-run logs -f ddp-exp
 remote-run pull outputs/best.pt
 ```
 
-### 2. Parallel Git Worktrees (Zero Collision)
+### 2. Unattended Overnight Queue (`--queue --priority`)
+
+Queue multiple experiments onto busy GPUs without a daemon or open laptop connection. Waiters advance automatically inside `tmux` in strict `(-priority, queue_seq)` order without preempting active runs:
+
+```bash
+remote-run run -d -g 0 --label sft-base -- python train.py --lr 1e-4
+remote-run run -d -g 0 --queue --label sft-ablation -- python train.py --lr 3e-4
+remote-run run -d -g 0 --queue --priority high --label eval-urgent -- python eval.py
+remote-run ps                     # eval-urgent is queued #1(high), ahead of sft-ablation (#2)
+```
+
+### 3. Parallel Git Worktrees (Zero Collision)
 
 Each linked Git worktree automatically inherits the main checkout's `.remote-run.local.toml` and maps to its own isolated remote workspace (`wt-<branch>-<hash>`), while sharing large datasets under `shared/`:
 
@@ -60,7 +71,7 @@ cd ../exp-ablation
 remote-run run -d --gpu auto --label ablation -- python train.py --lr 3e-4
 ```
 
-### 3. Passing Secrets Safely Without Leaving Your Laptop
+### 4. Passing Secrets Safely Without Leaving Your Laptop
 
 Export tokens locally and pass `-e VARNAME` without `=VALUE` so values never enter argv, shell history, or TOML files:
 
@@ -69,14 +80,14 @@ export HF_TOKEN=... WANDB_API_KEY=...
 remote-run run -d --gpu auto -e HF_TOKEN -e WANDB_API_KEY -- python train.py
 ```
 
-### 4. Loopback TensorBoard / Jupyter Forwarding
+### 5. Loopback TensorBoard / Jupyter Forwarding
 
 ```bash
 remote-run tunnel 6006            # forwards 127.0.0.1:6006 -> remote 127.0.0.1:6006
 remote-run tunnel 8889:8888       # custom local:remote loopback port mapping
 ```
 
-### 5. AI Coding Agent Loop (Claude Code / Codex / OpenCode)
+### 6. AI Coding Agent Loop (Claude Code / Codex / OpenCode)
 
 ```bash
 remote-run skill install          # installs single 2.4 KB SKILL.md
@@ -92,7 +103,7 @@ remote-run logs --wait eval
 | :--- | :--- |
 | `remote-run init [opts]` | Interactive wizard or scripted `--host` / `--venv` setup |
 | `remote-run status [HOST] [-a] [-w]` | Read-only host, GPU, VRAM/util, flock, and active run summary (`-a` includes all hosts even inside a pinned repo) |
-| `remote-run run [opts] [--shell CMD \| -- <cmd...>]` | Sync + submit detached (`-d`) or foreground (`-f`/default) remote job (does not forward local stdin; use `--shell` or a script file for inline snippets) |
+| `remote-run run [opts] [--queue [--priority ...]] [--shell CMD \| -- <cmd...>]` | Sync + submit detached (`-d`) or foreground (`-f`/default) remote job, with optional deterministic GPU queuing (does not forward local stdin; use `--shell` or a script file for inline snippets) |
 | `remote-run ps [--host H] [-a]` | List runs on host (filtered to current repo unless `-a`) |
 | `remote-run logs [TARGET] [-f\|--wait\|--tail BYTES]` | Fetch tail (`--tail BYTES`, default `8192` bytes, not lines), block cleanly (`--wait` / `--wait-sec`), or live stream (`-f`) |
 | `remote-run cancel [TARGET]` | Graceful `SIGTERM` -> `SIGKILL` cancellation of PGID & lock release |

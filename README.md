@@ -2,55 +2,42 @@ English | [简体中文](README.zh-CN.md)
 
 # remote-run
 
-**Zero-remote-install SSH GPU/CPU compute offload for developers and AI coding agents (Claude Code, Codex, OpenCode).**
+**Zero-remote-install SSH GPU runner & deterministic priority queue for developers and AI coding agents (Claude Code, Codex, OpenCode).**
 
-Keep your editor, Git history, worktrees, and secrets strictly on your laptop — offload training, evals, and tests to any Linux or WSL2 GPU box over plain OpenSSH.
+Think of it as a zero-daemon mini-Slurm + manifest `rsync` + `tmux` over plain OpenSSH — keep your editor, Git history, worktrees, and secrets strictly on your laptop while offloading training, evals, and overnight experiments to any Linux or WSL2 GPU box.
 
-![Python 3.11+ local](https://img.shields.io/badge/local-Python%203.11%2B-3776AB?logo=python&logoColor=white)
+![Local Python 3.11+](https://img.shields.io/badge/local-Python%203.11%2B-3776AB?logo=python&logoColor=white)
 ![Remote Python 3.8+](https://img.shields.io/badge/remote-Python%203.8%2B-4B8BBE)
 ![Zero dependencies](https://img.shields.io/badge/deps-zero%20(stdlib)-2ea44f)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20WSL2%20%E2%86%92%20Linux%20%C2%B7%20WSL2-6e7681)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Release v3.1.0](https://img.shields.io/badge/release-v3.1.0-orange)
 
-> **v3.0.0**: Clean-break 2-file TOML config (`~/.config/remote-run.toml` + `.remote-run[.local].toml`), atomic `--gpu auto[:N]` locking, native workspace `ssh` & `tunnel`, unlimited `pull`, and auto-JSON agent output. Upgrading from v2? See the [v3 Migration Guide](docs/v3-migration.md).
-
 ## See It in 10 Seconds
 
-```text
-$ remote-run status
-gpu1 * (gpu1)  ready  [CPU:16, RAM:58.2/64.0G, Disk:412.5G free]
-  workspace: ~/.local/share/remote-run-v3/projects/my-llm/workspaces/default (synced)  venv:.venv [ok]
-GPU  Model                      VRAM Free      Util  Lock  Runs
-0    NVIDIA GeForce RTX 4090    23.4/24.0 GiB  0%    free  -
-1    NVIDIA GeForce RTX 4090    23.1/24.0 GiB  3%    free  -
+![remote-run v3.1 terminal demo](assets/demo.gif)
 
-$ remote-run run --gpu auto --label sft-v2 -- python train.py --epochs 3
-[r-20261220-101500-a1b2c3] completed  host=gpu1  gpus=0  exit=0  elapsed=12m08s
-
-$ remote-run pull outputs/best.pt        # atomic pull back into your local repo (no 10 MiB cap)
-$ remote-run ssh                         # drop into synced workspace with venv active
-$ remote-run tunnel 6006                 # 127.0.0.1-only loopback forward (TensorBoard / Jupyter)
-```
+Runs stay alive inside remote `tmux` after your laptop sleeps or shuts down, queued jobs automatically take over in strict `(-priority, queue_seq)` order, and `remote-run logs` / `remote-run pull` reconnect cleanly when you come back.
 
 ## Why `remote-run` Instead of Raw `ssh` / `scp` / `tmux`?
 
-| Pain point | Raw `ssh` / `scp` / `tmux` | `remote-run` v3 |
+| Pain point | Raw `ssh` / `scp` / `tmux` | `remote-run` v3.1 |
 | :--- | :--- | :--- |
-| **Code sync & secrets** | Hand-rolled `rsync`/`scp`; easy to leak `.env` or overwrite remote data | Git-manifest incremental sync; `.env*`/symlinks hard-excluded; active-run guard & ghost-only prune |
-| **Multi-worktree experiments** | Manual remote paths; parallel branches stomp each other | Automatic per-worktree remote isolation with shared config inheritance |
-| **GPU contention** | Guess from `nvidia-smi` and hit OOM mid-run | Atomic `flock` GPU locking + `--gpu auto[:N]` (ordered by free VRAM) + busy fail-fast / `--queue` |
-| **Disconnects & cleanup** | Dropped SSH kills runs; leaked child processes hold VRAM | Detached `tmux` sessions; `cancel` drains the full PGID tree before releasing GPU locks |
-| **Venvs & secret injection** | Fragile inline shell strings; secrets exposed in `ps` / argv | Auto-activated `venv`; `-e VAR` sent over stdin (never in argv/`ps`) — unlinked `0600` file for `ssh`, mode-`0600` `request.json` for `run` |
-| **Human & AI agent UX** | Unstructured stdout mixed with banners/warnings | Colored TTY tables (`NO_COLOR`-aware) + auto-JSON `{"ok","status","data","next","error"}` on non-TTY |
+| **GPU contention & overnight queues** | Guess from `nvidia-smi`, hit OOM mid-run, or manually babysit sequential runs | Atomic `flock` GPU locks + `--gpu auto[:N]` (ordered by free VRAM) + fail-fast by default, or `--queue [--priority low\|normal\|high\|N]` for zero-daemon deterministic queuing |
+| **Code sync & secret leaks** | Hand-rolled `rsync`/`scp`; easy to leak `.env` or stomp remote checkpoints | Git-manifest incremental sync; `.env*`/credentials/symlinks hard-excluded; active-run guard, ghost-only prune, and `[sync].preserve` + `exclude` |
+| **Multi-worktree experiments** | Manual remote folders; parallel branches overwrite each other | Linked Git worktrees inherit `.remote-run.local.toml` and map automatically to isolated remote workspaces while sharing `shared/` data |
+| **Disconnects & leaked VRAM** | Dropped SSH kills runs; orphan child processes keep holding GPUs | Detached `tmux` survives laptop close/reboot; `cancel` drains the full PGID tree before releasing GPU locks |
+| **Venvs, stdin & artifact pulls** | Fragile inline shell strings; secrets exposed in `ps`/argv; manual `scp` | Auto-activated `venv` + `path`; `-e VAR` via stdin (never in argv/`ps`); `ssh -- <cmd>` forwards local stdin/heredocs; atomic `pull --exclude PAT` with no silent size cap |
+| **Human & AI agent UX** | Unstructured stdout mixed with SSH banners/warnings | Colored TTY tables (`NO_COLOR`-aware) + auto-JSON `{"ok","status","data","next","error"}` on non-TTY, strict `0/1/2` exits, and a single **2.4 KB** `SKILL.md` |
 
 ## How It Works
 
 ```mermaid
 flowchart LR
-    L["Laptop (Editor / Git / Secrets / Claude Code & Codex)"] -->|"OpenSSH ControlMaster + rsync"| R["Remote Linux / WSL2 (Ephemeral 52 KB Py3.8+ bundle · flock GPU locks · tmux · Isolated Workspaces)"]
+    L["Laptop (Editor · Git · Secrets · Claude Code / Codex / OpenCode)"] -->|"OpenSSH ControlMaster + rsync"| R["Remote Linux / WSL2 (Ephemeral 53.5 KB Py3.8+ bundle · flock GPU locks · Priority Queue · tmux · Isolated Workspaces)"]
 ```
 
-Nothing is installed or daemonized on the server. Every RPC ships an in-memory, stdlib-only Python 3.8+ bundle executed under `python3 -I -B`, and detached jobs run cleanly inside `tmux` with per-GPU `flock` isolation.
+Nothing is installed or daemonized on the server. Every RPC ships an in-memory, stdlib-only Python 3.8+ bundle executed under `python3 -I -B`, and detached jobs run inside native `tmux` with per-GPU `flock` locks and a crash-safe waiter turn gate.
 
 ## Install (30 Seconds)
 
@@ -72,27 +59,29 @@ ln -sf "$PWD/remote-run/bin/remote-run" ~/.local/bin/remote-run
 remote-run skill install
 ```
 
-Installs a single **2.4 KB** [SKILL.md](skills/remote-run/SKILL.md) with zero context bloat. Non-TTY invocations automatically return strict JSON envelopes with deterministic `0/1/2` exit codes.
+Installs a single **2.4 KB** [SKILL.md](skills/remote-run/SKILL.md) (also packaged with [.claude-plugin/plugin.json](.claude-plugin/plugin.json)) with zero idle schema bloat. Non-TTY invocations automatically return strict JSON envelopes with deterministic `0/1/2` exit codes.
 
 ## Quick Start
 
 ```bash
 # 1. Onboarding wizard (reads ~/.ssh/config read-only and probes GPUs)
 remote-run init
-# Or non-interactive:
+# Or scripted:
 remote-run init --host gpu1 --venv .venv
 
 # 2. Check hosts, GPUs, VRAM, locks, RAM/disk, and workspace state
 remote-run status              # or `remote-run status -w` / `remote-run status -a`
 
-# 3. Sync and run (foreground or detached)
+# 3. Sync and run (foreground, detached, or priority-queued on busy GPUs)
 remote-run run --gpu auto -- python train.py
-remote-run run -d --gpu auto --label exp1 -- python train.py
-remote-run logs -f exp1
+remote-run run -d --gpu auto --label sft-v2 -- python train.py
+remote-run run -d --gpu 0 --queue --priority high --label eval -- python eval.py
+remote-run ps                  # shows `queued #1(high)`, `queued #2`, `running`
+remote-run logs -f sft-v2
 
-# 4. Pull outputs, open a workspace shell, or forward a loopback port
-remote-run pull outputs/best.pt
-remote-run ssh
+# 4. Pull artifacts (with glob excludes), open a workspace shell, or forward a loopback port
+remote-run pull --exclude '*.tmp' outputs/best.pt
+remote-run ssh                 # or pipe scripts via `remote-run ssh -- python - <<'PY'`
 remote-run tunnel 6006
 ```
 
@@ -132,16 +121,17 @@ Team-shared sync rules and non-secret env vars live separately in committable `<
 
 ## Requirements
 
-- **Local**: Python 3.11+, OpenSSH `ssh`, `rsync` (zero third-party Python packages).
-- **Remote**: Linux or WSL2 with Python 3.8+, `tmux`, `bash`, `flock`, `rsync` (`nvidia-smi` for GPU hosts).
+- **Local**: macOS, Linux, or WSL2 with Python 3.11+, OpenSSH `ssh`, and `rsync` (zero third-party Python packages; native Windows local client is not yet supported).
+- **Remote**: Linux or WSL2 with Python 3.8+, `tmux`, `bash`, `flock`, and `rsync` (`nvidia-smi` for GPU hosts).
 
 ## Documentation
 
 - [CLI Usage, Workflows & Config Reference](docs/usage.md)
 - [Architecture & Security Guarantees](docs/architecture.md)
-- [v2 -> v3 Migration Guide](docs/v3-migration.md)
 - [Agent Skill (`SKILL.md`, 2.4 KB)](skills/remote-run/SKILL.md)
 - [Config Examples](examples/remote-run.global.example.toml)
+- [Upgrading from v2? v3 Migration Guide](docs/v3-migration.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## License
 
