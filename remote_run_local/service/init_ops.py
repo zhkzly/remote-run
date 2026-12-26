@@ -159,18 +159,15 @@ def op_init(
         host_name, chosen_ssh = _interactive_choose_host(hosts)
         if not ssh_target_str:
             ssh_target_str = chosen_ssh
-        existing = hosts.get(host_name)
-        if not root:
-            root = _prompt("Remote state root", (existing or {}).get("root", DEFAULT_REMOTE_ROOT))
-        if gpus_raw is None:
-            cur_g = existing.get("gpus") if existing else None
-            cur_disp = "none" if cur_g == [] else (",".join(str(x) for x in cur_g) if cur_g else "auto")
-            ans_g = _prompt("Allowed GPUs ('auto', '0,1', or 'none')", cur_disp)
-            gpus_raw = ans_g
         if repo_ctx is not None and not venv:
             ans_v = _prompt("Project remote virtualenv path (optional, e.g. .venv)", "")
             if ans_v:
                 venv = ans_v
+        if not root and gpus_raw is None:
+            print(
+                "Using default remote root and auto GPU discovery (override with --root / --gpus).",
+                file=sys.stderr,
+            )
     else:
         if not host_name:
             if ssh_target_str:

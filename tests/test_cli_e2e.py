@@ -39,6 +39,12 @@ class CliE2ETests(unittest.TestCase):
     def test_init_status_config_host_rm_and_human_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base, repo, env, cfg_file, remote_home = self._setup(td)
+            # Day-0 zero-config trial: status works with no global or repo config files
+            p_d0, env_d0 = _run_cli(["status", "gpu1"], cwd=repo, env=env)
+            self.assertEqual(p_d0.returncode, 0, p_d0.stderr)
+            self.assertEqual(env_d0["status"], "ready")
+            self.assertFalse(cfg_file.exists())
+
             p_init, env_init = _run_cli(
                 ["init", "--host", "gpu1", "--root", str(remote_home / "rr3"), "--venv", ".venv", "-y"],
                 cwd=repo, env=env,

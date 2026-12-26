@@ -67,17 +67,24 @@ Installs a single **2.4 KB** [SKILL.md](skills/remote-run/SKILL.md) (also packag
 
 ## Quick Start
 
-```bash
-# 1. Onboarding wizard (reads ~/.ssh/config read-only and probes GPUs)
-remote-run init
-# Or scripted:
-remote-run init --host gpu1 --venv .venv
+**Zero-config trial** — no config files required; reuse any `~/.ssh/config` alias or `user@host` immediately:
 
-# 2. Check hosts, GPUs, VRAM, locks, RAM/disk, and workspace state
+```bash
+remote-run status gpu1
+remote-run run --host gpu1 --gpu auto -- python train.py
+```
+
+**Save defaults in 10 seconds** (so you don't type `--host` or activate `venv` manually):
+
+```bash
+# 1. Pick a host from ~/.ssh/config and press Enter (writes ~/.config/remote-run.toml + gitignored .remote-run.local.toml)
+remote-run init
+# Or scripted: remote-run init --host gpu1 --venv .venv
+
+# 2. Check GPUs, VRAM, locks, and active/queued runs
 remote-run status              # or `remote-run status -w` / `remote-run status -a`
 
 # 3. Sync and run (foreground, detached, or priority-queued on busy GPUs)
-remote-run run --gpu auto -- python train.py
 remote-run run -d --gpu auto --label sft-v2 -- python train.py
 remote-run run -d --gpu 0 --queue --priority high --label eval -- python eval.py
 remote-run ps                  # shows `queued #1(high)`, `queued #2`, `running`
@@ -89,11 +96,17 @@ remote-run ssh                 # or pipe scripts via `remote-run ssh -- python -
 remote-run tunnel 6006
 ```
 
-## Simple 2-File Config (`CLI > Project > Host`)
+## Configuration (Optional)
 
-No SHA bindings, no hidden caches, zero `.gitignore` churn.
+Configuration is completely optional on day 0 (`--host <ssh-alias>`). When you run `remote-run init`, it generates two clean, human-readable TOML files following one precedence rule (`CLI > Project > Host`, inspectable anytime via `remote-run config`):
 
-**Global host catalog** (`~/.config/remote-run.toml`, mode `0600`):
+- **`~/.config/remote-run.toml`** (`0600`): your global host catalog (`default_host`, optional `gpus` allowlist, `path`, `env`).
+- **`<repo>/.remote-run.local.toml`** (auto-added to `.git/info/exclude`, inherited by linked Git worktrees): your per-repo `host`, `venv`, and `gpus` override.
+
+<details>
+<summary>View optional TOML examples &amp; team-shared sync rules (<code>.remote-run.toml</code>)</summary>
+
+**Global host catalog** (`~/.config/remote-run.toml`):
 
 ```toml
 default_host = "gpu1"
@@ -104,7 +117,7 @@ gpus = [0, 1]                        # optional; omit to auto-discover, [] for C
 path = ["~/.local/bin"]
 ```
 
-**Developer-local repo override** (`<repo>/.remote-run.local.toml`, added to `.git/info/exclude` by `remote-run init`, inherited by linked worktrees):
+**Developer-local repo override** (`<repo>/.remote-run.local.toml`, gitignored):
 
 ```toml
 host = "gpu1"
@@ -114,7 +127,9 @@ venv = ".venv"
 gpus = "auto"
 ```
 
-Team-shared sync rules and non-secret env vars live separately in committable `<repo>/.remote-run.toml` (personal keys like `host`, `gpus`, `venv`, and `workspace` are rejected there). See [examples/](examples/).
+Team-shared sync rules (`[sync].exclude`, `preserve`, `shared`) and non-secret env vars can optionally live in committable `<repo>/.remote-run.toml` (personal keys like `host`, `gpus`, `venv`, and `workspace` are rejected there). See [examples/](examples/) and [docs/usage.md](docs/usage.md).
+
+</details>
 
 ## Security by Design
 

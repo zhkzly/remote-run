@@ -67,17 +67,24 @@ remote-run skill install
 
 ## 快速上手
 
-```bash
-# 1. 初始化向导（只读读取 ~/.ssh/config 并自动探测 GPU）
-remote-run init
-# 或非交互式：
-remote-run init --host gpu1 --venv .venv
+**零配置直接试跑**——无需新建任何配置文件，直接复用 `~/.ssh/config` 里的主机别名或 `user@host`：
 
-# 2. 查看多机或单机 GPU、显存、锁状态与内存/磁盘
+```bash
+remote-run status gpu1
+remote-run run --host gpu1 --gpu auto -- python train.py
+```
+
+**10 秒保存默认配置**（省去每次敲 `--host` 和手动激活 `venv`）：
+
+```bash
+# 1. 自动列出 ~/.ssh/config 主机，选编号回车即可（生成 ~/.config/remote-run.toml 与不入库的 .remote-run.local.toml）
+remote-run init
+# 或非交互式：remote-run init --host gpu1 --venv .venv
+
+# 2. 查看 GPU、显存、锁状态与排队/运行任务
 remote-run status              # 支持 `remote-run status -w` / `remote-run status -a`
 
 # 3. 同步代码并运行（前台、后台，或遇忙按优先级自动排队）
-remote-run run --gpu auto -- python train.py
 remote-run run -d --gpu auto --label sft-v2 -- python train.py
 remote-run run -d --gpu 0 --queue --priority high --label eval -- python eval.py
 remote-run ps                  # 清晰展示 `queued #1(high)`、`queued #2`、`running`
@@ -89,11 +96,17 @@ remote-run ssh                 # 也支持 `remote-run ssh -- python - <<'PY'` �
 remote-run tunnel 6006
 ```
 
-## 简洁双文件配置（`CLI > Project > Host`）
+## 配置方式（全部可选）
 
-彻底告别 SHA 哈希绑定和 `.gitignore` 污染。
+初次体验零配置即可运行（`--host <ssh-alias>`）。运行 `remote-run init` 后会自动生成两份清晰易读的 TOML 配置，全局统一遵循 `CLI > Project > Host` 优先级（随时可用 `remote-run config` 查看合并结果）：
 
-**全局主机清单**（`~/.config/remote-run.toml`，权限 `0600`）：
+- **`~/.config/remote-run.toml`**（权限 `0600`）：全局主机清单（`default_host`、可选 `gpus` 白名单、`path`、`env`）。
+- **`<repo>/.remote-run.local.toml`**（自动写入 `.git/info/exclude` 不污染 Git，linked worktree 自动继承）：当前仓库的个人 `host`、`venv` 与 `gpus` 覆盖。
+
+<details>
+<summary>展开查看可选 TOML 示例与团队共享同步规则（<code>.remote-run.toml</code>）</summary>
+
+**全局主机清单**（`~/.config/remote-run.toml`）：
 
 ```toml
 default_host = "gpu1"
@@ -104,7 +117,7 @@ gpus = [0, 1]                        # 可省略以自动探测全部 GPU；[] �
 path = ["~/.local/bin"]
 ```
 
-**个人仓库覆盖**（`<repo>/.remote-run.local.toml`，通过 `remote-run init` 创建时自动写入 `.git/info/exclude`，linked worktree 自动继承）：
+**个人仓库覆盖**（`<repo>/.remote-run.local.toml`，不入库）：
 
 ```toml
 host = "gpu1"
@@ -114,7 +127,9 @@ venv = ".venv"
 gpus = "auto"
 ```
 
-团队共享的同步规则与非敏感环境变量放在可提交的 `<repo>/.remote-run.toml` 中（禁止混入 `host`、`gpus`、`venv`、`workspace` 等个人键）。完整示例见 [examples/](examples/)。
+团队共享的同步规则（`[sync].exclude`、`preserve`、`shared`）与非敏感环境变量可按需放在可提交的 `<repo>/.remote-run.toml` 中（禁止混入 `host`、`gpus`、`venv`、`workspace` 等个人键）。完整示例见 [examples/](examples/) 与 [docs/usage.md](docs/usage.md)。
+
+</details>
 
 ## 安全边界设计
 
